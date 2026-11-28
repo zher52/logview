@@ -1102,7 +1102,7 @@ struct SettingsDialog {
     ts_sel: usize,
     /// 时间格式配置编辑:名称 + 每条格式一个输入框
     ts_name: Entity<InputState>,
-    ts_inputs: Vec<Entity<InputState>>,
+    ts_inputs: Vec<Entity<TextareaState>>,
     /// 内置时间格式配置是否已解锁编辑(默认只读)
     ts_unlock: bool,
     /// 格式校验失败的说明
@@ -3389,12 +3389,14 @@ impl AppView {
                 s.set_value(name.clone(), window, cx);
             }
         });
+        let light = !cx.theme().mode.is_dark();
         for (e, f) in inputs.iter().zip(formats.iter()) {
             let f = f.clone();
             e.update(cx, |s, cx| {
                 if s.value() != f {
                     s.set_value(f.clone(), window, cx);
                 }
+                s.set_decorations(crate::code_input::chrono_decorations(&f, light), cx);
             });
         }
         if let Some(d) = self.settings_panel.as_mut() {
@@ -3419,11 +3421,36 @@ impl AppView {
         if let Some(e) = name_e {
             e.update(cx, |s, cx| s.set_value(name.clone(), window, cx));
         }
-        let mut inputs: Vec<Entity<InputState>> = Vec::new();
+        let light = !cx.theme().mode.is_dark();
+        let mut inputs: Vec<Entity<TextareaState>> = Vec::new();
         for f in &formats {
-            let e = cx.new(|cx| InputState::new(window, cx));
-            e.update(cx, |s, cx| s.set_value(f.clone(), window, cx));
-            self.watch_set_field(&e, SetField::TsFormat, cx);
+            let text = f.clone();
+            let e = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(1)
+                    .soft_wrap(false) // 格式串不折行:超长时在框内横向滚动
+                    .submit_on_enter(true) // Enter 提交而不插入换行
+            });
+            e.update(cx, |s, cx| {
+                s.set_value(text.clone(), window, cx);
+                s.set_decorations(crate::code_input::chrono_decorations(&text, light), cx);
+            });
+            // 每次改动重算着色 + 防抖写回;Enter/失焦立即提交
+            cx.subscribe(&e, |v, e, ev: &InputEvent, cx| match ev {
+                InputEvent::Change => {
+                    let light = !cx.theme().mode.is_dark();
+                    e.update(cx, |s, cx| {
+                        let text = s.value().to_string();
+                        s.set_decorations(crate::code_input::chrono_decorations(&text, light), cx);
+                    });
+                    v.schedule_set_field(SetField::TsFormat, cx);
+                }
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    v.commit_set_field(SetField::TsFormat, cx)
+                }
+                _ => {}
+            })
+            .detach();
             inputs.push(e);
         }
         if let Some(d) = self.settings_panel.as_mut() {
@@ -6652,15 +6679,30 @@ impl AppView {
         let pal = theme::palette(light);
         // 正则着色装饰是颜色快照:主题切换后按新配色重算一次
         if self.settings_panel.as_ref().and_then(|d| d.deco_light) != Some(light) {
-            let inputs: Vec<Entity<TextareaState>> = self
+            let (regex_inputs, ts_inputs): (
+                Vec<Entity<TextareaState>>,
+                Vec<Entity<TextareaState>>,
+            ) = self
                 .settings_panel
                 .as_ref()
-                .map(|d| d.rule_inputs.iter().map(|(re, _)| re.clone()).collect())
+                .map(|d| {
+                    (
+                        d.rule_inputs.iter().map(|(re, _)| re.clone()).collect(),
+                        d.ts_inputs.clone(),
+                    )
+                })
                 .unwrap_or_default();
-            for e in inputs {
+            for e in regex_inputs {
                 e.update(cx, |s, cx| {
                     let text = s.value().to_string();
                     let deco = crate::code_input::decorations(&text, light);
+                    s.set_decorations(deco, cx);
+                });
+            }
+            for e in ts_inputs {
+                e.update(cx, |s, cx| {
+                    let text = s.value().to_string();
+                    let deco = crate::code_input::chrono_decorations(&text, light);
                     s.set_decorations(deco, cx);
                 });
             }
@@ -7736,10 +7778,15 @@ impl AppView {
                                 .child(format!("{}", i + 1)),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(Input::new(e).small().w_full().readonly(readonly)),
+                            div().flex_1().min_w(px(0.0)).child(
+                                Textarea::new(e)
+                                    .small()
+                                    .w_full()
+                                    .readonly(readonly)
+                                    .font_family(code_mono.clone())
+                                    .text_size(px(theme::scaled(12.0)))
+                                    .text_color(theme::hex(pal.text1)),
+                            ),
                         );
                     if !readonly {
                         row = row.child(
