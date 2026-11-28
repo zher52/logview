@@ -885,6 +885,14 @@ enum Dialog {
     AddSrc,
     /// 时间过滤(起始/结束)
     Time(TimeForm),
+    /// 聚合已打开的标签到一个新时间线
+    Aggregate(AggForm),
+}
+
+/// 聚合弹窗状态:勾选的标签 id(用 id 而非下标,弹窗期间关闭标签也不会错位)
+struct AggForm {
+    picks: Vec<u64>,
+    err: Option<String>,
 }
 
 /// 时间过滤弹窗状态
@@ -1613,6 +1621,8 @@ fn link_at_cursor(
 pub struct AppView {
     tabs: Vec<Tab>,
     active: usize,
+    /// 多选待聚合的标签 id(⌘/Ctrl+点击标签加入;聚合后清空)
+    tab_pick: Vec<u64>,
     settings: Settings,
     next_tab_id: u64,
     search_input: Entity<InputState>,
@@ -1683,6 +1693,7 @@ impl AppView {
         let mut view = Self {
             tabs: Vec::new(),
             active: 0,
+            tab_pick: Vec::new(),
             settings,
             next_tab_id: 1,
             search_input: search_input.clone(),
@@ -1933,6 +1944,179 @@ impl AppView {
             tab.recompile(configs);
             tab.relevel = Some(0);
         }
+    }
+
+    /// 能否被聚合:已打开具体来源的普通标签(时间线/欢迎页/设置页/代码页除外)
+    fn can_aggregate(t: &Tab) -> bool {
+        t.timeline.is_none() && t.params.is_some() && !t.welcome && !t.settings && t.code.is_none()
+    }
+
+    /// 把若干已打开的标签聚合成一个新的时间线标签
+    ///
+    /// 接管各自的「行数据 + worker 通道 + 时间/级别继承链」,不重新读取来源
+    /// (命令源因此不会二次执行);聚合后原标签关闭。
+    fn aggregate_tabs(
+        &mut self,
+        picks: &[u64],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut idxs: Vec<usize> = Vec::new();
+        let mut ids: Vec<u64> = Vec::new();
+        for id in picks {
+            let Some(i) = self.tabs.iter().position(|t| t.id == *id) else {
+                continue;
+            };
+            if Self::can_aggregate(&self.tabs[i]) && !idxs.contains(&i) {
+                idxs.push(i);
+                ids.push(*id);
+            }
+        }
+        idxs.sort_unstable();
+        if idxs.len() < 2 {
+            return false;
+        }
+        // 先取出(留空占位)再倒序删除,避免下标漂移
+        let mut taken: Vec<Tab> = Vec::new();
+        for &i in &idxs {
+            let t = std::mem::replace(&mut self.tabs[i], Tab::blank(&self.settings));
+            taken.push(t);
+        }
+        for &i in idxs.iter().rev() {
+            self.tabs.remove(i);
+        }
+        // 原标签的待确认主机等附属状态一并清理(worker 不 Stop:它已交给成员)
+        self.host_key_queue.retain(|(t, _)| !ids.contains(t));
+        self.tab_pick.retain(|t| !ids.contains(t));
+        if let Dialog::Time(f) = &self.dialog {
+            if ids.contains(&f.tab) {
+                self.dialog = Dialog::None;
+            }
+        }
+
+        let mut tl = Tab::timeline(&self.settings);
+        tl.id = self.next_tab_id;
+        self.next_tab_id += 1;
+        tl.follow = true;
+        let mut members: Vec<TlSrc> = Vec::new();
+        // 级别配置取并集:命令源带自己的配置(如 logcat),否则后续实时行判级会变
+        let mut enabled = tl.enabled_ids.clone();
+        for mut t in taken {
+            let Some(params) = t.params.clone() else {
+                continue;
+            };
+            let src = members.len() as u8;
+            // 级别继承链从原标签最后一条已知级别接上(时间继承链直接沿用 Stamper)
+            let prev_level = t.store.last_level();
+            let lines = std::mem::take(&mut t.store.lines);
+            // 未成行的残行交给成员自己的切行器,避免尾部半行丢失
+            let mut splitter = LineSplitter::new();
+            splitter.adopt(t.store.take_partial());
+            let done = t.loading.is_none();
+            members.push(TlSrc {
+                id: t.id,
+                label: t.display_title(),
+                params,
+                cmd_tx: t.cmd_tx.clone(),
+                msg_rx: t.msg_rx.clone(),
+                stamp: t.stamp.clone(),
+                prev_level,
+                splitter,
+                anchor_ms: t.anchor_ms,
+                bytes: t.store.bytes_loaded,
+                total: t.store.total_size,
+                loading: t.loading,
+                err: t.err.clone(),
+                note: t.exit_note.clone(),
+                no_follow: t.no_follow,
+                done,
+            });
+            tl.store.adopt_block(lines, src);
+            for id in &t.enabled_ids {
+                if !enabled.contains(id) {
+                    enabled.push(id.clone());
+                }
+            }
+        }
+        // can_aggregate 保证每个被取出的标签都有 params,这里只是防御性断言
+        debug_assert!(members.len() >= 2);
+        tl.timeline = Some(members);
+        tl.enabled_ids = enabled;
+        tl.recompile(&self.settings.configs);
+        tl.rebuild_view();
+        self.tabs.push(tl);
+        self.active = self.tabs.len() - 1;
+        self.rows_cache.invalidate();
+        let q = self.tabs[self.active].query.clone();
+        self.search_input
+            .update(cx, |s, cx| s.set_value(q, window, cx));
+        cx.notify();
+        true
+    }
+
+    /// ⌘/Ctrl+点击标签:加入或移出待聚合集合
+    fn toggle_tab_pick(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.tab_pick.iter().position(|x| *x == id) {
+            self.tab_pick.remove(pos);
+        } else if self
+            .tabs
+            .iter()
+            .any(|t| t.id == id && Self::can_aggregate(t))
+        {
+            self.tab_pick.push(id);
+        }
+        cx.notify();
+    }
+
+    /// 打开聚合弹窗:默认勾选全部可聚合的标签,`seed` 指定的那个一定在列表里
+    fn open_aggregate_dialog(&mut self, seed: Option<u64>, cx: &mut Context<Self>) {
+        let mut picks: Vec<u64> = Vec::new();
+        for t in &self.tabs {
+            if Self::can_aggregate(t) {
+                picks.push(t.id);
+            }
+        }
+        if let Some(id) = seed {
+            if self
+                .tabs
+                .iter()
+                .any(|t| t.id == id && Self::can_aggregate(t))
+                && !picks.contains(&id)
+            {
+                picks.push(id);
+            }
+        }
+        self.dialog = Dialog::Aggregate(AggForm { picks, err: None });
+        cx.notify();
+    }
+
+    fn toggle_agg_pick(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Dialog::Aggregate(f) = &mut self.dialog else {
+            return;
+        };
+        if let Some(pos) = f.picks.iter().position(|x| *x == id) {
+            f.picks.remove(pos);
+        } else {
+            f.picks.push(id);
+        }
+        f.err = None;
+        cx.notify();
+    }
+
+    fn agg_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Dialog::Aggregate(f) = &self.dialog else {
+            return;
+        };
+        let picks = f.picks.clone();
+        if !self.aggregate_tabs(&picks, window, cx) {
+            if let Dialog::Aggregate(f) = &mut self.dialog {
+                f.err = Some(i18n::t("agg.need_two").into());
+            }
+            cx.notify();
+            return;
+        }
+        self.dialog = Dialog::None;
+        cx.notify();
     }
 
     /// 从时间线里移除一个来源:停掉 worker 并抽掉它的行(其余来源序号顺延)
@@ -2290,6 +2474,8 @@ impl AppView {
             return;
         }
         self.active = i;
+        // 普通点击切换标签时收起多选,避免残留选择造成误解
+        self.tab_pick.clear();
         self.rows_cache.invalidate(); // 强制重建行尺寸
         let q = self.tabs[i].query.clone();
         self.search_input
@@ -2309,6 +2495,7 @@ impl AppView {
         if let Some(id) = closed_id {
             // 关闭标签页时丢弃它的待确认主机,并关闭对应弹窗
             self.host_key_queue.retain(|(t, _)| *t != id);
+            self.tab_pick.retain(|t| *t != id);
             if let Dialog::HostKey(f) = &self.dialog {
                 if f.tab == id {
                     self.dialog = Dialog::None;
@@ -4652,7 +4839,7 @@ impl AppView {
                 set_input_placeholder(&f.password, i18n::t("ssh.password"), window, cx);
                 set_input_placeholder(&f.header_value, i18n::t("http.header.value"), window, cx);
             }
-            Dialog::None | Dialog::HostKey(_) => {}
+            Dialog::None | Dialog::HostKey(_) | Dialog::Aggregate(_) => {}
         }
     }
 
@@ -5060,7 +5247,109 @@ impl AppView {
             Dialog::HostKey(_) => Some(self.render_host_key_dialog(cx)),
             Dialog::AddSrc => Some(self.render_add_dialog(cx)),
             Dialog::Time(_) => Some(self.render_time_dialog(cx)),
+            Dialog::Aggregate(_) => Some(self.render_aggregate_dialog(cx)),
         }
+    }
+
+    /// 聚合弹窗:勾选要合并的标签页(默认全选;至少两个才能聚合)
+    fn render_aggregate_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        let Dialog::Aggregate(f) = &self.dialog else {
+            return div().into_any_element();
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for t in self.tabs.iter().filter(|t| Self::can_aggregate(t)) {
+            let id = t.id;
+            let picked = f.picks.contains(&id);
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("agg-row-{id}")))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::scaled(12.5)))
+                            .text_color(theme::hex(pal.text1))
+                            .child(t.display_title())
+                            .on_click(cx.listener(move |v, _e, _w, cx| v.toggle_agg_pick(id, cx))),
+                    )
+                    .child(
+                        switch_el(SharedString::from(format!("agg-sw-{id}")), picked, pal)
+                            .on_click(cx.listener(move |v, _e, _w, cx| v.toggle_agg_pick(id, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .py(px(10.0))
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("agg.empty"))
+                    .into_any_element(),
+            );
+        }
+        let err = f.err.clone().map(|e| i18n::td(&e));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .child(
+                div()
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text2))
+                    .child(i18n::t("agg.desc")),
+            )
+            .child(
+                div()
+                    .id("agg-list")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(320.0))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .children(err.map(|e| {
+                div()
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.error))
+                    .child(e)
+            }));
+        let header = dlg_header(
+            i18n::t("agg.title"),
+            pal,
+            cx.listener(|v, _e, _w, _cx| v.close_dialog()),
+        );
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("agg-cancel", i18n::t("common.cancel"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.close_dialog())),
+            )
+            .child(
+                dlg_btn("agg-ok", i18n::t("agg.apply"), true, pal)
+                    .on_click(cx.listener(|v, _e, window, cx| v.agg_apply(window, cx))),
+            );
+        dlg_shell("dlg-agg", header, body, footer, pal, ui_font)
     }
 
     /// SSH 连接配置弹窗
@@ -10211,8 +10500,12 @@ impl AppView {
 
         // —— 标签条 ——
         let ent_tab = cx.entity();
+        let picked_ids = self.tab_pick.clone();
         let mut bar: Vec<AnyElement> = Vec::new();
         for (idx, (id, title, sel)) in tabs_meta.iter().enumerate() {
+            let picked = picked_ids.contains(id);
+            // listener 要求 'static,先取出标签 id(闭包直接捕获引用会借用 tabs_meta)
+            let tab_id = *id;
             bar.push(
                 div()
                     .id(SharedString::from(format!("tab-{id}")))
@@ -10226,11 +10519,20 @@ impl AppView {
                     .rounded_t(px(6.0))
                     .bg(if *sel {
                         theme::hex(pal.bg_layout)
+                    } else if picked {
+                        theme::hex(pal.fill)
                     } else {
                         gpui_kit::transparent_black()
                     })
                     .hover(|s| s.bg(theme::hex(pal.fill)))
-                    .on_click(cx.listener(move |v, _e, window, cx| v.switch_tab(idx, window, cx)))
+                    .on_click(cx.listener(move |v, e: &ClickEvent, window, cx| {
+                        // ⌘/Ctrl+点击:加入或移出待聚合集合;普通点击照常切换
+                        if e.modifiers().secondary(cx) {
+                            v.toggle_tab_pick(tab_id, cx);
+                        } else {
+                            v.switch_tab(idx, window, cx);
+                        }
+                    }))
                     // 右键:关闭 / 关闭其他(egui 版同)
                     .context_menu({
                         let ent = ent_tab.clone();
@@ -10241,11 +10543,19 @@ impl AppView {
                                     ent.update(cx, |v, cx| v.close_tab(idx, w, cx));
                                 }
                             }))
+                            .item(PopupMenuItem::new(i18n::t("tab.close_others")).on_click({
+                                let ent = ent.clone();
+                                move |_, w, cx| {
+                                    ent.update(cx, |v, cx| v.close_other_tabs(idx, w, cx));
+                                }
+                            }))
                             .item(
-                                PopupMenuItem::new(i18n::t("tab.close_others")).on_click({
+                                PopupMenuItem::new(i18n::t("tab.aggregate")).on_click({
                                     let ent = ent.clone();
-                                    move |_, w, cx| {
-                                        ent.update(cx, |v, cx| v.close_other_tabs(idx, w, cx));
+                                    move |_, _w, cx| {
+                                        ent.update(cx, |v, cx| {
+                                            v.open_aggregate_dialog(Some(tab_id), cx)
+                                        });
                                     }
                                 }),
                             )
@@ -10260,6 +10570,8 @@ impl AppView {
                             .text_size(px(theme::scaled(12.5)))
                             .text_color(if *sel {
                                 theme::hex(pal.text1)
+                            } else if picked {
+                                theme::hex(pal.primary)
                             } else {
                                 theme::hex(pal.text2)
                             })
@@ -10330,6 +10642,53 @@ impl AppView {
                 .on_click(cx.listener(|v, _e, window, cx| v.add_timeline_tab(window, cx)))
                 .into_any_element(),
         );
+        // —— 多选聚合:⌘/Ctrl+点击标签后可一键合并 ——
+        let pick_n = self.tab_pick.len();
+        if pick_n >= 2 {
+            bar.push(
+                div()
+                    .id("btn-aggregate")
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(8.0))
+                    .h(px(26.0))
+                    .mr(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme::hex(pal.fill))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child(
+                        svg()
+                            .path("icons/timeline.svg")
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .text_color(theme::hex(pal.primary)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.primary))
+                            .child(i18n::tf(
+                                "tab.aggregate.picked",
+                                &[("n", pick_n.to_string())],
+                            )),
+                    )
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                            div()
+                                .text_size(px(theme::scaled(11.0)))
+                                .child(i18n::t("tab.aggregate.hint"))
+                        })
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|v, _e, window, cx| {
+                        let picks = v.tab_pick.clone();
+                        v.aggregate_tabs(&picks, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         bar.push(
             div()
                 .id("btn-new")

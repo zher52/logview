@@ -129,7 +129,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ### 9. 时间线合并（多来源）
 
-- 入口：标签栏「时间线」按钮（`AppView::add_timeline_tab`）；空时间线显示添加引导，已有来源时显示来源条。SSH / URL / 命令对话框与文件选择器在时间线页里提交会调 `open_in_tab` → `add_timeline_member`，拖入窗口的文件也追加到当前时间线。
+- 入口：标签栏「时间线」按钮（`AppView::add_timeline_tab`）；空时间线显示添加引导，已有来源时显示来源条。SSH / URL / 命令对话框与文件选择器在时间线页里提交会调 `open_in_tab` → `add_timeline_member`，拖入窗口的文件也追加到当前时间线。已打开的标签还能右键「聚合到新时间线…」（`open_aggregate_dialog`，勾选列表）或 ⌘/Ctrl+点击标签多选后点工具栏「聚合」（`aggregate_tabs`）：接管各标签的行数据、worker 通道与继承链（`LineStore::take_partial` 转交残行、`adopt_block` 重映射 `src`），不重新读取来源，聚合后原标签关闭。
 - 每个来源保留自己的 worker、`LineSplitter`（残行）、`Stamper`（时间继承链）与 `prev_level`（级别继承链）；`parse_member_block` 负责切分与标注，合并只发生在 `LineStore::insert_block`。
 - 排序键 `(Line.ts, Line.src)`，分隔行恒排末尾。尾部追加走增量维护；迟到行插到中间会返回插入点 < 原长度，调用方必须全量重建 `matched/view` 并清空折叠组、行高缓存与选区。
 - `Line.ts` 与 `Line.est`：原文时间优先；识别不到时继承同源上一条（`est = true`），再不行用锚点兜底。过滤与排序用 `ts`，展示优先原文时间、否则接收时间。

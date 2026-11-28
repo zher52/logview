@@ -67,6 +67,18 @@ impl LineSplitter {
     pub fn clear(&mut self) {
         self.buf.clear();
     }
+
+    /// 取出尚未成行的残留字节(标签被并入时间线时转交给成员的切行器)
+    pub fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    /// 接上别处来的残留字节(与 `take` 配对使用)
+    pub fn adopt(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.buf.extend_from_slice(&bytes);
+        }
+    }
 }
 
 /// 给一行做标注:ANSI 剥离、级别判定与继承、时间戳(含继承)计算
@@ -184,7 +196,7 @@ impl LineStore {
         }
         // 上一条已知级别:取末行的有效级别(无级别行已带着继承结果,分隔行为 NONE)
         let start = self.lines.len();
-        let mut prev = self.tail_level();
+        let mut prev = self.last_level();
         let mut stamp = stamp;
         for text in texts {
             let line = annotate(text, engine, stamp.as_deref_mut(), at, src, &mut prev);
@@ -198,8 +210,13 @@ impl LineStore {
         added
     }
 
+    /// 取出尚未成行的残留字节(标签被并入时间线时转交给成员的切行器)
+    pub fn take_partial(&mut self) -> Vec<u8> {
+        self.splitter.take()
+    }
+
     /// 末行对应的「上一条已知级别」(新批次/重判定/块插入后都要从这里重新接上)
-    fn tail_level(&self) -> u8 {
+    pub fn last_level(&self) -> u8 {
         self.lines
             .last()
             .map(|l| match l.level {
@@ -246,6 +263,16 @@ impl LineStore {
         self.recount();
         self.enforce_cap();
         start
+    }
+
+    /// 接管另一个标签的一批行:先把来源号改成 `src`,再按时间有序并入
+    ///
+    /// 聚合已打开标签时用(行与 worker 直接搬过来,不重新读取来源)。
+    pub fn adopt_block(&mut self, mut block: Vec<Line>, src: u8) -> usize {
+        for l in &mut block {
+            l.src = src;
+        }
+        self.insert_block(block)
     }
 
     /// 丢掉某个来源的全部行(该源重新加载历史时用)
@@ -574,6 +601,28 @@ mod tests {
     }
 
     #[test]
+    fn adopted_block_is_remapped_and_merged_by_time() {
+        // 聚合:A 标签的行接管成源 1,与源 0 按时间交错,来源号全部改写
+        let mut st = LineStore::new(100);
+        let line = |ts: i64, text: &str, src: u8| Line {
+            text: text.to_string(),
+            ansi: Box::default(),
+            level: NONE,
+            inherit: NONE,
+            at: None,
+            ts: Some(ts),
+            est: false,
+            src,
+        };
+        st.adopt_block(vec![line(10, "a1", 0), line(30, "a2", 0)], 0);
+        st.adopt_block(vec![line(20, "b1", 9), line(25, "b2", 9)], 1);
+        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["a1", "b1", "b2", "a2"]);
+        assert!(st.lines.iter().all(|l| l.src <= 1));
+        assert_eq!(st.counts[NONE as usize], 4);
+    }
+
+    #[test]
     fn retain_src_drops_only_that_source_and_recounts() {
         let mut st = LineStore::new(100);
         let line = |text: &str, src: u8| Line {
@@ -653,6 +702,19 @@ mod tests {
         assert!(st.lines[2].est);
         assert_eq!(st.lines[2].inherit, crate::level::ERROR);
         assert_eq!(st.lines[3].level, crate::level::INFO);
+    }
+
+    #[test]
+    fn splitter_partial_transfer_keeps_tail() {
+        // 标签被并入时间线:未成行的尾巴要交给新成员的切行器,不能丢
+        let mut a = LineSplitter::new();
+        assert_eq!(a.push(b"done\nhalf"), vec!["done".to_string()]);
+        let rest = a.take();
+        assert_eq!(rest, b"half".to_vec());
+        assert!(a.push(b"x").is_empty());
+        let mut b = LineSplitter::new();
+        b.adopt(rest);
+        assert_eq!(b.push(b"-more\n"), vec!["half-more".to_string()]);
     }
 
     #[test]

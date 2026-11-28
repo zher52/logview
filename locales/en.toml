@@ -668,6 +668,16 @@
 "ts.formats_count" = "{n} formats{suffix}"
 "ts.formats_count.one" = "{n} format{suffix}"
 "ts.formats_count.few" = "{n} formats{suffix}"
+
+# ---- tab aggregation ----
+"tab.aggregate" = "Aggregate into new timeline…"
+"tab.aggregate.hint" = "Merge the selected tabs into one timeline (takes over their content, no re-read)"
+"tab.aggregate.picked" = "{n} tabs selected, click to aggregate"
+"agg.title" = "Aggregate tabs"
+"agg.desc" = "Merged into one view by in-line timestamp; the original tabs close and their sources keep streaming (nothing is re-read)"
+"agg.empty" = "No tabs available to aggregate"
+"agg.need_two" = "Select at least two tabs"
+"agg.apply" = "Aggregate"
 "about.group.app" = "Application"
 "about.version" = "Version"
 "about.version.desc" = "Semantic version, sourced from Cargo.toml"

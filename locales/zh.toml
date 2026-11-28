@@ -668,6 +668,16 @@
 "ts.formats_count" = "{n} 种格式{suffix}"
 "ts.formats_count.one" = "{n} 种格式{suffix}"
 "ts.formats_count.few" = "{n} 种格式{suffix}"
+
+# ---- 标签页聚合 ----
+"tab.aggregate" = "聚合到新时间线…"
+"tab.aggregate.hint" = "把已选标签合并成一个时间线(接管现有内容,不重新读取)"
+"tab.aggregate.picked" = "已选 {n} 个标签,点此聚合"
+"agg.title" = "聚合标签页"
+"agg.desc" = "按行内时间戳合并到同一视图;原标签会关闭,来源继续实时追加(不会重新读取来源)"
+"agg.empty" = "没有可聚合的标签页"
+"agg.need_two" = "至少需要选择两个标签页"
+"agg.apply" = "聚合"
 "about.group.app" = "应用信息"
 "about.version" = "版本"
 "about.version.desc" = "语义化版本号,唯一来源是 Cargo.toml"

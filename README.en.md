@@ -449,7 +449,9 @@ Recently completed (0.3 – 0.5):
 - [x] HTTP authentication (Basic / Bearer / API key / custom headers)
 - [x] Merged timeline across sources: local files, SSH files, HTTP logs and command output in one
   view, ordered by the timestamp inside each line (works for history and live output; lines without
-  their own time inherit the previous line of the same source), with time-range filtering
+  their own time inherit the previous line of the same source), with time-range filtering; open tabs
+  can be merged via the tab context menu ("Aggregate into new timeline…") or ⌘/Ctrl multi-select
+  (their content and workers are taken over, nothing is re-read)
 
 Planned:
 
