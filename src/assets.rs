@@ -39,6 +39,15 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/load-all.svg"),
     ),
     ("icons/wrap.svg", include_bytes!("../assets/icons/wrap.svg")),
+    // 时间线:标签栏新建入口 / 时间范围
+    (
+        "icons/timeline.svg",
+        include_bytes!("../assets/icons/timeline.svg"),
+    ),
+    (
+        "icons/clock.svg",
+        include_bytes!("../assets/icons/clock.svg"),
+    ),
     (
         "icons/configs.svg",
         include_bytes!("../assets/icons/configs.svg"),
