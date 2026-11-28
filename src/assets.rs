@@ -44,6 +44,11 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/timeline.svg",
         include_bytes!("../assets/icons/timeline.svg"),
     ),
+    // 新建时间线(ionicons v5 git-merge)
+    (
+        "icons/git-merge.svg",
+        include_bytes!("../assets/icons/git-merge.svg"),
+    ),
     (
         "icons/clock.svg",
         include_bytes!("../assets/icons/clock.svg"),
