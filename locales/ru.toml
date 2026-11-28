@@ -652,6 +652,22 @@
 # ---- about ----
 "settings.group.about" = "О программе"
 "settings.section.about.desc" = "Версия, коммит сборки, лицензия и проверка обновлений"
+
+# ---- ts (форматы времени) ----
+"settings.group.timestamps" = "Форматы времени"
+"settings.section.timestamps.desc" = "Шаблоны отметок времени: встроенные и свои, перебираются по порядку"
+"ts.add" = "Новая конфигурация"
+"ts.name" = "Название"
+"ts.enabled" = "Включена"
+"ts.saved" = "Сохранено; время строк в открытых вкладках пересчитано"
+"ts.empty" = "Конфигураций форматов времени пока нет"
+"ts.formats.hint" = "Один формат chrono в строке, например %Y-%m-%d %H:%M:%S%.3f. Перебор по порядку, побеждает первое совпадение. Недостающие дата/зона берутся из опорного времени."
+"ts.formats.empty" = "Нужен хотя бы один формат"
+"ts.formats.invalid" = "Не удаётся разобрать формат: {fmt}"
+"ts.new_short" = "Свой формат времени"
+"ts.formats_count" = "форматов: {n}{suffix}"
+"ts.formats_count.one" = "формат: {n}{suffix}"
+"ts.formats_count.few" = "формата: {n}{suffix}"
 "about.group.app" = "Приложение"
 "about.version" = "Версия"
 "about.version.desc" = "Семантическая версия, источник — Cargo.toml"

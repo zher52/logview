@@ -652,6 +652,22 @@
 # ---- about ----
 "settings.group.about" = "About"
 "settings.section.about.desc" = "Version, build commit, license and update check"
+
+# ---- ts (time format configs) ----
+"settings.group.timestamps" = "Time formats"
+"settings.section.timestamps.desc" = "Timestamp patterns: built-in plus custom configs, tried in order"
+"ts.add" = "New config"
+"ts.name" = "Name"
+"ts.enabled" = "Enabled"
+"ts.saved" = "Saved; timestamps in open tabs were recomputed"
+"ts.empty" = "No time format configs yet"
+"ts.formats.hint" = "One chrono format per line, e.g. %Y-%m-%d %H:%M:%S%.3f. Tried in order, first match wins. Missing dates/zones fall back to the anchor."
+"ts.formats.empty" = "At least one format is required"
+"ts.formats.invalid" = "Cannot parse format: {fmt}"
+"ts.new_short" = "Custom time format"
+"ts.formats_count" = "{n} formats{suffix}"
+"ts.formats_count.one" = "{n} format{suffix}"
+"ts.formats_count.few" = "{n} formats{suffix}"
 "about.group.app" = "Application"
 "about.version" = "Version"
 "about.version.desc" = "Semantic version, sourced from Cargo.toml"

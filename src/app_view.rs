@@ -7,6 +7,7 @@
 //! 追加时增量维护 view/matched;检索与级别变化时全量重建。
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use std::cell::RefCell;
@@ -48,11 +49,11 @@ use crate::store::{self, Recent, Settings};
 use crate::tail;
 use crate::tail::{Cmd, Msg};
 use crate::theme::{self, Palette};
-use crate::timestamps::Stamper;
+use crate::timestamps::{Engine as TsEngine, Stamper, TimestampConfig};
 
 /// 设置页分类数(外观 / 日志 / 分析配置 / 连接 / 快捷键 / 关于)
 /// 新增分类时:同步更新 page_titles、page_descs、侧栏导航与 groups_all 的页码
-const SETTINGS_PAGE_COUNT: usize = 7;
+const SETTINGS_PAGE_COUNT: usize = 8;
 
 /// 项目坐标:发布仓库、「关于」页链接与检查更新的唯一来源
 const REPO_URL: &str = "https://github.com/zher52/logview";
@@ -211,6 +212,10 @@ pub struct Tab {
     /// 时间过滤(Unix 毫秒,闭区间;None = 不限)
     time_from: Option<i64>,
     time_to: Option<i64>,
+    /// 时间格式解析引擎(设置里的时间格式配置编译结果)
+    ts: Arc<TsEngine>,
+    /// 本标签时间戳的锚点(本地文件 mtime;其余为打开时刻)
+    anchor_ms: i64,
 }
 
 /// 代码文件标签页的状态
@@ -305,8 +310,11 @@ impl Tab {
         };
         let engine = Engine::compile_ids_preferring(&settings.configs, &enabled_ids, prefer);
         let stream = matches!(&params, SourceParams::Command { .. });
+        let ts = Arc::new(TsEngine::compile(&settings.ts_configs));
+        let anchor_ms = source_anchor_ms(&params);
         let stamp = Stamper::new(
-            Some(source_anchor_ms(&params)),
+            ts.clone(),
+            Some(anchor_ms),
             crate::timestamps::local_offset_secs(),
         );
         Tab {
@@ -361,6 +369,8 @@ impl Tab {
             stamp,
             time_from: None,
             time_to: None,
+            ts,
+            anchor_ms,
         }
     }
 
@@ -369,6 +379,7 @@ impl Tab {
         let (tx, _cmd_rx) = crossbeam_channel::unbounded::<Cmd>();
         let (_msg_tx, rx) = crossbeam_channel::unbounded::<Msg>();
         let enabled_ids = Self::default_enabled(settings);
+        let ts = Arc::new(TsEngine::compile(&settings.ts_configs));
         Tab {
             id: 0,
             title: String::new(),
@@ -418,9 +429,11 @@ impl Tab {
             pending_scroll_top: false,
             exit_note: None,
             timeline: None,
-            stamp: Stamper::new(None, crate::timestamps::local_offset_secs()),
+            stamp: Stamper::new(ts.clone(), None, crate::timestamps::local_offset_secs()),
             time_from: None,
             time_to: None,
+            ts,
+            anchor_ms: crate::timestamps::now_ms(),
         }
     }
 
@@ -718,6 +731,52 @@ impl Tab {
 
     fn recompile(&mut self, configs: &[LevelConfig]) {
         self.engine = Engine::compile_ids(configs, &self.enabled_ids);
+    }
+
+    /// 时间格式配置变更后重建引擎,并按各来源的继承链重算所有行的 `ts`
+    ///
+    /// 继承链逐源推进(合并视图里各源仍保持自身顺序),重算后的状态写回
+    /// 标签/成员,后续实时行继续沿用最后一条已知时间。
+    fn restamp(&mut self, configs: &[TimestampConfig]) {
+        self.ts = Arc::new(TsEngine::compile(configs));
+        let offset = crate::timestamps::local_offset_secs();
+        let mut chains: Vec<Stamper> = match &self.timeline {
+            Some(members) => members
+                .iter()
+                .map(|m| Stamper::new(self.ts.clone(), Some(m.anchor_ms), offset))
+                .collect(),
+            None => vec![Stamper::new(self.ts.clone(), Some(self.anchor_ms), offset)],
+        };
+        for line in &mut self.store.lines {
+            if line.level == SEP {
+                continue;
+            }
+            let Some(st) = chains.get_mut(line.src as usize) else {
+                continue;
+            };
+            match st.stamp(&line.text) {
+                Some((ms, est)) => {
+                    line.ts = Some(ms);
+                    line.est = est;
+                }
+                None => {
+                    line.ts = None;
+                    line.est = false;
+                }
+            }
+        }
+        if let Some(members) = &mut self.timeline {
+            for (k, m) in members.iter_mut().enumerate() {
+                if let Some(st) = chains.get(k) {
+                    m.stamp = st.clone();
+                }
+            }
+        } else if let Some(st) = chains.into_iter().next() {
+            self.stamp = st;
+        }
+        self.heights.clear();
+        self.heights_w = 0.0;
+        self.rebuild_view();
     }
 
     fn enabled_count(&self) -> usize {
@@ -1031,6 +1090,15 @@ struct SettingsDialog {
     sel_config: usize,
     /// 规则编辑输入框:(正则代码框, 标志),与选中配置的 rules 对齐
     rule_inputs: Vec<(Entity<TextareaState>, Entity<InputState>)>,
+    /// 时间格式配置页:选中的配置下标
+    ts_sel: usize,
+    /// 时间格式配置编辑:名称 + 每行一个 chrono 格式串
+    ts_name: Entity<InputState>,
+    ts_formats: Entity<TextareaState>,
+    /// 格式校验失败的说明
+    ts_err: Option<String>,
+    /// 保存/恢复等操作的提示
+    ts_notice: Option<String>,
     /// 正则着色装饰基于哪个主题生成(None = 尚未生成,主题切换后据此重算)
     deco_light: Option<bool>,
     // 数值参数(文本输入,停止输入后防抖生效)
@@ -1835,7 +1903,7 @@ impl AppView {
             params: params.clone(),
             cmd_tx,
             msg_rx,
-            stamp: Stamper::new(Some(anchor_ms), offset),
+            stamp: Stamper::new(tab.ts.clone(), Some(anchor_ms), offset),
             prev_level: crate::level::NONE,
             splitter: LineSplitter::new(),
             anchor_ms,
@@ -1979,15 +2047,22 @@ impl AppView {
             .rev()
             .find_map(|l| l.ts)
             .unwrap_or_else(crate::timestamps::now_ms);
+        let ts_engine = std::sync::Arc::new(TsEngine::compile(&self.settings.ts_configs));
         let mut bad = false;
-        let from = match crate::timestamps::parse_bound(&from_txt, ref_ms, off, false) {
+        let from = match crate::timestamps::parse_bound(
+            &from_txt,
+            ts_engine.clone(),
+            ref_ms,
+            off,
+            false,
+        ) {
             Ok(v) => v,
             Err(_) => {
                 bad = true;
                 None
             }
         };
-        let to = match crate::timestamps::parse_bound(&to_txt, ref_ms, off, true) {
+        let to = match crate::timestamps::parse_bound(&to_txt, ts_engine, ref_ms, off, true) {
             Ok(v) => v,
             Err(_) => {
                 bad = true;
@@ -2382,6 +2457,18 @@ impl AppView {
             search: search.clone(),
             sel_config: 0,
             rule_inputs: Vec::new(),
+            ts_sel: 0,
+            ts_name: mk(
+                s.ts_configs
+                    .first()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
+            ts_formats: cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)),
+            ts_err: None,
+            ts_notice: None,
             deco_light: None,
             poll_ms: mk(s.poll_ms.to_string(), window, cx),
             max_lines: mk(s.max_lines.to_string(), window, cx),
@@ -2492,6 +2579,7 @@ impl AppView {
             return;
         }
         self.settings_panel = Some(self.make_settings_dialog(window, cx));
+        self.load_ts_inputs(window, cx);
         self.dialog = Dialog::None;
         match convert.filter(|ti| *ti < self.tabs.len()) {
             Some(ti) => {
@@ -3069,6 +3157,183 @@ impl AppView {
             c.enabled = !c.enabled;
         }
         self.settings_apply(true, cx);
+    }
+
+    /// 把选中的时间格式配置装进右侧编辑框
+    fn load_ts_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.settings_panel.as_ref() else {
+            return;
+        };
+        let sel = d.ts_sel;
+        let (ne, fe) = (d.ts_name.clone(), d.ts_formats.clone());
+        let Some(cfg) = self.settings.ts_configs.get(sel) else {
+            return;
+        };
+        let name = cfg.name.clone();
+        let text = cfg.formats.join("\n");
+        ne.update(cx, |s, cx| {
+            if s.value() != name {
+                s.set_value(name.clone(), window, cx);
+            }
+        });
+        fe.update(cx, |s, cx| {
+            if s.value() != text {
+                s.set_value(text.clone(), window, cx);
+            }
+        });
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_err = None;
+        }
+    }
+
+    fn select_ts_config(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_sel = i;
+            d.ts_notice = None;
+        }
+        self.load_ts_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 新增一套自定义时间格式配置(`%Y-%m-%d %H:%M:%S` 作起点)
+    fn add_ts_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = format!(
+            "custom-ts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_millis())
+                .unwrap_or(0)
+        );
+        self.settings.ts_configs.push(TimestampConfig {
+            id,
+            name: i18n::t("ts.new_short").into(),
+            enabled: true,
+            built_in: false,
+            formats: vec!["%Y-%m-%d %H:%M:%S".into()],
+        });
+        let idx = self.settings.ts_configs.len() - 1;
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_sel = idx;
+            d.ts_notice = None;
+        }
+        self.load_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 保存当前编辑的时间格式配置(逐行校验 chrono 格式串)
+    fn save_ts_config(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.settings_panel.as_ref() else {
+            return;
+        };
+        let sel = d.ts_sel;
+        let name = d.ts_name.read(cx).value().trim().to_string();
+        let raw = d.ts_formats.read(cx).value().to_string();
+        let formats: Vec<String> = raw
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if formats.is_empty() {
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.ts_err = Some(i18n::t("ts.formats.empty").into());
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(bad) = formats
+            .iter()
+            .find(|f| crate::timestamps::validate_format(f).is_err())
+        {
+            let msg = i18n::tf("ts.formats.invalid", &[("fmt", bad.clone())]);
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.ts_err = Some(msg);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(cfg) = self.settings.ts_configs.get_mut(sel) else {
+            return;
+        };
+        if !name.is_empty() {
+            cfg.name = name;
+        }
+        cfg.formats = formats;
+        self.restamp_all();
+        self.schedule_save(cx);
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_err = None;
+            d.ts_notice = Some(i18n::t("ts.saved").into());
+        }
+        cx.notify();
+    }
+
+    fn del_ts_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.settings_panel.as_ref().map(|d| d.ts_sel) else {
+            return;
+        };
+        if !self
+            .settings
+            .ts_configs
+            .get(sel)
+            .is_some_and(|c| !c.built_in)
+        {
+            return;
+        }
+        self.settings.ts_configs.remove(sel);
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_sel = sel.min(self.settings.ts_configs.len().saturating_sub(1));
+            d.ts_notice = None;
+        }
+        self.load_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 内置时间格式恢复为出厂配置
+    fn reset_ts_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.settings_panel.as_ref().map(|d| d.ts_sel) else {
+            return;
+        };
+        let Some(id) = self.settings.ts_configs.get(sel).map(|c| c.id.clone()) else {
+            return;
+        };
+        let Some(def) = crate::timestamps::builtin_configs()
+            .into_iter()
+            .find(|c| c.id == id)
+        else {
+            return;
+        };
+        if let Some(c) = self.settings.ts_configs.get_mut(sel) {
+            *c = def;
+        }
+        self.load_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn toggle_ts_enabled(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(c) = self.settings.ts_configs.get_mut(i) {
+            c.enabled = !c.enabled;
+        }
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 时间格式配置变化后:所有已打开的标签重算行时间(过滤结果随之更新)
+    fn restamp_all(&mut self) {
+        let configs = self.settings.ts_configs.clone();
+        for t in self.tabs.iter_mut() {
+            // 只重算真正有日志来源的标签:纯文本/代码/欢迎页没有时间语义
+            if t.params.is_some() || t.timeline.is_some() {
+                t.restamp(&configs);
+            }
+        }
+        self.rows_cache.invalidate();
     }
 
     /// 把某个内置配置恢复为出厂规则(规则被改坏时的一键修复)
@@ -6830,6 +7095,211 @@ impl AppView {
         ));
 
         // —— 分析配置页:左侧列表 + 右侧规则编辑 ——
+        // —— 时间格式配置页:内置 + 自定义,按顺序尝试各格式串 ——
+        let ts_page: AnyElement = {
+            let ts_list: Vec<(String, bool, bool, usize)> = settings
+                .ts_configs
+                .iter()
+                .map(|c| (i18n::td(&c.name), c.built_in, c.enabled, c.formats.len()))
+                .collect();
+            let ts_sel = d.ts_sel.min(ts_list.len().saturating_sub(1));
+            let ts_err = d.ts_err.clone();
+            let ts_notice = d.ts_notice.clone();
+            let ts_name_e = d.ts_name.clone();
+            let ts_fmt_e = d.ts_formats.clone();
+
+            let mut list = div()
+                .id("ts-list")
+                .w(px(216.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(8.0))
+                .py(px(8.0))
+                .border_r_1()
+                .border_color(theme::hex(pal.split))
+                .bg(theme::hex(pal.bg_bar))
+                .overflow_y_scroll()
+                .child(
+                    div().px(px(2.0)).pb(px(6.0)).child(
+                        dlg_btn("ts-add", i18n::t("ts.add"), false, pal)
+                            .on_click(cx.listener(|v, _e, w, cx| v.add_ts_config(w, cx))),
+                    ),
+                );
+            for (i, (name, built_in, enabled, n)) in ts_list.iter().enumerate() {
+                let on = i == ts_sel;
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("ts-item-{i}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if on {
+                            theme::hex(pal.fill)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                        .child(
+                            div()
+                                .text_size(px(theme::scaled(12.5)))
+                                .text_color(theme::hex(if on { pal.text1 } else { pal.text2 }))
+                                .child(name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div().size(px(6.0)).rounded_full().bg(theme::hex(
+                                        if *enabled { pal.success } else { pal.text3 },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme::scaled(10.5)))
+                                        .text_color(theme::hex(pal.text3))
+                                        .child(i18n::tnf(
+                                            *n as u64,
+                                            "ts.formats_count",
+                                            &[
+                                                ("n", n.to_string()),
+                                                (
+                                                    "suffix",
+                                                    if *built_in {
+                                                        i18n::t("configs.builtin_marker_alt")
+                                                            .to_string()
+                                                    } else {
+                                                        String::new()
+                                                    },
+                                                ),
+                                            ],
+                                        )),
+                                ),
+                        )
+                        .on_click(cx.listener(move |v, _e, w, cx| v.select_ts_config(i, w, cx))),
+                );
+            }
+
+            let mut detail = div()
+                .id("ts-detail")
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .px(px(22.0))
+                .py(px(18.0))
+                .overflow_y_scroll();
+            if let Some((_, built_in, enabled, _)) = ts_list.get(ts_sel).cloned() {
+                let mut head = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text2))
+                            .child(i18n::t("ts.name")),
+                    )
+                    .child(div().w(px(220.0)).child(Input::new(&ts_name_e).small()))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme::hex(pal.fill))
+                            .text_size(px(theme::scaled(10.5)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(if built_in {
+                                i18n::t("configs.builtin")
+                            } else {
+                                i18n::t("configs.custom")
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text2))
+                            .child(i18n::t("ts.enabled")),
+                    )
+                    .child(switch_el("ts-enable", enabled, pal).on_click(
+                        cx.listener(move |v, _e, _w, cx| v.toggle_ts_enabled(ts_sel, cx)),
+                    ));
+                if built_in {
+                    head = head.child(
+                        dlg_btn("ts-reset", i18n::t("configs.restore_default"), false, pal)
+                            .on_click(cx.listener(move |v, _e, w, cx| v.reset_ts_config(w, cx))),
+                    );
+                } else {
+                    head = head.child(
+                        dlg_btn("ts-del", i18n::t("configs.delete"), false, pal)
+                            .on_click(cx.listener(move |v, _e, w, cx| v.del_ts_config(w, cx))),
+                    );
+                }
+                head = head.child(
+                    dlg_btn("ts-save", i18n::t("common.save"), true, pal)
+                        .on_click(cx.listener(|v, _e, _w, cx| v.save_ts_config(cx))),
+                );
+                detail = detail
+                    .child(head)
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.text2))
+                            .child(i18n::t("ts.formats.hint")),
+                    )
+                    .child(
+                        div().flex_1().min_h(px(180.0)).child(
+                            Textarea::new(&ts_fmt_e)
+                                .w_full()
+                                .h_full()
+                                .font_family(code_mono.clone())
+                                .text_size(px(theme::scaled(12.0)))
+                                .text_color(theme::hex(pal.text1)),
+                        ),
+                    );
+                if let Some(e) = ts_err {
+                    detail = detail.child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.error))
+                            .child(e),
+                    );
+                }
+                if let Some(n) = ts_notice {
+                    detail = detail.child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.success))
+                            .child(n),
+                    );
+                }
+            } else {
+                detail = detail.child(
+                    div()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::t("ts.empty")),
+                );
+            }
+
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .child(list)
+                .child(detail)
+                .into_any_element()
+        };
+
         let config_page: AnyElement = {
             let mut list = div()
                 .id("cfg-list")
@@ -7562,6 +8032,7 @@ impl AppView {
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
             i18n::t("settings.group.presets"),
+            i18n::t("settings.group.timestamps"),
         ];
         let page_descs = [
             i18n::t("settings.section.appearance.desc"),
@@ -7571,6 +8042,7 @@ impl AppView {
             i18n::t("settings.section.shortcuts.desc"),
             i18n::t("settings.section.about.desc"),
             i18n::t("settings.section.presets.desc"),
+            i18n::t("settings.section.timestamps.desc"),
         ];
 
         let mut matched = 0usize;
@@ -7833,6 +8305,8 @@ impl AppView {
             config_page
         } else if tab_sel == 6 && !searching {
             preset_page
+        } else if tab_sel == 7 && !searching {
+            ts_page
         } else {
             let mut scroll = div()
                 .id("settings-scroll")
@@ -7983,6 +8457,7 @@ impl AppView {
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
             i18n::t("settings.group.presets"),
+            i18n::t("settings.group.timestamps"),
         ]
         .iter()
         .enumerate()

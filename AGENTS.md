@@ -53,7 +53,7 @@ src/
 ├── ansi.rs        行内 ANSI SGR 解析(剥离控制序列,产出纯文本 + 样式区间)
 ├── level.rs       Level 常量/别名、LevelConfig/Rule、Engine(正则编译 + 逐行判定)
 ├── lines.rs       LineStore:字节流→行(UTF-8 安全)、级别/时间标注、有序并入、行数上限环形丢弃
-├── timestamps.rs  行内时间戳解析:多格式识别、缺日期/时区按锚点补齐、无时间戳行继承
+├── timestamps.rs  行内时间戳解析:内置+自定义格式配置、缺日期/时区按锚点补齐、无时间戳行继承
 ├── search.rs      SearchState + Matcher(文本/正则、大小写、高亮区间)
 ├── links.rs       URL/POSIX/Windows/相对路径识别、重叠消解、JSON 行探测
 ├── ssrf.rs        URL 校验与网段表(纯函数,已被单测覆盖)

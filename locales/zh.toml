@@ -652,6 +652,22 @@
 # ---- about ----
 "settings.group.about" = "关于"
 "settings.section.about.desc" = "版本、构建提交、许可证与更新检查"
+
+# ---- ts (时间格式配置) ----
+"settings.group.timestamps" = "时间格式"
+"settings.section.timestamps.desc" = "行内时间戳的识别格式:内置配置 + 自定义配置,按顺序尝试"
+"ts.add" = "新增配置"
+"ts.name" = "名称"
+"ts.enabled" = "启用"
+"ts.saved" = "已保存,已打开标签的行时间已重算"
+"ts.empty" = "还没有可用的时间格式配置"
+"ts.formats.hint" = "每行一个 chrono 格式串,例如 %Y-%m-%d %H:%M:%S%.3f;按列表顺序尝试,先匹配先采用。缺日期/缺时区的按锚点补齐。"
+"ts.formats.empty" = "至少需要一条格式串"
+"ts.formats.invalid" = "格式串无法解析:{fmt}"
+"ts.new_short" = "自定义时间格式"
+"ts.formats_count" = "{n} 种格式{suffix}"
+"ts.formats_count.one" = "{n} 种格式{suffix}"
+"ts.formats_count.few" = "{n} 种格式{suffix}"
 "about.group.app" = "应用信息"
 "about.version" = "版本"
 "about.version.desc" = "语义化版本号,唯一来源是 Cargo.toml"

@@ -401,6 +401,13 @@ pub fn fmt_local_time(ms: i64, offset_secs: i32) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn test_engine() -> std::sync::Arc<crate::timestamps::Engine> {
+    std::sync::Arc::new(crate::timestamps::Engine::compile(
+        &crate::timestamps::builtin_configs(),
+    ))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::level::INFO;
@@ -411,7 +418,7 @@ mod tests {
     }
 
     fn plain_stamper() -> Stamper {
-        Stamper::new(Some(1_700_000_000_000), 0)
+        Stamper::new(test_engine(), Some(1_700_000_000_000), 0)
     }
 
     #[test]
@@ -591,8 +598,8 @@ mod tests {
         let cfg = crate::level::builtin_configs();
         let eng = crate::level::Engine::compile_ids(&cfg, &["builtin-words".to_string()]);
         let mut st = LineStore::new(1000);
-        let mut a = Stamper::new(Some(1_700_000_000_000), 0);
-        let mut b = Stamper::new(Some(1_700_000_000_000), 0);
+        let mut a = Stamper::new(test_engine(), Some(1_700_000_000_000), 0);
+        let mut b = Stamper::new(test_engine(), Some(1_700_000_000_000), 0);
         let (mut pa, mut pb) = (NONE, NONE);
 
         let mut block_a: Vec<Line> = vec![
@@ -613,7 +620,7 @@ mod tests {
                 &mut pa,
             ),
         ];
-        st.insert_block(block_a.drain(..).collect());
+        st.insert_block(std::mem::take(&mut block_a));
 
         let block_b = vec![
             annotate(
