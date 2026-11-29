@@ -1105,6 +1105,8 @@ struct SettingsDialog {
     ts_inputs: Vec<Entity<TextareaState>>,
     /// 内置时间格式配置是否已解锁编辑(默认只读)
     ts_unlock: bool,
+    /// 每条格式输入框是否有语法错误(逐行红框提示)
+    ts_bad: Vec<bool>,
     /// 格式校验失败的说明
     ts_err: Option<String>,
     /// 保存/恢复等操作的提示
@@ -2658,6 +2660,7 @@ impl AppView {
                 cx,
             ),
             ts_inputs: Vec::new(),
+            ts_bad: Vec::new(),
             ts_unlock: false,
             ts_err: None,
             ts_notice: None,
@@ -3400,6 +3403,10 @@ impl AppView {
             });
         }
         if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_bad = formats
+                .iter()
+                .map(|f| !f.trim().is_empty() && crate::timestamps::validate_format(f).is_err())
+                .collect();
             d.ts_err = None;
         }
     }
@@ -3423,8 +3430,11 @@ impl AppView {
         }
         let light = !cx.theme().mode.is_dark();
         let mut inputs: Vec<Entity<TextareaState>> = Vec::new();
-        for f in &formats {
+        let mut bad_flags: Vec<bool> = Vec::new();
+        for (idx, f) in formats.iter().enumerate() {
             let text = f.clone();
+            let bad = !text.trim().is_empty() && crate::timestamps::validate_format(&text).is_err();
+            bad_flags.push(bad);
             let e = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(1)
@@ -3436,13 +3446,24 @@ impl AppView {
                 s.set_decorations(crate::code_input::chrono_decorations(&text, light), cx);
             });
             // 每次改动重算着色 + 防抖写回;Enter/失焦立即提交
-            cx.subscribe(&e, |v, e, ev: &InputEvent, cx| match ev {
+            cx.subscribe(&e, move |v, e, ev: &InputEvent, cx| match ev {
                 InputEvent::Change => {
                     let light = !cx.theme().mode.is_dark();
                     e.update(cx, |s, cx| {
                         let text = s.value().to_string();
                         s.set_decorations(crate::code_input::chrono_decorations(&text, light), cx);
                     });
+                    // 行内红框:输入时就判断这条格式能否被解析
+                    let bad = {
+                        let text = e.read(cx).value().trim().to_string();
+                        !text.is_empty() && crate::timestamps::validate_format(&text).is_err()
+                    };
+                    if let Some(d) = v.settings_panel.as_mut() {
+                        if let Some(b) = d.ts_bad.get_mut(idx) {
+                            *b = bad;
+                        }
+                    }
+                    cx.notify();
                     v.schedule_set_field(SetField::TsFormat, cx);
                 }
                 InputEvent::Blur | InputEvent::PressEnter { .. } => {
@@ -3455,6 +3476,7 @@ impl AppView {
         }
         if let Some(d) = self.settings_panel.as_mut() {
             d.ts_inputs = inputs;
+            d.ts_bad = bad_flags;
             d.ts_err = None;
         }
     }
@@ -3479,17 +3501,24 @@ impl AppView {
             .iter()
             .map(|e| e.read(cx).value().trim().to_string())
             .collect();
+        let bad_flags: Vec<bool> = rows
+            .iter()
+            .map(|f| !f.is_empty() && crate::timestamps::validate_format(f).is_err())
+            .collect();
         let mut formats: Vec<String> = Vec::new();
         let mut bad: Option<String> = None;
-        for f in rows {
+        for (f, bad_flag) in rows.iter().zip(bad_flags.iter()) {
             if f.is_empty() {
                 continue;
             }
-            if crate::timestamps::validate_format(&f).is_err() {
-                bad = Some(f);
+            if *bad_flag {
+                bad = Some(f.clone());
                 break;
             }
-            formats.push(f);
+            formats.push(f.clone());
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_bad = bad_flags;
         }
         let err = if let Some(f) = bad {
             Some(i18n::tf("ts.formats.invalid", &[("fmt", f)]))
@@ -7589,6 +7618,7 @@ impl AppView {
             let ts_notice = d.ts_notice.clone();
             let ts_name_e = d.ts_name.clone();
             let ts_inputs = d.ts_inputs.clone();
+            let ts_bad = d.ts_bad.clone();
 
             let mut list = div()
                 .id("ts-list")
@@ -7777,8 +7807,10 @@ impl AppView {
                                 .text_color(theme::hex(pal.text3))
                                 .child(format!("{}", i + 1)),
                         )
-                        .child(
-                            div().flex_1().min_w(px(0.0)).child(
+                        .child({
+                            // 非法格式:输入框加红框提示(内容仍在,便于就地改)
+                            let bad = ts_bad.get(i).copied().unwrap_or(false);
+                            let box_el = div().flex_1().min_w(px(0.0)).rounded(px(6.0)).child(
                                 Textarea::new(e)
                                     .small()
                                     .w_full()
@@ -7786,8 +7818,16 @@ impl AppView {
                                     .font_family(code_mono.clone())
                                     .text_size(px(theme::scaled(12.0)))
                                     .text_color(theme::hex(pal.text1)),
-                            ),
-                        );
+                            );
+                            if bad {
+                                box_el
+                                    .border_1()
+                                    .border_color(theme::hex(pal.error))
+                                    .into_any_element()
+                            } else {
+                                box_el.into_any_element()
+                            }
+                        });
                     if !readonly {
                         row = row.child(
                             panel_icon_btn(
@@ -8455,18 +8495,11 @@ impl AppView {
                 settings_row(pal, title, Some(desc.into()), control),
             )
         };
-        let about_rows: Vec<(String, AnyElement)> = vec![
-            row(
-                i18n::t("about.version"),
-                i18n::t("about.version.desc"),
-                ver_control,
-            ),
-            row(
-                i18n::t("about.license"),
-                i18n::t("about.license.desc"),
-                license_control,
-            ),
-        ];
+        let about_rows: Vec<(String, AnyElement)> = vec![row(
+            i18n::t("about.license"),
+            i18n::t("about.license.desc"),
+            license_control,
+        )];
         let link_rows: Vec<(String, AnyElement)> = vec![
             row(
                 i18n::t("about.repo"),
@@ -8541,12 +8574,6 @@ impl AppView {
             }))
             .into_any_element(),
         ));
-        let update_rows: Vec<(String, AnyElement)> = vec![row(
-            i18n::t("about.update.check"),
-            i18n::t("about.update.check.desc"),
-            update_control,
-        )];
-
         // —— 分组数据:按分类/分组组织,搜索时跨分类过滤 ——
         type SettingsGroup = (
             usize,
@@ -8583,7 +8610,6 @@ impl AppView {
             (7, i18n::t("about.group.app"), about_rows, None),
             (7, i18n::t("about.group.links"), link_rows, github_action),
             (7, i18n::t("about.group.oss"), oss_rows, None),
-            (7, i18n::t("about.group.update"), update_rows, None),
         ];
         let page_titles = [
             i18n::t("settings.group.appearance"),
@@ -9015,6 +9041,24 @@ impl AppView {
         } else {
             None
         };
+        // 关于页:版本号与更新检查都收进页头右侧,页内只留许可证等静态信息
+        let about_actions: Option<AnyElement> = if tab_sel == 6 && !searching {
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(320.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .child(ver_control)
+                    .child(update_control)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let page_head = div()
             .flex()
             .items_center()
@@ -9025,7 +9069,8 @@ impl AppView {
             .pb(px(10.0))
             .child(head_text)
             .children(cfg_actions)
-            .children(ts_actions);
+            .children(ts_actions)
+            .children(about_actions);
 
         // —— 左侧分类导航 ——
         let mut nav = div()
