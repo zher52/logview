@@ -128,6 +128,77 @@ struct TlSrc {
     done: bool,
 }
 
+/// 菜单栏动作(macOS):关于 / 设置 / 帮助 / 退出
+#[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
+#[action(namespace = logview)]
+pub struct MenuAbout;
+
+#[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
+#[action(namespace = logview)]
+pub struct MenuSettings;
+
+#[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
+#[action(namespace = logview)]
+pub struct MenuHelp;
+
+#[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
+#[action(namespace = logview)]
+pub struct MenuQuit;
+
+/// 菜单动作落到的界面命令(渲染时再执行,需要 Window)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuCmd {
+    About,
+    Settings,
+    Help,
+}
+
+/// 主视图句柄:菜单在应用层派发,通过它把命令转交给窗口
+static VIEW: std::sync::OnceLock<gpui_kit::WeakEntity<AppView>> = std::sync::OnceLock::new();
+
+/// 安装应用菜单栏(macOS 的「关于 / 设置 / 退出 / 帮助」入口)
+pub fn install_menus(cx: &mut gpui_kit::App) {
+    use gpui_kit::{Menu, MenuItem};
+
+    cx.on_action(|_: &MenuQuit, cx: &mut gpui_kit::App| cx.quit());
+    cx.on_action(|_: &MenuAbout, cx: &mut gpui_kit::App| dispatch_menu(MenuCmd::About, cx));
+    cx.on_action(|_: &MenuSettings, cx: &mut gpui_kit::App| dispatch_menu(MenuCmd::Settings, cx));
+    cx.on_action(|_: &MenuHelp, cx: &mut gpui_kit::App| dispatch_menu(MenuCmd::Help, cx));
+
+    cx.set_menus(vec![
+        Menu::new(i18n::t("app.name")).items(vec![
+            MenuItem::action(i18n::t("menu.about"), MenuAbout),
+            MenuItem::separator(),
+            MenuItem::action(i18n::t("menu.settings"), MenuSettings),
+            MenuItem::separator(),
+            MenuItem::action(i18n::t("menu.quit"), MenuQuit),
+        ]),
+        Menu::new(i18n::t("menu.help")).items(vec![MenuItem::action(
+            i18n::t("menu.help.shortcuts"),
+            MenuHelp,
+        )]),
+    ]);
+}
+
+/// 菜单项 → 主视图命令(需要 Window 的动作留到渲染时执行)
+fn dispatch_menu(cmd: MenuCmd, cx: &mut gpui_kit::App) {
+    if let Some(v) = VIEW.get().and_then(|w| w.upgrade()) {
+        v.update(cx, |v, cx| {
+            v.pending_menu = Some(cmd);
+            cx.notify();
+        });
+    }
+}
+
+/// 聚合前的来源快照:用于「取消聚合」把时间线拆回原标签
+struct AggSrc {
+    title: String,
+    title_id: Option<&'static str>,
+    params: SourceParams,
+    enabled_ids: Vec<String>,
+    anchor_ms: i64,
+}
+
 /// 单个日志标签:worker 通道 + 行存储 + 检索/过滤状态 + 视图管线
 pub struct Tab {
     id: u64,
@@ -207,6 +278,8 @@ pub struct Tab {
     exit_note: Option<(String, bool)>,
     /// 时间线合并:多个来源共用一个行存储(Some = 时间线标签,空表示还没有来源)
     timeline: Option<Vec<TlSrc>>,
+    /// 由聚合生成的时间线所保留的原标签快照(非空才提供「取消聚合」)
+    agg_src: Vec<AggSrc>,
     /// 单源标签的时间戳推导状态(时间线由每个来源各自持有)
     stamp: Stamper,
     /// 时间过滤(Unix 毫秒,闭区间;None = 不限)
@@ -366,6 +439,7 @@ impl Tab {
             pending_scroll_top: false,
             exit_note: None,
             timeline: None,
+            agg_src: Vec::new(),
             stamp,
             time_from: None,
             time_to: None,
@@ -429,6 +503,7 @@ impl Tab {
             pending_scroll_top: false,
             exit_note: None,
             timeline: None,
+            agg_src: Vec::new(),
             stamp: Stamper::new(ts.clone(), None, crate::timestamps::local_offset_secs()),
             time_from: None,
             time_to: None,
@@ -1625,6 +1700,8 @@ fn link_at_cursor(
 
 /// 主视图:持有全部标签与全局 UI 状态
 pub struct AppView {
+    /// 菜单栏命令(渲染时消费,需要 Window)
+    pending_menu: Option<MenuCmd>,
     tabs: Vec<Tab>,
     active: usize,
     /// 多选待聚合的标签 id(⌘/Ctrl+点击标签加入;聚合后清空)
@@ -1688,6 +1765,7 @@ impl AppView {
         paths: Vec<std::path::PathBuf>,
         settings: Settings,
     ) -> Self {
+        let _ = VIEW.set(cx.entity().downgrade());
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("search.placeholder")));
 
@@ -1709,6 +1787,7 @@ impl AppView {
             off_bottom_frames: 0,
             dialog: Dialog::None,
             settings_panel: None,
+            pending_menu: None,
             config_menu: None,
             settings_rev: 0,
             cred_notice,
@@ -2005,12 +2084,21 @@ impl AppView {
         self.next_tab_id += 1;
         tl.follow = true;
         let mut members: Vec<TlSrc> = Vec::new();
+        let mut agg_src: Vec<AggSrc> = Vec::new();
         // 级别配置取并集:命令源带自己的配置(如 logcat),否则后续实时行判级会变
         let mut enabled = tl.enabled_ids.clone();
         for mut t in taken {
             let Some(params) = t.params.clone() else {
                 continue;
             };
+            // 取消聚合时按这份快照重新打开原标签
+            agg_src.push(AggSrc {
+                title: t.display_title(),
+                title_id: t.title_id,
+                params: params.clone(),
+                enabled_ids: t.enabled_ids.clone(),
+                anchor_ms: t.anchor_ms,
+            });
             let src = members.len() as u8;
             // 级别继承链从原标签最后一条已知级别接上(时间继承链直接沿用 Stamper)
             let prev_level = t.store.last_level();
@@ -2047,6 +2135,7 @@ impl AppView {
         // can_aggregate 保证每个被取出的标签都有 params,这里只是防御性断言
         debug_assert!(members.len() >= 2);
         tl.timeline = Some(members);
+        tl.agg_src = agg_src;
         tl.enabled_ids = enabled;
         tl.recompile(&self.settings.configs);
         tl.rebuild_view();
@@ -2058,6 +2147,36 @@ impl AppView {
             .update(cx, |s, cx| s.set_value(q, window, cx));
         cx.notify();
         true
+    }
+
+    /// 把设置面板切到指定页(0 外观 / 6 快捷键 / 7 关于)
+    fn settings_goto(&mut self, page: usize) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.tab = page.min(SETTINGS_PAGE_COUNT.saturating_sub(1));
+        }
+    }
+
+    /// 取消聚合:关闭时间线,按快照把原标签重新打开(来源会重新读取)
+    fn ungroup_timeline(&mut self, ti: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ti >= self.tabs.len() || self.tabs[ti].agg_src.is_empty() {
+            return;
+        }
+        let srcs = std::mem::take(&mut self.tabs[ti].agg_src);
+        self.close_tab(ti, window, cx);
+        let start = self.tabs.len();
+        for s in srcs {
+            let mut t = Tab::open(&self.settings, s.params);
+            t.id = self.next_tab_id;
+            self.next_tab_id += 1;
+            t.title = s.title;
+            t.title_id = s.title_id;
+            t.enabled_ids = s.enabled_ids;
+            t.anchor_ms = s.anchor_ms;
+            self.tabs.push(t);
+        }
+        self.active = start.min(self.tabs.len().saturating_sub(1));
+        self.rows_cache.invalidate();
+        cx.notify();
     }
 
     /// ⌘/Ctrl+点击标签:加入或移出待聚合集合
@@ -5283,7 +5402,7 @@ impl AppView {
                     .max_w(px(560.0))
                     .child(
                         svg()
-                            .path("icons/timeline.svg")
+                            .path("icons/git-merge.svg")
                             .w(px(30.0))
                             .h(px(30.0))
                             .text_color(theme::hex(pal.primary)),
@@ -10887,29 +11006,45 @@ impl AppView {
                     // 右键:关闭 / 关闭其他(egui 版同)
                     .context_menu({
                         let ent = ent_tab.clone();
+                        let can_agg = self.tabs.get(idx).is_some_and(Self::can_aggregate);
+                        let can_ungroup = self.tabs.get(idx).is_some_and(|t| !t.agg_src.is_empty());
                         move |menu, _window, _cx| {
-                            menu.item(PopupMenuItem::new(i18n::t("common.close")).on_click({
-                                let ent = ent.clone();
-                                move |_, w, cx| {
-                                    ent.update(cx, |v, cx| v.close_tab(idx, w, cx));
-                                }
-                            }))
-                            .item(PopupMenuItem::new(i18n::t("tab.close_others")).on_click({
-                                let ent = ent.clone();
-                                move |_, w, cx| {
-                                    ent.update(cx, |v, cx| v.close_other_tabs(idx, w, cx));
-                                }
-                            }))
-                            .item(
-                                PopupMenuItem::new(i18n::t("tab.aggregate")).on_click({
+                            let mut menu = menu
+                                .item(PopupMenuItem::new(i18n::t("common.close")).on_click({
                                     let ent = ent.clone();
-                                    move |_, _w, cx| {
-                                        ent.update(cx, |v, cx| {
-                                            v.open_aggregate_dialog(Some(tab_id), cx)
-                                        });
+                                    move |_, w, cx| {
+                                        ent.update(cx, |v, cx| v.close_tab(idx, w, cx));
                                     }
-                                }),
-                            )
+                                }))
+                                .item(PopupMenuItem::new(i18n::t("tab.close_others")).on_click({
+                                    let ent = ent.clone();
+                                    move |_, w, cx| {
+                                        ent.update(cx, |v, cx| v.close_other_tabs(idx, w, cx));
+                                    }
+                                }));
+                            if can_agg {
+                                menu = menu.item(
+                                    PopupMenuItem::new(i18n::t("tab.aggregate")).on_click({
+                                        let ent = ent.clone();
+                                        move |_, _w, cx| {
+                                            ent.update(cx, |v, cx| {
+                                                v.open_aggregate_dialog(Some(tab_id), cx)
+                                            });
+                                        }
+                                    }),
+                                );
+                            }
+                            if can_ungroup {
+                                menu = menu.item(
+                                    PopupMenuItem::new(i18n::t("tab.ungroup")).on_click({
+                                        let ent = ent.clone();
+                                        move |_, w, cx| {
+                                            ent.update(cx, |v, cx| v.ungroup_timeline(idx, w, cx));
+                                        }
+                                    }),
+                                );
+                            }
+                            menu
                         }
                     })
                     .child(
@@ -10981,7 +11116,7 @@ impl AppView {
                     .hover(|s| s.bg(theme::hex(pal.fill_hover)))
                     .child(
                         svg()
-                            .path("icons/timeline.svg")
+                            .path("icons/git-merge.svg")
                             .w(px(14.0))
                             .h(px(14.0))
                             .text_color(theme::hex(pal.primary)),
@@ -12050,6 +12185,23 @@ impl Drop for AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(cmd) = self.pending_menu.take() {
+            match cmd {
+                MenuCmd::About => {
+                    self.open_settings_tab(None, window, cx);
+                    self.settings_goto(7);
+                }
+                MenuCmd::Settings => {
+                    self.open_settings_tab(None, window, cx);
+                    self.settings_goto(0);
+                }
+                MenuCmd::Help => {
+                    self.open_settings_tab(None, window, cx);
+                    self.settings_goto(6);
+                }
+            }
+            cx.notify();
+        }
         self.view(window, cx)
     }
 }

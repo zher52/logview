@@ -670,6 +670,12 @@
 
 # ---- 标签页聚合 ----
 "tab.aggregate" = "聚合到新时间线…"
+"tab.ungroup" = "取消聚合"
+"menu.about" = "关于 日志查看器"
+"menu.settings" = "设置…"
+"menu.quit" = "退出 日志查看器"
+"menu.help" = "帮助"
+"menu.help.shortcuts" = "快捷键与用法"
 "tab.aggregate.hint" = "把已选标签合并成一个时间线(接管现有内容,不重新读取)"
 "tab.aggregate.picked" = "已选 {n} 个标签,点此聚合"
 "agg.title" = "聚合标签页"

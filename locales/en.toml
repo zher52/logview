@@ -670,6 +670,12 @@
 
 # ---- tab aggregation ----
 "tab.aggregate" = "Aggregate into new timeline…"
+"tab.ungroup" = "Ungroup timeline"
+"menu.about" = "About Log Viewer"
+"menu.settings" = "Settings…"
+"menu.quit" = "Quit Log Viewer"
+"menu.help" = "Help"
+"menu.help.shortcuts" = "Shortcuts and usage"
 "tab.aggregate.hint" = "Merge the selected tabs into one timeline (takes over their content, no re-read)"
 "tab.aggregate.picked" = "{n} tabs selected, click to aggregate"
 "agg.title" = "Aggregate tabs"
