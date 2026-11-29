@@ -9041,8 +9041,8 @@ impl AppView {
         } else {
             None
         };
-        // 关于页:版本号与更新检查都收进页头右侧,页内只留许可证等静态信息
-        let about_actions: Option<AnyElement> = if tab_sel == 6 && !searching {
+        // 关于页(第 7 页,与 page_titles 顺序一致):版本号与更新检查都收进页头右侧
+        let about_actions: Option<AnyElement> = if tab_sel == 7 && !searching {
             Some(
                 div()
                     .flex_shrink_0()
