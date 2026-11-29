@@ -9358,7 +9358,7 @@ impl AppView {
     fn drain_timeline(
         &mut self,
         ti: usize,
-        host_prompts: &mut Vec<(u64, crate::source::HostKeyInfo)>,
+        host_prompts: &mut Vec<(u64, crate::session::HostKeyInfo)>,
     ) -> (usize, bool) {
         let tab = &mut self.tabs[ti];
         let Tab {

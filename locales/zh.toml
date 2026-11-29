@@ -657,7 +657,6 @@
 "settings.group.timestamps" = "时间格式"
 "settings.section.timestamps.desc" = "行内时间戳的识别格式:内置配置 + 自定义配置,按顺序尝试"
 "ts.add" = "新增配置"
-"ts.name" = "名称"
 "ts.enabled" = "启用"
 "ts.saved" = "已保存,已打开标签的行时间已重算"
 "ts.empty" = "还没有可用的时间格式配置"

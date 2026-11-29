@@ -657,7 +657,6 @@
 "settings.group.timestamps" = "Time formats"
 "settings.section.timestamps.desc" = "Timestamp patterns: built-in plus custom configs, tried in order"
 "ts.add" = "New config"
-"ts.name" = "Name"
 "ts.enabled" = "Enabled"
 "ts.saved" = "Saved; timestamps in open tabs were recomputed"
 "ts.empty" = "No time format configs yet"
