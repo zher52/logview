@@ -447,10 +447,15 @@ Recently completed (0.3 – 0.5):
 - [x] Reuse of connected SSH sessions (tabs on the same host with the same credentials share one
   session, so path links open without reconnecting; the connection closes 30 s after the last tab)
 - [x] HTTP authentication (Basic / Bearer / API key / custom headers)
+- [x] Merged timeline across sources: local files, SSH files, HTTP logs and command output in one
+  view, ordered by the timestamp inside each line (works for history and live output; lines without
+  their own time inherit the previous line of the same source), with time-range filtering; open tabs
+  can be merged via the tab context menu ("Aggregate into new timeline…") or ⌘/Ctrl multi-select
+  (their content and workers are taken over, nothing is re-read)
 
 Planned:
 
-- [ ] Merged multi-file view / timeline (sort across tabs by time, unified search)
+- [ ] Grouped-by-source view of unified search results in the timeline
 - [ ] Graphical command-preset editor (currently edit `command_presets` in the settings file)
 - [ ] Automatic updates (needs code signing and Apple notarisation, which are not available yet;
   "check for updates + manual download" stands in for now)

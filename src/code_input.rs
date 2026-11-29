@@ -270,9 +270,160 @@ pub fn decorations(src: &str, light: bool) -> Vec<TextDecoration> {
     out
 }
 
+/// chrono 格式串里的合法指令字符(不含修饰符与前缀)
+fn is_chrono_spec(c: u8) -> bool {
+    // chrono 的格式说明符(修饰符 - _ 0 ^ # : 由调用方先行消费)
+    matches!(
+        c,
+        b'Y' | b'C'
+            | b'y'
+            | b'm'
+            | b'b'
+            | b'B'
+            | b'h'
+            | b'd'
+            | b'e'
+            | b'a'
+            | b'A'
+            | b'w'
+            | b'u'
+            | b'U'
+            | b'W'
+            | b'V'
+            | b'G'
+            | b'g'
+            | b'j'
+            | b'D'
+            | b'x'
+            | b'F'
+            | b'v'
+            | b'H'
+            | b'k'
+            | b'I'
+            | b'l'
+            | b'P'
+            | b'p'
+            | b'M'
+            | b'S'
+            | b'f'
+            | b'R'
+            | b'T'
+            | b'X'
+            | b'r'
+            | b'Z'
+            | b'z'
+            | b's'
+            | b't'
+            | b'n'
+            | b'+'
+            | b'%'
+    )
+}
+
+/// 生成一条 chrono 格式串的着色装饰
+///
+/// `%` 开头的指令串(含 `- _ 0 ^ # :` 修饰符、宽度与 `%.f` 精度)按指令上色;
+/// 不认识的指令标红,便于在设置页直接看出写错的格式。
+pub fn chrono_decorations(src: &str, light: bool) -> Vec<TextDecoration> {
+    let cc = theme::code_colors(light);
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut lit = 0usize;
+    while i < n {
+        if b[i] != b'%' {
+            i += char_len(src, i);
+            continue;
+        }
+        if lit < i {
+            out.push(TextDecoration::new(
+                lit..i,
+                HighlightStyle {
+                    color: Some(theme::hex(cc.plain)),
+                    ..Default::default()
+                },
+            ));
+        }
+        let start = i;
+        i += 1;
+        // 修饰符可叠加:%- _ 0 ^ # :(如 %-d、%:z、%#z)
+        while i < n && matches!(b[i], b'-' | b'_' | b'0' | b'^' | b'#' | b':') {
+            i += 1;
+        }
+        // 精度点与宽度(%.3f / %3f)
+        let mut had_dot = false;
+        if i < n && b[i] == b'.' {
+            had_dot = true;
+            i += 1;
+        }
+        while i < n && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let valid = if i < n {
+            let spec = b[i];
+            i += char_len(src, i);
+            if had_dot {
+                spec == b'f'
+            } else {
+                is_chrono_spec(spec)
+            }
+        } else {
+            false
+        };
+        // 合法指令用转义色,写错的指令用分支红,便于一眼发现
+        let hex = if valid { cc.escape } else { cc.alt };
+        out.push(TextDecoration::new(
+            start..i,
+            HighlightStyle {
+                color: Some(theme::hex(hex)),
+                ..Default::default()
+            },
+        ));
+        lit = i;
+    }
+    if lit < n {
+        out.push(TextDecoration::new(
+            lit..n,
+            HighlightStyle {
+                color: Some(theme::hex(cc.plain)),
+                ..Default::default()
+            },
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrono_format_directives_are_tokenized() {
+        let src = "%Y-%m-%d %H:%M:%S%.3f %:z %Q 文本";
+        let out = chrono_decorations(src, false);
+        // 覆盖全文、区间不重叠
+        let mut at = 0;
+        for d in &out {
+            assert!(d.range.start >= at);
+            assert!(src.is_char_boundary(d.range.start) && src.is_char_boundary(d.range.end));
+            at = d.range.end;
+        }
+        assert_eq!(at, src.len());
+        // %Q 非法:该片段用错误色(与合法指令不同)
+        let bad = out
+            .iter()
+            .find(|d| &src[d.range.clone()] == "%Q")
+            .expect("应包含 %Q 片段");
+        let good = out
+            .iter()
+            .find(|d| &src[d.range.clone()] == "%Y")
+            .expect("应包含 %Y 片段");
+        assert_ne!(
+            bad.style.color, good.style.color,
+            "非法指令必须与合法指令不同色"
+        );
+    }
 
     /// 词法片段必须首尾相接、覆盖全文,且不切断 UTF-8 字符
     fn check(src: &str) -> Vec<(Range<usize>, RxTok)> {

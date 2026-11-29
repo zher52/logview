@@ -7,6 +7,7 @@
 //! 追加时增量维护 view/matched;检索与级别变化时全量重建。
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use std::cell::RefCell;
@@ -39,7 +40,7 @@ use crate::ansi::{AnsiColor, AnsiSpan};
 use crate::command::{self, CommandPlan, CommandPreset, PresetField};
 use crate::i18n;
 use crate::level::{level_names, Engine, LevelConfig, LEVEL_COUNT, SEP};
-use crate::lines::LineStore;
+use crate::lines::{LineSplitter, LineStore};
 use crate::links::{self, LinkKind};
 use crate::search::{self, Matcher, SearchState};
 use crate::secrets::{self, Secret};
@@ -48,10 +49,11 @@ use crate::store::{self, Recent, Settings};
 use crate::tail;
 use crate::tail::{Cmd, Msg};
 use crate::theme::{self, Palette};
+use crate::timestamps::{Engine as TsEngine, Stamper, TimestampConfig};
 
 /// 设置页分类数(外观 / 日志 / 分析配置 / 连接 / 快捷键 / 关于)
 /// 新增分类时:同步更新 page_titles、page_descs、侧栏导航与 groups_all 的页码
-const SETTINGS_PAGE_COUNT: usize = 7;
+const SETTINGS_PAGE_COUNT: usize = 8;
 
 /// 项目坐标:发布仓库、「关于」页链接与检查更新的唯一来源
 const REPO_URL: &str = "https://github.com/zher52/logview";
@@ -96,6 +98,34 @@ struct FoldMark {
     /// 折叠时隐藏的续行数
     hidden: u32,
     expanded: bool,
+}
+
+/// 时间线里的一个日志源
+///
+/// 每个来源保留自己的 worker、残行缓冲、时间戳/级别继承链:合并只发生在行存储,
+/// 切分与标注互不干扰(否则别的源的续行会打断本源的堆栈继承)。
+struct TlSrc {
+    id: u64,
+    label: String,
+    params: SourceParams,
+    cmd_tx: crossbeam_channel::Sender<Cmd>,
+    msg_rx: crossbeam_channel::Receiver<Msg>,
+    stamp: Stamper,
+    /// 本源上一条已知级别
+    prev_level: u8,
+    splitter: LineSplitter,
+    /// 时间锚点(本地文件取 mtime,其余取打开时刻),历史重载时重新定位
+    anchor_ms: i64,
+    bytes: u64,
+    total: u64,
+    loading: Option<(u64, u64)>,
+    err: Option<String>,
+    /// 命令退出/自动重试等提示(文案, 是否异常)
+    note: Option<(String, bool)>,
+    /// 源不支持跟随(HTTP 无 Range / 静态文件末尾)
+    no_follow: bool,
+    /// 历史加载已完成(有 Follow 能力的源保持 false)
+    done: bool,
 }
 
 /// 单个日志标签:worker 通道 + 行存储 + 检索/过滤状态 + 视图管线
@@ -175,6 +205,17 @@ pub struct Tab {
     pending_scroll_top: bool,
     /// 命令退出提示(文案, 是否异常);有新输出时清除
     exit_note: Option<(String, bool)>,
+    /// 时间线合并:多个来源共用一个行存储(Some = 时间线标签,空表示还没有来源)
+    timeline: Option<Vec<TlSrc>>,
+    /// 单源标签的时间戳推导状态(时间线由每个来源各自持有)
+    stamp: Stamper,
+    /// 时间过滤(Unix 毫秒,闭区间;None = 不限)
+    time_from: Option<i64>,
+    time_to: Option<i64>,
+    /// 时间格式解析引擎(设置里的时间格式配置编译结果)
+    ts: Arc<TsEngine>,
+    /// 本标签时间戳的锚点(本地文件 mtime;其余为打开时刻)
+    anchor_ms: i64,
 }
 
 /// 代码文件标签页的状态
@@ -269,6 +310,13 @@ impl Tab {
         };
         let engine = Engine::compile_ids_preferring(&settings.configs, &enabled_ids, prefer);
         let stream = matches!(&params, SourceParams::Command { .. });
+        let ts = Arc::new(TsEngine::compile(&settings.ts_configs));
+        let anchor_ms = source_anchor_ms(&params);
+        let stamp = Stamper::new(
+            ts.clone(),
+            Some(anchor_ms),
+            crate::timestamps::local_offset_secs(),
+        );
         Tab {
             id: 0,
             title,
@@ -317,6 +365,12 @@ impl Tab {
             stream,
             pending_scroll_top: false,
             exit_note: None,
+            timeline: None,
+            stamp,
+            time_from: None,
+            time_to: None,
+            ts,
+            anchor_ms,
         }
     }
 
@@ -325,6 +379,7 @@ impl Tab {
         let (tx, _cmd_rx) = crossbeam_channel::unbounded::<Cmd>();
         let (_msg_tx, rx) = crossbeam_channel::unbounded::<Msg>();
         let enabled_ids = Self::default_enabled(settings);
+        let ts = Arc::new(TsEngine::compile(&settings.ts_configs));
         Tab {
             id: 0,
             title: String::new(),
@@ -373,7 +428,24 @@ impl Tab {
             stream: false,
             pending_scroll_top: false,
             exit_note: None,
+            timeline: None,
+            stamp: Stamper::new(ts.clone(), None, crate::timestamps::local_offset_secs()),
+            time_from: None,
+            time_to: None,
+            ts,
+            anchor_ms: crate::timestamps::now_ms(),
         }
+    }
+
+    /// 时间线标签页:把多个日志源按时间合并到同一视图;没有来源时显示添加引导
+    fn timeline(settings: &Settings) -> Tab {
+        let mut t = Tab::blank(settings);
+        t.welcome = false;
+        t.title_id = Some("tab.timeline");
+        t.title = String::new();
+        t.timeline = Some(Vec::new());
+        t.follow = true;
+        t
     }
 
     /// 设置标签页:与空白页相同的占位结构,内容由 AppView.settings_panel 渲染
@@ -393,7 +465,8 @@ impl Tab {
         t.title_id = None;
         t.follow = false;
         t.no_follow = true;
-        t.store.push_bytes(text.as_bytes(), &t.engine, None);
+        t.store
+            .push_bytes(text.as_bytes(), &t.engine, None, None, 0);
         t.rebuild_view();
         t.rebuild_matched();
         t
@@ -411,8 +484,13 @@ impl Tab {
         t.follow = false;
         t.no_follow = true;
         // 代码文件不做级别分析,否则会被行内单词误染色
-        t.store
-            .push_bytes(text.as_bytes(), &crate::code::no_level_engine(), None);
+        t.store.push_bytes(
+            text.as_bytes(),
+            &crate::code::no_level_engine(),
+            None,
+            None,
+            0,
+        );
         t.rebuild_view();
         t.rebuild_matched();
         t.code = Some(CodeDoc {
@@ -471,13 +549,46 @@ impl Tab {
     fn rebuild_view(&mut self) {
         self.view.clear();
         self.view.reserve(self.store.lines.len());
-        for (i, line) in self.store.lines.iter().enumerate() {
-            if self.passes(self.display_level(line), &line.text) {
+        for i in 0..self.store.lines.len() {
+            if self.passes(&self.store.lines[i]) {
                 self.view.push(i as u32);
             }
         }
         self.rebuild_rows();
         self.view_gen = self.view_gen.wrapping_add(1);
+    }
+
+    /// 尾部新增行的增量维护(匹配集 / 可见行 / 虚拟行)
+    ///
+    /// 只在「新行追加在末尾」时可用:时间线合并把迟到行插到中间、
+    /// 环形丢弃让下标整体前移,这两种情况必须走全量重建。
+    fn incremental_grow(&mut self, from: usize) {
+        let n = self.store.len();
+        let folding = self.folding();
+        for i in from..n {
+            let (hit, visible) = {
+                let line = &self.store.lines[i];
+                (
+                    self.matcher.as_ref().is_some_and(|m| m.matches(&line.text)),
+                    self.passes(line),
+                )
+            };
+            if hit {
+                self.matched.push(i as u32);
+            }
+            if visible {
+                self.view.push(i as u32);
+                if folding {
+                    // 末组可能被延长,消息处理完后统一重建
+                    self.rows_dirty = true;
+                } else {
+                    self.rows.push(Row {
+                        line: i as u32,
+                        fold: None,
+                    });
+                }
+            }
+        }
     }
 
     /// 行在界面上的级别:开启跟随时无级别行沿用上一条已知级别
@@ -579,16 +690,27 @@ impl Tab {
     }
 
     /// 行是否可见:分隔行恒显;隐藏级别与过滤模式叠加
-    fn passes(&self, level: u8, text: &str) -> bool {
-        if level == SEP {
+    fn passes(&self, line: &crate::lines::Line) -> bool {
+        if line.level == SEP {
             return true;
         }
+        let level = self.display_level(line);
         let l = level as usize;
         if l < LEVEL_COUNT && self.hidden[l] {
             return false;
         }
+        // 时间过滤:行内时间与继承时间都参与,口径与合并排序一致
+        if self.time_from.is_some() || self.time_to.is_some() {
+            let Some(ts) = line.ts else { return false };
+            if self.time_from.is_some_and(|lo| ts < lo) {
+                return false;
+            }
+            if self.time_to.is_some_and(|hi| ts > hi) {
+                return false;
+            }
+        }
         if self.filter_mode {
-            return self.matcher.as_ref().is_none_or(|m| m.matches(text));
+            return self.matcher.as_ref().is_none_or(|m| m.matches(&line.text));
         }
         true
     }
@@ -609,6 +731,52 @@ impl Tab {
 
     fn recompile(&mut self, configs: &[LevelConfig]) {
         self.engine = Engine::compile_ids(configs, &self.enabled_ids);
+    }
+
+    /// 时间格式配置变更后重建引擎,并按各来源的继承链重算所有行的 `ts`
+    ///
+    /// 继承链逐源推进(合并视图里各源仍保持自身顺序),重算后的状态写回
+    /// 标签/成员,后续实时行继续沿用最后一条已知时间。
+    fn restamp(&mut self, configs: &[TimestampConfig]) {
+        self.ts = Arc::new(TsEngine::compile(configs));
+        let offset = crate::timestamps::local_offset_secs();
+        let mut chains: Vec<Stamper> = match &self.timeline {
+            Some(members) => members
+                .iter()
+                .map(|m| Stamper::new(self.ts.clone(), Some(m.anchor_ms), offset))
+                .collect(),
+            None => vec![Stamper::new(self.ts.clone(), Some(self.anchor_ms), offset)],
+        };
+        for line in &mut self.store.lines {
+            if line.level == SEP {
+                continue;
+            }
+            let Some(st) = chains.get_mut(line.src as usize) else {
+                continue;
+            };
+            match st.stamp(&line.text) {
+                Some((ms, est)) => {
+                    line.ts = Some(ms);
+                    line.est = est;
+                }
+                None => {
+                    line.ts = None;
+                    line.est = false;
+                }
+            }
+        }
+        if let Some(members) = &mut self.timeline {
+            for (k, m) in members.iter_mut().enumerate() {
+                if let Some(st) = chains.get(k) {
+                    m.stamp = st.clone();
+                }
+            }
+        } else if let Some(st) = chains.into_iter().next() {
+            self.stamp = st;
+        }
+        self.heights.clear();
+        self.heights_w = 0.0;
+        self.rebuild_view();
     }
 
     fn enabled_count(&self) -> usize {
@@ -713,6 +881,27 @@ enum Dialog {
     Cmd(CmdForm),
     /// 未知 SSH 主机:首次连接时核对指纹(TOFU)
     HostKey(HostKeyForm),
+    /// 时间线:给已有时间线追加来源
+    AddSrc,
+    /// 时间过滤(起始/结束)
+    Time(TimeForm),
+    /// 聚合已打开的标签到一个新时间线
+    Aggregate(AggForm),
+}
+
+/// 聚合弹窗状态:勾选的标签 id(用 id 而非下标,弹窗期间关闭标签也不会错位)
+struct AggForm {
+    picks: Vec<u64>,
+    err: Option<String>,
+}
+
+/// 时间过滤弹窗状态
+struct TimeForm {
+    /// 目标标签页 id(弹窗期间标签页可能被切换/关闭)
+    tab: u64,
+    from: Entity<InputState>,
+    to: Entity<InputState>,
+    err: Option<String>,
 }
 
 /// SSH 连接配置弹窗状态
@@ -909,6 +1098,19 @@ struct SettingsDialog {
     sel_config: usize,
     /// 规则编辑输入框:(正则代码框, 标志),与选中配置的 rules 对齐
     rule_inputs: Vec<(Entity<TextareaState>, Entity<InputState>)>,
+    /// 时间格式配置页:选中的配置下标
+    ts_sel: usize,
+    /// 时间格式配置编辑:名称 + 每条格式一个输入框
+    ts_name: Entity<InputState>,
+    ts_inputs: Vec<Entity<TextareaState>>,
+    /// 内置时间格式配置是否已解锁编辑(默认只读)
+    ts_unlock: bool,
+    /// 每条格式输入框是否有语法错误(逐行红框提示)
+    ts_bad: Vec<bool>,
+    /// 格式校验失败的说明
+    ts_err: Option<String>,
+    /// 保存/恢复等操作的提示
+    ts_notice: Option<String>,
     /// 正则着色装饰基于哪个主题生成(None = 尚未生成,主题切换后据此重算)
     deco_light: Option<bool>,
     // 数值参数(文本输入,停止输入后防抖生效)
@@ -1004,6 +1206,8 @@ enum SetField {
     LogFontSize,
     FontFamily,
     RuleText,
+    /// 时间格式配置:格式串
+    TsFormat,
     /// 最近打开保存条数
     RecentsLimit,
     /// 多行记录折叠行数
@@ -1038,6 +1242,8 @@ const MEASURE_CHUNK: usize = 800;
 
 /// 「显示时间戳」列宽(px):13pt 等宽下 "HH:MM:SS.mmm" 留足余量
 const TS_W: f32 = 100.0;
+/// 时间线:行首来源色标列宽
+const SRC_W: f32 = 26.0;
 
 /// 折叠图标列宽(px):开启「跟随上一条级别」时所有行统一预留,避免文本左右跳
 const FOLD_W: f32 = 16.0;
@@ -1421,6 +1627,8 @@ fn link_at_cursor(
 pub struct AppView {
     tabs: Vec<Tab>,
     active: usize,
+    /// 多选待聚合的标签 id(⌘/Ctrl+点击标签加入;聚合后清空)
+    tab_pick: Vec<u64>,
     settings: Settings,
     next_tab_id: u64,
     search_input: Entity<InputState>,
@@ -1491,6 +1699,7 @@ impl AppView {
         let mut view = Self {
             tabs: Vec::new(),
             active: 0,
+            tab_pick: Vec::new(),
             settings,
             next_tab_id: 1,
             search_input: search_input.clone(),
@@ -1627,6 +1836,23 @@ impl AppView {
         if ti >= self.tabs.len() {
             return;
         }
+        // 时间线标签:打开动作变成「追加一个来源」;代码文件不适合按时间合并,退回新标签页
+        if self.tabs[ti].timeline.is_some() {
+            let is_code = matches!(&params, SourceParams::Local { path }
+                if crate::code::lang_for_path(path).is_some());
+            if is_code {
+                self.open_source(params, remember);
+            } else {
+                let mut params = params;
+                if let Some(msg) = self.fill_from_keyring(&mut params) {
+                    self.cred_notice = Some(msg);
+                }
+                self.add_timeline_member(ti, params.clone());
+                self.record_recent_opt(params, remember);
+                self.dialog = Dialog::None;
+            }
+            return;
+        }
         let id = self.tabs[ti].id;
         // 代码/配置文件:直接用代码视图替换空白标签
         if let SourceParams::Local { path } = &params {
@@ -1648,14 +1874,461 @@ impl AppView {
         self.record_recent_opt(params, remember);
     }
 
+    /// 新建时间线标签页;已存在空时间线时直接切过去,避免堆空页
+    fn add_timeline_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.timeline.as_ref().is_some_and(|m| m.is_empty()))
+        {
+            self.dialog = Dialog::None;
+            self.switch_tab(i, window, cx);
+            return;
+        }
+        let mut t = Tab::timeline(&self.settings);
+        t.id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(t);
+        self.active = self.tabs.len() - 1;
+        self.rows_cache.invalidate();
+        self.dialog = Dialog::None;
+        self.search_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+    }
+
+    /// 给时间线标签追加一个来源(同一来源可以加多次:例如两台机器上的同名日志)
+    fn add_timeline_member(&mut self, ti: usize, params: SourceParams) {
+        let Some(tab) = self.tabs.get_mut(ti) else {
+            return;
+        };
+        if tab.timeline.is_none() {
+            return;
+        }
+        let plan = command_plan(&self.settings, &params);
+        let (cmd_tx, msg_rx) = tail::spawn(
+            params.clone(),
+            plan,
+            self.settings.poll_ms,
+            self.settings.initial_mb << 20,
+            self.settings.tail_mb << 20,
+        );
+        let anchor_ms = source_anchor_ms(&params);
+        let offset = crate::timestamps::local_offset_secs();
+        let member = TlSrc {
+            id: self.next_tab_id,
+            label: params.label(),
+            params: params.clone(),
+            cmd_tx,
+            msg_rx,
+            stamp: Stamper::new(tab.ts.clone(), Some(anchor_ms), offset),
+            prev_level: crate::level::NONE,
+            splitter: LineSplitter::new(),
+            anchor_ms,
+            bytes: 0,
+            total: 0,
+            loading: None,
+            err: None,
+            note: None,
+            no_follow: false,
+            done: false,
+        };
+        self.next_tab_id += 1;
+        if let Some(members) = tab.timeline.as_mut() {
+            members.push(member);
+        }
+        // 命令源(如 logcat)可能需要额外的级别配置:补进本标签页并重判定
+        let extra = Tab::command_level_configs(&self.settings, &params);
+        let configs = &self.settings.configs;
+        let mut changed = false;
+        for id in extra {
+            if !tab.enabled_ids.contains(&id) {
+                tab.enabled_ids.push(id);
+                changed = true;
+            }
+        }
+        if changed {
+            tab.recompile(configs);
+            tab.relevel = Some(0);
+        }
+    }
+
+    /// 能否被聚合:已打开具体来源的普通标签(时间线/欢迎页/设置页/代码页除外)
+    fn can_aggregate(t: &Tab) -> bool {
+        t.timeline.is_none() && t.params.is_some() && !t.welcome && !t.settings && t.code.is_none()
+    }
+
+    /// 把若干已打开的标签聚合成一个新的时间线标签
+    ///
+    /// 接管各自的「行数据 + worker 通道 + 时间/级别继承链」,不重新读取来源
+    /// (命令源因此不会二次执行);聚合后原标签关闭。
+    fn aggregate_tabs(
+        &mut self,
+        picks: &[u64],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut idxs: Vec<usize> = Vec::new();
+        let mut ids: Vec<u64> = Vec::new();
+        for id in picks {
+            let Some(i) = self.tabs.iter().position(|t| t.id == *id) else {
+                continue;
+            };
+            if Self::can_aggregate(&self.tabs[i]) && !idxs.contains(&i) {
+                idxs.push(i);
+                ids.push(*id);
+            }
+        }
+        idxs.sort_unstable();
+        if idxs.len() < 2 {
+            return false;
+        }
+        // 先取出(留空占位)再倒序删除,避免下标漂移
+        let mut taken: Vec<Tab> = Vec::new();
+        for &i in &idxs {
+            let t = std::mem::replace(&mut self.tabs[i], Tab::blank(&self.settings));
+            taken.push(t);
+        }
+        for &i in idxs.iter().rev() {
+            self.tabs.remove(i);
+        }
+        // 原标签的待确认主机等附属状态一并清理(worker 不 Stop:它已交给成员)
+        self.host_key_queue.retain(|(t, _)| !ids.contains(t));
+        self.tab_pick.retain(|t| !ids.contains(t));
+        if let Dialog::Time(f) = &self.dialog {
+            if ids.contains(&f.tab) {
+                self.dialog = Dialog::None;
+            }
+        }
+
+        let mut tl = Tab::timeline(&self.settings);
+        tl.id = self.next_tab_id;
+        self.next_tab_id += 1;
+        tl.follow = true;
+        let mut members: Vec<TlSrc> = Vec::new();
+        // 级别配置取并集:命令源带自己的配置(如 logcat),否则后续实时行判级会变
+        let mut enabled = tl.enabled_ids.clone();
+        for mut t in taken {
+            let Some(params) = t.params.clone() else {
+                continue;
+            };
+            let src = members.len() as u8;
+            // 级别继承链从原标签最后一条已知级别接上(时间继承链直接沿用 Stamper)
+            let prev_level = t.store.last_level();
+            let lines = std::mem::take(&mut t.store.lines);
+            // 未成行的残行交给成员自己的切行器,避免尾部半行丢失
+            let mut splitter = LineSplitter::new();
+            splitter.adopt(t.store.take_partial());
+            let done = t.loading.is_none();
+            members.push(TlSrc {
+                id: t.id,
+                label: t.display_title(),
+                params,
+                cmd_tx: t.cmd_tx.clone(),
+                msg_rx: t.msg_rx.clone(),
+                stamp: t.stamp.clone(),
+                prev_level,
+                splitter,
+                anchor_ms: t.anchor_ms,
+                bytes: t.store.bytes_loaded,
+                total: t.store.total_size,
+                loading: t.loading,
+                err: t.err.clone(),
+                note: t.exit_note.clone(),
+                no_follow: t.no_follow,
+                done,
+            });
+            tl.store.adopt_block(lines, src);
+            for id in &t.enabled_ids {
+                if !enabled.contains(id) {
+                    enabled.push(id.clone());
+                }
+            }
+        }
+        // can_aggregate 保证每个被取出的标签都有 params,这里只是防御性断言
+        debug_assert!(members.len() >= 2);
+        tl.timeline = Some(members);
+        tl.enabled_ids = enabled;
+        tl.recompile(&self.settings.configs);
+        tl.rebuild_view();
+        self.tabs.push(tl);
+        self.active = self.tabs.len() - 1;
+        self.rows_cache.invalidate();
+        let q = self.tabs[self.active].query.clone();
+        self.search_input
+            .update(cx, |s, cx| s.set_value(q, window, cx));
+        cx.notify();
+        true
+    }
+
+    /// ⌘/Ctrl+点击标签:加入或移出待聚合集合
+    fn toggle_tab_pick(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.tab_pick.iter().position(|x| *x == id) {
+            self.tab_pick.remove(pos);
+        } else if self
+            .tabs
+            .iter()
+            .any(|t| t.id == id && Self::can_aggregate(t))
+        {
+            self.tab_pick.push(id);
+        }
+        cx.notify();
+    }
+
+    /// 打开聚合弹窗:默认勾选全部可聚合的标签,`seed` 指定的那个一定在列表里
+    fn open_aggregate_dialog(&mut self, seed: Option<u64>, cx: &mut Context<Self>) {
+        let mut picks: Vec<u64> = Vec::new();
+        for t in &self.tabs {
+            if Self::can_aggregate(t) {
+                picks.push(t.id);
+            }
+        }
+        if let Some(id) = seed {
+            if self
+                .tabs
+                .iter()
+                .any(|t| t.id == id && Self::can_aggregate(t))
+                && !picks.contains(&id)
+            {
+                picks.push(id);
+            }
+        }
+        self.dialog = Dialog::Aggregate(AggForm { picks, err: None });
+        cx.notify();
+    }
+
+    fn toggle_agg_pick(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Dialog::Aggregate(f) = &mut self.dialog else {
+            return;
+        };
+        if let Some(pos) = f.picks.iter().position(|x| *x == id) {
+            f.picks.remove(pos);
+        } else {
+            f.picks.push(id);
+        }
+        f.err = None;
+        cx.notify();
+    }
+
+    fn agg_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Dialog::Aggregate(f) = &self.dialog else {
+            return;
+        };
+        let picks = f.picks.clone();
+        if !self.aggregate_tabs(&picks, window, cx) {
+            if let Dialog::Aggregate(f) = &mut self.dialog {
+                f.err = Some(i18n::t("agg.need_two").into());
+            }
+            cx.notify();
+            return;
+        }
+        self.dialog = Dialog::None;
+        cx.notify();
+    }
+
+    /// 从时间线里移除一个来源:停掉 worker 并抽掉它的行(其余来源序号顺延)
+    fn remove_timeline_member(&mut self, ti: usize, k: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(ti) else {
+            return;
+        };
+        let Some(members) = tab.timeline.as_mut() else {
+            return;
+        };
+        if k >= members.len() {
+            return;
+        }
+        let m = members.remove(k);
+        let _ = m.cmd_tx.send(Cmd::Stop);
+        tab.store.remove_source(k as u8);
+        tab.fold_state.clear();
+        tab.heights.clear();
+        tab.heights_w = 0.0;
+        tab.rebuild_matched();
+        tab.rebuild_view();
+        cx.notify();
+    }
+
+    /// 时间线里挑本地文件(与欢迎页同一套系统文件选择器)
+    fn timeline_browse(&mut self, ti: usize, cx: &mut Context<Self>) {
+        let id = self.tabs.get(ti).map(|t| t.id);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let files: Vec<String> = paths
+                    .into_iter()
+                    .filter(|p| p.is_file())
+                    .filter_map(|p| p.to_str().map(str::to_string))
+                    .collect();
+                if !files.is_empty() {
+                    this.update(cx, |v, _cx| {
+                        for path in files {
+                            let params = SourceParams::Local { path };
+                            match id.and_then(|id| {
+                                v.tabs
+                                    .iter()
+                                    .position(|t| t.id == id && t.timeline.is_some())
+                            }) {
+                                Some(ti) => v.add_timeline_member(ti, params),
+                                None => v.open_source(params, false),
+                            }
+                        }
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 打开时间过滤弹窗(回填当前区间)
+    fn open_time_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (tab_id, from, to) = (t.id, t.time_from, t.time_to);
+        let off = crate::timestamps::local_offset_secs();
+        let fmt = |ms: Option<i64>| {
+            ms.map(|v| crate::lines::fmt_local_time(v, off))
+                .unwrap_or_default()
+        };
+        let (from_txt, to_txt) = (fmt(from), fmt(to));
+        let ph = SharedString::from(i18n::t("timeline.time.placeholder"));
+        let mut mk = |text: String| {
+            cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder(ph.clone());
+                st.set_value(text, window, cx);
+                st
+            })
+        };
+        let from_e = mk(from_txt);
+        let to_e = mk(to_txt);
+        self.dialog = Dialog::Time(TimeForm {
+            tab: tab_id,
+            from: from_e,
+            to: to_e,
+            err: None,
+        });
+    }
+
+    /// 应用时间过滤:空输入表示该侧不限
+    fn time_apply(&mut self, cx: &mut Context<Self>) {
+        let Dialog::Time(f) = &self.dialog else {
+            return;
+        };
+        let (tab_id, from_txt, to_txt) = (
+            f.tab,
+            f.from.read(cx).value().to_string(),
+            f.to.read(cx).value().to_string(),
+        );
+        let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            self.dialog = Dialog::None;
+            return;
+        };
+        let off = crate::timestamps::local_offset_secs();
+        // 只有时刻时按「当前视图里最后一行的时间」补齐日期,符合用户看到的内容
+        let ref_ms = self.tabs[ti]
+            .store
+            .lines
+            .iter()
+            .rev()
+            .find_map(|l| l.ts)
+            .unwrap_or_else(crate::timestamps::now_ms);
+        let ts_engine = std::sync::Arc::new(TsEngine::compile(&self.settings.ts_configs));
+        let mut bad = false;
+        let from = match crate::timestamps::parse_bound(
+            &from_txt,
+            ts_engine.clone(),
+            ref_ms,
+            off,
+            false,
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                bad = true;
+                None
+            }
+        };
+        let to = match crate::timestamps::parse_bound(&to_txt, ts_engine, ref_ms, off, true) {
+            Ok(v) => v,
+            Err(_) => {
+                bad = true;
+                None
+            }
+        };
+        if bad {
+            if let Dialog::Time(f) = &mut self.dialog {
+                f.err = Some(i18n::t("timeline.time.invalid").to_string());
+            }
+            return;
+        }
+        if from.zip(to).is_some_and(|(a, b)| a > b) {
+            if let Dialog::Time(f) = &mut self.dialog {
+                f.err = Some(i18n::t("timeline.time.order").to_string());
+            }
+            return;
+        }
+        let tab = &mut self.tabs[ti];
+        tab.time_from = from;
+        tab.time_to = to;
+        tab.fold_state.clear();
+        tab.heights.clear();
+        tab.heights_w = 0.0;
+        tab.match_cursor = 0;
+        tab.sel_anchor = None;
+        tab.sel_focus = None;
+        tab.rebuild_matched();
+        tab.rebuild_view();
+        self.dialog = Dialog::None;
+        self.rows_cache.invalidate();
+        if self.tabs.get(ti).is_some_and(|t| !t.rows.is_empty()) {
+            self.list.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.suppress_follow_until = Some(Instant::now() + Duration::from_millis(600));
+    }
+
+    /// 清除时间过滤
+    fn time_clear(&mut self, cx: &mut Context<Self>) {
+        if self.active >= self.tabs.len() {
+            return;
+        }
+        let ti = self.active;
+        let tab = &mut self.tabs[ti];
+        tab.time_from = None;
+        tab.time_to = None;
+        tab.fold_state.clear();
+        tab.heights.clear();
+        tab.heights_w = 0.0;
+        tab.rebuild_matched();
+        tab.rebuild_view();
+        self.dialog = Dialog::None;
+        self.rows_cache.invalidate();
+        cx.notify();
+    }
+
     /// 从系统拖入本地文件:每个文件单独在新标签页打开(目录与非法路径忽略)
     fn handle_file_drop(&mut self, paths: &ExternalPaths) {
+        // 拖到时间线标签里 = 追加来源;拖到普通标签照旧每份日志新开一页
+        let tl = self
+            .tabs
+            .get(self.active)
+            .filter(|t| t.timeline.is_some())
+            .map(|t| t.id);
         for p in paths.paths() {
             if p.is_dir() {
                 continue;
             }
-            if let Some(s) = p.to_str() {
-                self.open_local(s.to_string());
+            let Some(s) = p.to_str().map(str::to_string) else {
+                continue;
+            };
+            match tl.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
+                Some(ti) if crate::code::lang_for_path(&s).is_none() => {
+                    self.add_timeline_member(ti, SourceParams::Local { path: s });
+                }
+                _ => self.open_local(s),
             }
         }
     }
@@ -1807,6 +2480,8 @@ impl AppView {
             return;
         }
         self.active = i;
+        // 普通点击切换标签时收起多选,避免残留选择造成误解
+        self.tab_pick.clear();
         self.rows_cache.invalidate(); // 强制重建行尺寸
         let q = self.tabs[i].query.clone();
         self.search_input
@@ -1826,6 +2501,7 @@ impl AppView {
         if let Some(id) = closed_id {
             // 关闭标签页时丢弃它的待确认主机,并关闭对应弹窗
             self.host_key_queue.retain(|(t, _)| *t != id);
+            self.tab_pick.retain(|t| *t != id);
             if let Dialog::HostKey(f) = &self.dialog {
                 if f.tab == id {
                     self.dialog = Dialog::None;
@@ -1974,6 +2650,20 @@ impl AppView {
             search: search.clone(),
             sel_config: 0,
             rule_inputs: Vec::new(),
+            ts_sel: 0,
+            ts_name: mk(
+                s.ts_configs
+                    .first()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
+            ts_inputs: Vec::new(),
+            ts_bad: Vec::new(),
+            ts_unlock: false,
+            ts_err: None,
+            ts_notice: None,
             deco_light: None,
             poll_ms: mk(s.poll_ms.to_string(), window, cx),
             max_lines: mk(s.max_lines.to_string(), window, cx),
@@ -2084,6 +2774,7 @@ impl AppView {
             return;
         }
         self.settings_panel = Some(self.make_settings_dialog(window, cx));
+        self.load_ts_inputs(window, cx);
         self.dialog = Dialog::None;
         match convert.filter(|ti| *ti < self.tabs.len()) {
             Some(ti) => {
@@ -2244,6 +2935,15 @@ impl AppView {
 
     /// 提交单个设置项：非法输入保留原值，字体族留空 = 跟随系统
     fn commit_set_field(&mut self, field: SetField, cx: &mut Context<Self>) {
+        if field == SetField::TsFormat {
+            // 时间格式:合法才写回并重算所有标签的行时间(非法则保留原配置并提示)
+            if self.sync_ts_inputs(cx) {
+                self.restamp_all();
+                self.schedule_save(cx);
+            }
+            cx.notify();
+            return;
+        }
         if field == SetField::RuleText {
             // 仅内容真的变了才重分析：切换配置/点到其他控件引起的失焦不再触发全量重判
             if self.sync_rule_inputs(cx) {
@@ -2272,6 +2972,7 @@ impl AppView {
         let (poll, max, initial, tail, ui_size, log_size, ui_fam, log_fam, recents_n, fold_n) =
             vals;
         match field {
+            SetField::TsFormat => {}
             SetField::PollMs => {
                 if let Ok(v) = poll.parse::<u64>() {
                     self.settings.poll_ms = v.max(200);
@@ -2663,6 +3364,371 @@ impl AppView {
         self.settings_apply(true, cx);
     }
 
+    /// 把选中的时间格式配置装进右侧编辑框(格式条数变了才重建输入实体)
+    fn load_ts_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.settings_panel.as_ref() else {
+            return;
+        };
+        let sel = d.ts_sel;
+        let same_len = self
+            .settings
+            .ts_configs
+            .get(sel)
+            .is_some_and(|c| d.ts_inputs.len() == c.formats.len());
+        if !same_len {
+            self.rebuild_ts_inputs(window, cx);
+            return;
+        }
+        let name_e = d.ts_name.clone();
+        let inputs = d.ts_inputs.clone();
+        let (name, formats) = self
+            .settings
+            .ts_configs
+            .get(sel)
+            .map(|c| (c.name.clone(), c.formats.clone()))
+            .unwrap_or_default();
+        name_e.update(cx, |s, cx| {
+            if s.value() != name {
+                s.set_value(name.clone(), window, cx);
+            }
+        });
+        let light = !cx.theme().mode.is_dark();
+        for (e, f) in inputs.iter().zip(formats.iter()) {
+            let f = f.clone();
+            e.update(cx, |s, cx| {
+                if s.value() != f {
+                    s.set_value(f.clone(), window, cx);
+                }
+                s.set_decorations(crate::code_input::chrono_decorations(&f, light), cx);
+            });
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_bad = formats
+                .iter()
+                .map(|f| !f.trim().is_empty() && crate::timestamps::validate_format(f).is_err())
+                .collect();
+            d.ts_err = None;
+        }
+    }
+
+    /// 按选中配置的格式数重建输入框,并订阅「防抖写回 / 回车与失焦立即生效」
+    fn rebuild_ts_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.settings_panel.as_ref().map(|d| d.ts_sel) else {
+            return;
+        };
+        let Some((name, formats)) = self
+            .settings
+            .ts_configs
+            .get(sel)
+            .map(|c| (c.name.clone(), c.formats.clone()))
+        else {
+            return;
+        };
+        let name_e = self.settings_panel.as_ref().map(|d| d.ts_name.clone());
+        if let Some(e) = name_e {
+            e.update(cx, |s, cx| s.set_value(name.clone(), window, cx));
+        }
+        let light = !cx.theme().mode.is_dark();
+        let mut inputs: Vec<Entity<TextareaState>> = Vec::new();
+        let mut bad_flags: Vec<bool> = Vec::new();
+        for (idx, f) in formats.iter().enumerate() {
+            let text = f.clone();
+            let bad = !text.trim().is_empty() && crate::timestamps::validate_format(&text).is_err();
+            bad_flags.push(bad);
+            let e = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(1)
+                    .soft_wrap(false) // 格式串不折行:超长时在框内横向滚动
+                    .submit_on_enter(true) // Enter 提交而不插入换行
+            });
+            e.update(cx, |s, cx| {
+                s.set_value(text.clone(), window, cx);
+                s.set_decorations(crate::code_input::chrono_decorations(&text, light), cx);
+            });
+            // 每次改动重算着色 + 防抖写回;Enter/失焦立即提交
+            cx.subscribe(&e, move |v, e, ev: &InputEvent, cx| match ev {
+                InputEvent::Change => {
+                    let light = !cx.theme().mode.is_dark();
+                    e.update(cx, |s, cx| {
+                        let text = s.value().to_string();
+                        s.set_decorations(crate::code_input::chrono_decorations(&text, light), cx);
+                    });
+                    // 行内红框:输入时就判断这条格式能否被解析
+                    let bad = {
+                        let text = e.read(cx).value().trim().to_string();
+                        !text.is_empty() && crate::timestamps::validate_format(&text).is_err()
+                    };
+                    if let Some(d) = v.settings_panel.as_mut() {
+                        if let Some(b) = d.ts_bad.get_mut(idx) {
+                            *b = bad;
+                        }
+                    }
+                    cx.notify();
+                    v.schedule_set_field(SetField::TsFormat, cx);
+                }
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    v.commit_set_field(SetField::TsFormat, cx)
+                }
+                _ => {}
+            })
+            .detach();
+            inputs.push(e);
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_inputs = inputs;
+            d.ts_bad = bad_flags;
+            d.ts_err = None;
+        }
+    }
+
+    /// 把输入框内容写回选中配置(逐行校验;有非法格式时保留原配置并提示)
+    fn sync_ts_inputs(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.settings_panel.as_ref() else {
+            return false;
+        };
+        let (sel, unlocked) = (d.ts_sel, d.ts_unlock);
+        let editable = self
+            .settings
+            .ts_configs
+            .get(sel)
+            .is_some_and(|c| !c.built_in || unlocked);
+        if !editable {
+            return false;
+        }
+        let name = d.ts_name.read(cx).value().trim().to_string();
+        let rows: Vec<String> = d
+            .ts_inputs
+            .iter()
+            .map(|e| e.read(cx).value().trim().to_string())
+            .collect();
+        let bad_flags: Vec<bool> = rows
+            .iter()
+            .map(|f| !f.is_empty() && crate::timestamps::validate_format(f).is_err())
+            .collect();
+        let mut formats: Vec<String> = Vec::new();
+        let mut bad: Option<String> = None;
+        for (f, bad_flag) in rows.iter().zip(bad_flags.iter()) {
+            if f.is_empty() {
+                continue;
+            }
+            if *bad_flag {
+                bad = Some(f.clone());
+                break;
+            }
+            formats.push(f.clone());
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_bad = bad_flags;
+        }
+        let err = if let Some(f) = bad {
+            Some(i18n::tf("ts.formats.invalid", &[("fmt", f)]))
+        } else if formats.is_empty() {
+            Some(i18n::t("ts.formats.empty").to_string())
+        } else {
+            None
+        };
+        if let Some(e) = err {
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.ts_err = Some(e);
+            }
+            return false;
+        }
+        let Some(cfg) = self.settings.ts_configs.get_mut(sel) else {
+            return false;
+        };
+        let mut changed = false;
+        if !name.is_empty() && cfg.name != name {
+            cfg.name = name;
+            changed = true;
+        }
+        if cfg.formats != formats {
+            cfg.formats = formats;
+            changed = true;
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_err = None;
+        }
+        changed
+    }
+
+    fn select_ts_config(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_ts_inputs(cx);
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_sel = i;
+            // 内置配置默认只读:每切换一次都重新上锁
+            d.ts_unlock = false;
+            d.ts_notice = None;
+        }
+        self.rebuild_ts_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 内置时间格式配置:解锁编辑 / 重新上锁
+    fn toggle_ts_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_unlock = !d.ts_unlock;
+            d.ts_err = None;
+        }
+        cx.notify();
+    }
+
+    /// 新增一套自定义时间格式配置(`%Y-%m-%d %H:%M:%S` 作起点)
+    fn add_ts_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_ts_inputs(cx);
+        let id = format!(
+            "custom-ts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_millis())
+                .unwrap_or(0)
+        );
+        self.settings.ts_configs.push(TimestampConfig {
+            id,
+            name: i18n::t("ts.new_short").into(),
+            enabled: true,
+            built_in: false,
+            formats: vec!["%Y-%m-%d %H:%M:%S".into()],
+        });
+        let idx = self.settings.ts_configs.len() - 1;
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_sel = idx;
+            d.ts_unlock = false;
+            d.ts_notice = None;
+        }
+        self.rebuild_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn del_ts_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.settings_panel.as_ref().map(|d| d.ts_sel) else {
+            return;
+        };
+        if !self
+            .settings
+            .ts_configs
+            .get(sel)
+            .is_some_and(|c| !c.built_in)
+        {
+            return;
+        }
+        self.settings.ts_configs.remove(sel);
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_sel = sel.min(self.settings.ts_configs.len().saturating_sub(1));
+            d.ts_unlock = false;
+            d.ts_notice = None;
+        }
+        self.rebuild_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 内置时间格式恢复为出厂配置
+    fn reset_ts_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.settings_panel.as_ref().map(|d| d.ts_sel) else {
+            return;
+        };
+        let Some(id) = self.settings.ts_configs.get(sel).map(|c| c.id.clone()) else {
+            return;
+        };
+        let Some(def) = crate::timestamps::builtin_configs()
+            .into_iter()
+            .find(|c| c.id == id)
+        else {
+            return;
+        };
+        if let Some(c) = self.settings.ts_configs.get_mut(sel) {
+            *c = def;
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_unlock = false;
+        }
+        self.rebuild_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 所有内置时间格式恢复出厂(自定义配置不动)
+    fn reset_all_ts_builtins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_ts_inputs(cx);
+        let defaults = crate::timestamps::builtin_configs();
+        for c in &mut self.settings.ts_configs {
+            if !c.built_in {
+                continue;
+            }
+            if let Some(def) = defaults.iter().find(|b| b.id == c.id) {
+                *c = def.clone();
+            }
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.ts_unlock = false;
+            d.ts_notice = Some(i18n::t("ts.restored").into());
+        }
+        self.rebuild_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn toggle_ts_enabled(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(c) = self.settings.ts_configs.get_mut(i) {
+            c.enabled = !c.enabled;
+        }
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 追加一条格式串(给一个常用模板,避免出现空行)
+    fn add_ts_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_ts_inputs(cx);
+        let Some(sel) = self.settings_panel.as_ref().map(|d| d.ts_sel) else {
+            return;
+        };
+        let Some(cfg) = self.settings.ts_configs.get_mut(sel) else {
+            return;
+        };
+        cfg.formats.push("%Y-%m-%d %H:%M:%S".into());
+        self.rebuild_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn del_ts_format(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_ts_inputs(cx);
+        let Some(sel) = self.settings_panel.as_ref().map(|d| d.ts_sel) else {
+            return;
+        };
+        let Some(cfg) = self.settings.ts_configs.get_mut(sel) else {
+            return;
+        };
+        // 至少保留一条格式,否则这套配置就没有意义
+        if cfg.formats.len() <= 1 || i >= cfg.formats.len() {
+            return;
+        }
+        cfg.formats.remove(i);
+        self.rebuild_ts_inputs(window, cx);
+        self.restamp_all();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 时间格式配置变化后:所有已打开的标签重算行时间(过滤结果随之更新)
+    fn restamp_all(&mut self) {
+        let configs = self.settings.ts_configs.clone();
+        for t in self.tabs.iter_mut() {
+            // 只重算真正有日志来源的标签:纯文本/代码/欢迎页没有时间语义
+            if t.params.is_some() || t.timeline.is_some() {
+                t.restamp(&configs);
+            }
+        }
+        self.rows_cache.invalidate();
+    }
+
     /// 把某个内置配置恢复为出厂规则(规则被改坏时的一键修复)
     fn reset_builtin_config(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_rule_inputs(cx);
@@ -2803,7 +3869,11 @@ impl AppView {
             self.prompt_credentials(params, msg, window, cx);
             return;
         }
-        if self.tabs.get(ti).is_some_and(|t| t.welcome) {
+        if self
+            .tabs
+            .get(ti)
+            .is_some_and(|t| t.welcome || t.timeline.is_some())
+        {
             self.open_in_tab(ti, params, false);
         } else {
             self.open_source(params, false);
@@ -2957,12 +4027,21 @@ impl AppView {
                 return;
             }
         };
+        self.open_or_append(params, false);
+    }
+
+    /// 打开一个源:欢迎页与时间线页把源放到当前标签里,其余情况新开标签
+    fn open_or_append(&mut self, params: SourceParams, remember: bool) {
         let target = self.active;
-        if self.tabs.get(target).is_some_and(|t| t.welcome) {
-            self.open_in_tab(target, params, false);
+        if self
+            .tabs
+            .get(target)
+            .is_some_and(|t| t.welcome || t.timeline.is_some())
+        {
+            self.open_in_tab(target, params, remember);
             self.dialog = Dialog::None;
         } else {
-            self.open_source(params, false);
+            self.open_source(params, remember);
         }
     }
 
@@ -3593,13 +4672,7 @@ impl AppView {
                 return;
             }
         }
-        let target = self.active;
-        if self.tabs.get(target).is_some_and(|t| t.welcome) {
-            self.open_in_tab(target, params, remember);
-            self.dialog = Dialog::None;
-        } else {
-            self.open_source(params, remember);
-        }
+        self.open_or_append(params, remember);
     }
 
     fn url_set_auth(&mut self, i: usize) {
@@ -3962,16 +5035,414 @@ impl AppView {
                 refresh_cmd_placeholders(&f.cmd, window, cx);
             }
             Dialog::Cmd(f) => refresh_cmd_placeholders(&f.fields, window, cx),
+            Dialog::AddSrc => {}
+            Dialog::Time(f) => {
+                set_input_placeholder(&f.from, i18n::t("timeline.time.placeholder"), window, cx);
+                set_input_placeholder(&f.to, i18n::t("timeline.time.placeholder"), window, cx);
+            }
             Dialog::Url(f) => {
                 set_input_placeholder(&f.user, i18n::t("ssh.username"), window, cx);
                 set_input_placeholder(&f.password, i18n::t("ssh.password"), window, cx);
                 set_input_placeholder(&f.header_value, i18n::t("http.header.value"), window, cx);
             }
-            Dialog::None | Dialog::HostKey(_) => {}
+            Dialog::None | Dialog::HostKey(_) | Dialog::Aggregate(_) => {}
         }
     }
 
     // ---- 弹层渲染 ----
+
+    /// 时间线来源条:来源色标、状态、移除;右侧是「添加来源」与时间范围
+    fn render_timeline_bar(
+        &self,
+        ti: usize,
+        pal: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(t) = self.tabs.get(ti) else {
+            return div().into_any_element();
+        };
+        let Some(members) = t.timeline.as_ref() else {
+            return div().into_any_element();
+        };
+        let off = crate::timestamps::local_offset_secs();
+        let mut chips: Vec<AnyElement> = Vec::new();
+        for (k, m) in members.iter().enumerate() {
+            let color = tl_color(pal, k);
+            let (status, status_color) = if let Some(e) = &m.err {
+                (i18n::td(e), theme::hex(pal.error))
+            } else if let Some((loaded, total)) = m.loading {
+                let pct = loaded
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_default();
+                (pct, theme::hex(pal.primary))
+            } else if let Some((note, bad)) = &m.note {
+                (
+                    i18n::td(note),
+                    theme::hex(if *bad { pal.warning } else { pal.text3 }),
+                )
+            } else if m.no_follow || m.done {
+                (
+                    i18n::t("timeline.src.done").to_string(),
+                    theme::hex(pal.text3),
+                )
+            } else {
+                (String::new(), theme::hex(pal.text3))
+            };
+            let tip = m.params.location();
+            let label = m.label.clone();
+            let mut chip = div()
+                .id(SharedString::from(format!("tl-chip-{k}")))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(4.0))
+                .bg(theme::hex(pal.fill))
+                .text_size(px(theme::scaled(11.5)))
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .max_w(px(150.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(theme::hex(pal.text1))
+                        .child(SharedString::from(label)),
+                );
+            if !status.is_empty() {
+                chip = chip.child(
+                    div()
+                        .max_w(px(120.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::scaled(10.5)))
+                        .text_color(status_color)
+                        .child(SharedString::from(status)),
+                );
+            }
+            chip = chip.child(
+                div()
+                    .id(SharedString::from(format!("tl-del-{k}")))
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(3.0))
+                    .rounded(px(3.0))
+                    .text_color(theme::hex(pal.text3))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child("×")
+                    .on_click(
+                        cx.listener(move |v, _e, _w, cx| v.remove_timeline_member(ti, k, cx)),
+                    ),
+            );
+            chips.push(
+                chip.tooltip(move |window, cx| {
+                    let tip = tip.clone();
+                    gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                        div()
+                            .max_w(px(520.0))
+                            .text_size(px(theme::scaled(11.0)))
+                            .child(tip.clone())
+                    })
+                    .build(window, cx)
+                })
+                .into_any_element(),
+            );
+        }
+        let add = div()
+            .id("tl-add")
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .text_size(px(theme::scaled(11.5)))
+            .text_color(theme::hex(pal.primary))
+            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+            .child(format!("+ {}", i18n::t("timeline.add")))
+            .on_click(cx.listener(|v, _e, _w, _cx| v.dialog = Dialog::AddSrc));
+
+        let time_on = t.time_from.is_some() || t.time_to.is_some();
+        let range = if time_on {
+            let f = t
+                .time_from
+                .map(|v| crate::lines::fmt_local_time(v, off))
+                .unwrap_or_else(|| "…".to_string());
+            let e = t
+                .time_to
+                .map(|v| crate::lines::fmt_local_time(v, off))
+                .unwrap_or_else(|| "…".to_string());
+            format!("{f} – {e}")
+        } else {
+            i18n::t("timeline.time").to_string()
+        };
+        let time_tip = if time_on {
+            i18n::t("timeline.time.on")
+        } else {
+            i18n::t("timeline.time.off")
+        };
+        let time_chip = div()
+            .id("tl-time")
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .bg(if time_on {
+                theme::hexa(pal.primary, 0.12)
+            } else {
+                theme::hex(pal.fill)
+            })
+            .text_size(px(theme::scaled(11.0)))
+            .text_color(theme::hex(if time_on { pal.primary } else { pal.text2 }))
+            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+            .child(
+                svg()
+                    .path("icons/clock.svg")
+                    .w(px(13.0))
+                    .h(px(13.0))
+                    .text_color(theme::hex(if time_on { pal.primary } else { pal.text2 })),
+            )
+            .child(SharedString::from(range))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                    div().text_size(px(theme::scaled(11.0))).child(time_tip)
+                })
+                .build(window, cx)
+            })
+            .on_click(cx.listener(|v, _e, window, cx| v.open_time_dialog(window, cx)));
+        let mut right: Vec<AnyElement> = vec![time_chip.into_any_element()];
+        if time_on {
+            right.push(
+                div()
+                    .id("tl-time-off")
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .text_color(theme::hex(pal.text3))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child("×")
+                    .on_click(cx.listener(|v, _e, _w, cx| v.time_clear(cx)))
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(theme::hex(pal.bg_bar))
+            .border_b_1()
+            .border_color(theme::hex(pal.split))
+            .overflow_hidden()
+            .children(chips)
+            .child(add)
+            .child(div().flex_1())
+            .children(right)
+            .into_any_element()
+    }
+
+    /// 空时间线的引导页:说明 + 四个来源入口
+    fn render_timeline_empty(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(ui_font)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .max_w(px(560.0))
+                    .child(
+                        svg()
+                            .path("icons/timeline.svg")
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .text_color(theme::hex(pal.primary)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(17.0)))
+                            .text_color(theme::hex(pal.text1))
+                            .child(i18n::t("timeline.title")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.5)))
+                            .text_color(theme::hex(pal.text3))
+                            .text_center()
+                            .child(i18n::t("timeline.desc")),
+                    )
+                    .child(timeline_source_links(pal, cx, ti))
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.text3))
+                            .text_center()
+                            .child(i18n::t("timeline.hint")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 给已有时间线追加来源的弹窗
+    fn render_add_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        let ti = self.active.min(self.tabs.len().saturating_sub(1));
+        let header = dlg_header(
+            i18n::t("timeline.add"),
+            pal,
+            cx.listener(|v, _e, _w, _cx| v.close_dialog()),
+        );
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .child(timeline_source_links(pal, cx, ti))
+            .child(
+                div()
+                    .text_size(px(theme::scaled(11.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("timeline.hint")),
+            );
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("tl-add-cancel", i18n::t("common.cancel"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.close_dialog())),
+            );
+        dlg_shell("dlg-tl-add", header, body, footer, pal, ui_font)
+    }
+
+    /// 时间过滤弹窗
+    fn render_time_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        let Dialog::Time(f) = &self.dialog else {
+            return div().into_any_element();
+        };
+        let err = f.err.clone().map(|e| i18n::td(&e));
+        let has_range = self
+            .tabs
+            .iter()
+            .find(|t| t.id == f.tab)
+            .is_some_and(|t| t.time_from.is_some() || t.time_to.is_some());
+        fn label(text: &'static str, pal: &'static Palette) -> AnyElement {
+            div()
+                .w(px(72.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(theme::scaled(12.0)))
+                .text_color(theme::hex(pal.text2))
+                .child(text)
+                .into_any_element()
+        }
+        let rows = vec![
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(label(i18n::t("timeline.time.from"), pal))
+                .child(div().flex_1().child(Input::new(&f.from).small()))
+                .into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(label(i18n::t("timeline.time.to"), pal))
+                .child(div().flex_1().child(Input::new(&f.to).small()))
+                .into_any_element(),
+            div()
+                .pl(px(80.0))
+                .text_size(px(theme::scaled(11.0)))
+                .text_color(theme::hex(pal.text3))
+                .child(i18n::t("timeline.time.help"))
+                .into_any_element(),
+            err.map(|e| {
+                div()
+                    .pl(px(80.0))
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.error))
+                    .child(e)
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| div().into_any_element()),
+        ];
+        let header = dlg_header(
+            i18n::t("timeline.time"),
+            pal,
+            cx.listener(|v, _e, _w, _cx| v.close_dialog()),
+        );
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .children(rows);
+        let mut footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("tl-time-cancel", i18n::t("common.cancel"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.close_dialog())),
+            );
+        if has_range {
+            footer = footer.child(
+                dlg_btn("tl-time-clear", i18n::t("timeline.time.clear"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, cx| v.time_clear(cx))),
+            );
+        }
+        let footer = footer.child(
+            dlg_btn("tl-time-ok", i18n::t("common.apply"), true, pal)
+                .on_click(cx.listener(|v, _e, _w, cx| v.time_apply(cx))),
+        );
+        dlg_shell("dlg-tl-time", header, body, footer, pal, ui_font)
+    }
 
     fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         match &self.dialog {
@@ -3980,7 +5451,111 @@ impl AppView {
             Dialog::Url(_) => Some(self.render_url_dialog(cx)),
             Dialog::Cmd(_) => Some(self.render_cmd_dialog(cx)),
             Dialog::HostKey(_) => Some(self.render_host_key_dialog(cx)),
+            Dialog::AddSrc => Some(self.render_add_dialog(cx)),
+            Dialog::Time(_) => Some(self.render_time_dialog(cx)),
+            Dialog::Aggregate(_) => Some(self.render_aggregate_dialog(cx)),
         }
+    }
+
+    /// 聚合弹窗:勾选要合并的标签页(默认全选;至少两个才能聚合)
+    fn render_aggregate_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        let Dialog::Aggregate(f) = &self.dialog else {
+            return div().into_any_element();
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for t in self.tabs.iter().filter(|t| Self::can_aggregate(t)) {
+            let id = t.id;
+            let picked = f.picks.contains(&id);
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("agg-row-{id}")))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::scaled(12.5)))
+                            .text_color(theme::hex(pal.text1))
+                            .child(t.display_title())
+                            .on_click(cx.listener(move |v, _e, _w, cx| v.toggle_agg_pick(id, cx))),
+                    )
+                    .child(
+                        switch_el(SharedString::from(format!("agg-sw-{id}")), picked, pal)
+                            .on_click(cx.listener(move |v, _e, _w, cx| v.toggle_agg_pick(id, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .py(px(10.0))
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("agg.empty"))
+                    .into_any_element(),
+            );
+        }
+        let err = f.err.clone().map(|e| i18n::td(&e));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .child(
+                div()
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text2))
+                    .child(i18n::t("agg.desc")),
+            )
+            .child(
+                div()
+                    .id("agg-list")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(320.0))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .children(err.map(|e| {
+                div()
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.error))
+                    .child(e)
+            }));
+        let header = dlg_header(
+            i18n::t("agg.title"),
+            pal,
+            cx.listener(|v, _e, _w, _cx| v.close_dialog()),
+        );
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("agg-cancel", i18n::t("common.cancel"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.close_dialog())),
+            )
+            .child(
+                dlg_btn("agg-ok", i18n::t("agg.apply"), true, pal)
+                    .on_click(cx.listener(|v, _e, window, cx| v.agg_apply(window, cx))),
+            );
+        dlg_shell("dlg-agg", header, body, footer, pal, ui_font)
     }
 
     /// SSH 连接配置弹窗
@@ -4411,6 +5986,14 @@ impl AppView {
         let port = f.info.port;
         if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
             let _ = t.cmd_tx.send(Cmd::HostKeyDecision { accept, remember });
+        } else if let Some(m) = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.timeline.as_ref())
+            .flatten()
+            .find(|m| m.id == tab_id)
+        {
+            let _ = m.cmd_tx.send(Cmd::HostKeyDecision { accept, remember });
         }
         self.cred_notice = Some(if accept {
             if remember {
@@ -4441,7 +6024,14 @@ impl AppView {
         }
         while let Some((tab, info)) = self.host_key_queue.first().cloned() {
             self.host_key_queue.remove(0);
-            if self.tabs.iter().any(|t| t.id == tab) {
+            let alive = self.tabs.iter().any(|t| t.id == tab)
+                || self
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.timeline.as_ref())
+                    .flatten()
+                    .any(|m| m.id == tab);
+            if alive {
                 self.dialog = Dialog::HostKey(HostKeyForm { tab, info });
                 return;
             }
@@ -5118,15 +6708,30 @@ impl AppView {
         let pal = theme::palette(light);
         // 正则着色装饰是颜色快照:主题切换后按新配色重算一次
         if self.settings_panel.as_ref().and_then(|d| d.deco_light) != Some(light) {
-            let inputs: Vec<Entity<TextareaState>> = self
+            let (regex_inputs, ts_inputs): (
+                Vec<Entity<TextareaState>>,
+                Vec<Entity<TextareaState>>,
+            ) = self
                 .settings_panel
                 .as_ref()
-                .map(|d| d.rule_inputs.iter().map(|(re, _)| re.clone()).collect())
+                .map(|d| {
+                    (
+                        d.rule_inputs.iter().map(|(re, _)| re.clone()).collect(),
+                        d.ts_inputs.clone(),
+                    )
+                })
                 .unwrap_or_default();
-            for e in inputs {
+            for e in regex_inputs {
                 e.update(cx, |s, cx| {
                     let text = s.value().to_string();
                     let deco = crate::code_input::decorations(&text, light);
+                    s.set_decorations(deco, cx);
+                });
+            }
+            for e in ts_inputs {
+                e.update(cx, |s, cx| {
+                    let text = s.value().to_string();
+                    let deco = crate::code_input::chrono_decorations(&text, light);
                     s.set_decorations(deco, cx);
                 });
             }
@@ -6000,6 +7605,302 @@ impl AppView {
         ));
 
         // —— 分析配置页:左侧列表 + 右侧规则编辑 ——
+        // —— 时间格式配置页:与「分析配置」同构(左列表 + 右侧详情 + 逐条格式行) ——
+        let ts_page: AnyElement = {
+            let ts_list: Vec<(String, bool, bool, usize)> = settings
+                .ts_configs
+                .iter()
+                .map(|c| (i18n::td(&c.name), c.built_in, c.enabled, c.formats.len()))
+                .collect();
+            let ts_sel = d.ts_sel.min(ts_list.len().saturating_sub(1));
+            let ts_unlock = d.ts_unlock;
+            let ts_err = d.ts_err.clone();
+            let ts_notice = d.ts_notice.clone();
+            let ts_name_e = d.ts_name.clone();
+            let ts_inputs = d.ts_inputs.clone();
+            let ts_bad = d.ts_bad.clone();
+
+            let mut list = div()
+                .id("ts-list")
+                .w(px(216.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(8.0))
+                .py(px(8.0))
+                .border_r_1()
+                .border_color(theme::hex(pal.split))
+                .bg(theme::hex(pal.bg_bar))
+                .overflow_y_scroll();
+            for (i, (name, built_in, enabled, n)) in ts_list.iter().enumerate() {
+                let on = i == ts_sel;
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("ts-item-{i}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if on {
+                            theme::hex(pal.fill)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                        .child(
+                            div()
+                                .text_size(px(theme::scaled(12.5)))
+                                .text_color(theme::hex(if on { pal.text1 } else { pal.text2 }))
+                                .child(name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div().size(px(6.0)).rounded_full().bg(theme::hex(
+                                        if *enabled { pal.success } else { pal.text3 },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme::scaled(10.5)))
+                                        .text_color(theme::hex(pal.text3))
+                                        .child(i18n::tnf(
+                                            *n as u64,
+                                            "ts.formats_count",
+                                            &[
+                                                ("n", n.to_string()),
+                                                (
+                                                    "suffix",
+                                                    if *built_in {
+                                                        i18n::t("configs.builtin_marker_alt")
+                                                            .to_string()
+                                                    } else {
+                                                        String::new()
+                                                    },
+                                                ),
+                                            ],
+                                        )),
+                                ),
+                        )
+                        .on_click(cx.listener(move |v, _e, w, cx| v.select_ts_config(i, w, cx))),
+                );
+            }
+
+            let mut detail = div()
+                .id("ts-detail")
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .px(px(22.0))
+                .py(px(18.0))
+                .overflow_y_scroll();
+            if let Some((name, built_in, enabled, _)) = ts_list.get(ts_sel).cloned() {
+                // 内置配置默认只读:解锁后才允许改名称/格式
+                let readonly = built_in && !ts_unlock;
+                let mut head = div().flex().items_center().gap(px(10.0));
+                if readonly {
+                    head = head.child(
+                        div()
+                            .text_size(px(theme::scaled(16.0)))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme::hex(pal.text1))
+                            .child(name.clone()),
+                    );
+                } else {
+                    head = head.child(div().w(px(220.0)).child(Input::new(&ts_name_e).small()));
+                }
+                head = head
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme::hex(pal.fill))
+                            .text_size(px(theme::scaled(10.5)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(if built_in {
+                                i18n::t("configs.builtin")
+                            } else {
+                                i18n::t("configs.custom")
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text2))
+                            .child(i18n::t("configs.enabled_default")),
+                    )
+                    .child(switch_el("ts-enable", enabled, pal).on_click(
+                        cx.listener(move |v, _e, _w, cx| v.toggle_ts_enabled(ts_sel, cx)),
+                    ))
+                    .child(
+                        panel_icon_btn(
+                            "ts-edit",
+                            if readonly {
+                                "icons/lock.svg"
+                            } else {
+                                "icons/edit-outline.svg"
+                            },
+                            SharedString::from(if readonly {
+                                i18n::t("configs.edit.tip")
+                            } else {
+                                i18n::t("configs.readonly.tip")
+                            }),
+                            pal,
+                        )
+                        .on_click(cx.listener(|v, _e, _w, cx| v.toggle_ts_edit(cx))),
+                    );
+                if !built_in {
+                    head = head.child(
+                        dlg_btn("ts-del", i18n::t("configs.delete"), false, pal)
+                            .on_click(cx.listener(move |v, _e, w, cx| v.del_ts_config(w, cx))),
+                    );
+                } else if !readonly {
+                    head = head.child(
+                        dlg_btn("ts-reset", i18n::t("configs.restore_default"), false, pal)
+                            .on_click(cx.listener(move |v, _e, w, cx| v.reset_ts_config(w, cx))),
+                    );
+                }
+                detail = detail.child(head);
+
+                // 逐条格式行:与规则行同样的「序号 + 输入 + 删除」布局
+                let mut fmt_rows: Vec<AnyElement> = Vec::new();
+                fmt_rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(theme::hex(pal.split))
+                        .text_size(px(theme::scaled(10.5)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(div().w(px(24.0)).child("#"))
+                        .child(div().flex_1().child(i18n::t("ts.formats")))
+                        .child(div().w(px(28.0)).child(""))
+                        .into_any_element(),
+                );
+                for (i, e) in ts_inputs.iter().enumerate() {
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .border_b_1()
+                        .border_color(theme::hex(pal.split))
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .text_size(px(theme::scaled(11.0)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(format!("{}", i + 1)),
+                        )
+                        .child({
+                            // 非法格式:输入框加红框提示(内容仍在,便于就地改)
+                            let bad = ts_bad.get(i).copied().unwrap_or(false);
+                            let box_el = div().flex_1().min_w(px(0.0)).rounded(px(6.0)).child(
+                                Textarea::new(e)
+                                    .small()
+                                    .w_full()
+                                    .readonly(readonly)
+                                    .font_family(code_mono.clone())
+                                    .text_size(px(theme::scaled(12.0)))
+                                    .text_color(theme::hex(pal.text1)),
+                            );
+                            if bad {
+                                box_el
+                                    .border_1()
+                                    .border_color(theme::hex(pal.error))
+                                    .into_any_element()
+                            } else {
+                                box_el.into_any_element()
+                            }
+                        });
+                    if !readonly {
+                        row = row.child(
+                            panel_icon_btn(
+                                SharedString::from(format!("ts-fmt-del-{i}")),
+                                "icons/delete.svg",
+                                SharedString::from(i18n::t("ts.format_del.tip")),
+                                pal,
+                            )
+                            .on_click(cx.listener(move |v, _e, w, cx| v.del_ts_format(i, w, cx))),
+                        );
+                    }
+                    fmt_rows.push(row.into_any_element());
+                }
+                let fmt_action: Option<AnyElement> = if readonly {
+                    None
+                } else {
+                    Some(
+                        panel_icon_btn(
+                            "ts-fmt-add",
+                            "icons/rule-add.svg",
+                            SharedString::from(i18n::t("ts.format_add.tip")),
+                            pal,
+                        )
+                        .on_click(cx.listener(|v, _e, w, cx| v.add_ts_format(w, cx)))
+                        .into_any_element(),
+                    )
+                };
+                detail = detail.child(settings_group(
+                    i18n::t("ts.formats"),
+                    fmt_action,
+                    fmt_rows,
+                    pal,
+                ));
+                detail = detail.child(
+                    div()
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::t("ts.formats.hint")),
+                );
+                if let Some(e) = ts_err {
+                    detail = detail.child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.error))
+                            .child(e),
+                    );
+                }
+                if let Some(n) = ts_notice {
+                    detail = detail.child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.success))
+                            .child(n),
+                    );
+                }
+            } else {
+                detail = detail.child(
+                    div()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::t("ts.empty")),
+                );
+            }
+
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .child(list)
+                .child(detail)
+                .into_any_element()
+        };
+
         let config_page: AnyElement = {
             let mut list = div()
                 .id("cfg-list")
@@ -6594,18 +8495,11 @@ impl AppView {
                 settings_row(pal, title, Some(desc.into()), control),
             )
         };
-        let about_rows: Vec<(String, AnyElement)> = vec![
-            row(
-                i18n::t("about.version"),
-                i18n::t("about.version.desc"),
-                ver_control,
-            ),
-            row(
-                i18n::t("about.license"),
-                i18n::t("about.license.desc"),
-                license_control,
-            ),
-        ];
+        let about_rows: Vec<(String, AnyElement)> = vec![row(
+            i18n::t("about.license"),
+            i18n::t("about.license.desc"),
+            license_control,
+        )];
         let link_rows: Vec<(String, AnyElement)> = vec![
             row(
                 i18n::t("about.repo"),
@@ -6680,12 +8574,6 @@ impl AppView {
             }))
             .into_any_element(),
         ));
-        let update_rows: Vec<(String, AnyElement)> = vec![row(
-            i18n::t("about.update.check"),
-            i18n::t("about.update.check.desc"),
-            update_control,
-        )];
-
         // —— 分组数据:按分类/分组组织,搜索时跨分类过滤 ——
         type SettingsGroup = (
             usize,
@@ -6701,46 +8589,47 @@ impl AppView {
             (1, i18n::t("settings.group.memory"), memory, None),
             (2, i18n::t("settings.group.analysis"), cfg_entries, None),
             (
-                3,
+                5,
                 i18n::t("settings.group.ssh_hosts"),
                 host_entries,
                 host_actions,
             ),
             (
-                3,
+                5,
                 i18n::t("settings.group.url_creds"),
                 url_cred_entries,
                 None,
             ),
-            (3, i18n::t("menu.recent"), recents_cfg, None),
+            (5, i18n::t("menu.recent"), recents_cfg, None),
             (
-                4,
+                6,
                 i18n::t("settings.group.keyboard"),
                 shortcut_entries,
                 None,
             ),
-            (5, i18n::t("about.group.app"), about_rows, None),
-            (5, i18n::t("about.group.links"), link_rows, github_action),
-            (5, i18n::t("about.group.oss"), oss_rows, None),
-            (5, i18n::t("about.group.update"), update_rows, None),
+            (7, i18n::t("about.group.app"), about_rows, None),
+            (7, i18n::t("about.group.links"), link_rows, github_action),
+            (7, i18n::t("about.group.oss"), oss_rows, None),
         ];
         let page_titles = [
             i18n::t("settings.group.appearance"),
             i18n::t("settings.group.logging"),
             i18n::t("settings.group.analysis"),
+            i18n::t("settings.group.timestamps"),
+            i18n::t("settings.group.presets"),
             i18n::t("common.connect"),
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
-            i18n::t("settings.group.presets"),
         ];
         let page_descs = [
             i18n::t("settings.section.appearance.desc"),
             i18n::t("settings.section.logging.desc"),
             i18n::t("settings.section.analysis.desc"),
+            i18n::t("settings.section.timestamps.desc"),
+            i18n::t("settings.section.presets.desc"),
             i18n::t("settings.section.connections.desc"),
             i18n::t("settings.section.shortcuts.desc"),
             i18n::t("settings.section.about.desc"),
-            i18n::t("settings.section.presets.desc"),
         ];
 
         let mut matched = 0usize;
@@ -7001,7 +8890,9 @@ impl AppView {
 
         let body: AnyElement = if tab_sel == 2 && !searching {
             config_page
-        } else if tab_sel == 6 && !searching {
+        } else if tab_sel == 3 && !searching {
+            ts_page
+        } else if tab_sel == 4 && !searching {
             preset_page
         } else {
             let mut scroll = div()
@@ -7117,6 +9008,57 @@ impl AppView {
         } else {
             None
         };
+        // 时间格式页的动作:新增配置 / 恢复所有内置默认(与分析配置一致)
+        let ts_actions: Option<AnyElement> = if tab_sel == 3 && !searching {
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        panel_icon_btn(
+                            "ts-new",
+                            "icons/config-new.svg",
+                            SharedString::from(i18n::t("ts.new.tip")),
+                            pal,
+                        )
+                        .on_click(cx.listener(|v, _e, window, cx| v.add_ts_config(window, cx))),
+                    )
+                    .child(
+                        panel_icon_btn(
+                            "ts-reset-all",
+                            "icons/config-restore.svg",
+                            SharedString::from(i18n::t("ts.restore_builtin.tip")),
+                            pal,
+                        )
+                        .on_click(
+                            cx.listener(|v, _e, window, cx| v.reset_all_ts_builtins(window, cx)),
+                        ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        // 关于页:版本号与更新检查都收进页头右侧,页内只留许可证等静态信息
+        let about_actions: Option<AnyElement> = if tab_sel == 6 && !searching {
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(320.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .child(ver_control)
+                    .child(update_control)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let page_head = div()
             .flex()
             .items_center()
@@ -7126,7 +9068,9 @@ impl AppView {
             .pt(px(18.0))
             .pb(px(10.0))
             .child(head_text)
-            .children(cfg_actions);
+            .children(cfg_actions)
+            .children(ts_actions)
+            .children(about_actions);
 
         // —— 左侧分类导航 ——
         let mut nav = div()
@@ -7149,10 +9093,11 @@ impl AppView {
             i18n::t("settings.group.appearance"),
             i18n::t("settings.group.logging"),
             i18n::t("settings.group.analysis"),
+            i18n::t("settings.group.timestamps"),
+            i18n::t("settings.group.presets"),
             i18n::t("common.connect"),
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
-            i18n::t("settings.group.presets"),
         ]
         .iter()
         .enumerate()
@@ -7406,6 +9351,117 @@ impl AppView {
         };
     }
 
+    /// 时间线标签:排空各来源的消息,把新行按时间有序并入共享行存储
+    ///
+    /// 返回 `(新增行数, 是否需要全量重建派生视图)`。两种情况下行下标会整体位移,
+    /// 不能沿用「只在尾部追加」的增量维护:迟到行插到中间,或某个源重载/被环形丢弃。
+    fn drain_timeline(
+        &mut self,
+        ti: usize,
+        host_prompts: &mut Vec<(u64, crate::session::HostKeyInfo)>,
+    ) -> (usize, bool) {
+        let tab = &mut self.tabs[ti];
+        let Tab {
+            timeline,
+            engine,
+            store,
+            ..
+        } = tab;
+        let Some(members) = timeline.as_mut() else {
+            return (0, false);
+        };
+        let mut grew = 0usize;
+        let mut resync = false;
+        for (k, member) in members.iter_mut().enumerate() {
+            let src = k as u8;
+            while let Ok(m) = member.msg_rx.try_recv() {
+                match m {
+                    Msg::Append {
+                        data,
+                        offset,
+                        size,
+                        at,
+                    } => {
+                        let dropped_before = store.dropped;
+                        let len_before = store.len();
+                        member.bytes = offset;
+                        member.total = size;
+                        member.err = None;
+                        member.note = None;
+                        member.done = false;
+                        let block = parse_member_block(member, engine, &data, at, src);
+                        if !block.is_empty() {
+                            let pos = store.insert_block(block);
+                            if pos < len_before {
+                                resync = true;
+                            }
+                        }
+                        grew += store.len().saturating_sub(len_before);
+                        if store.dropped != dropped_before {
+                            resync = true;
+                        }
+                    }
+                    Msg::Replace { data, offset, size } => {
+                        member.stamp.reset(Some(member.anchor_ms));
+                        member.prev_level = crate::level::NONE;
+                        member.splitter.clear();
+                        member.bytes = offset;
+                        member.total = size;
+                        member.loading = None;
+                        member.err = None;
+                        member.no_follow = false;
+                        member.done = true;
+                        // 该源的历史整体替换:先抽掉旧行,再按新内容并入
+                        store.retain_src(src);
+                        let block = parse_member_block(member, engine, &data, None, src);
+                        if !block.is_empty() {
+                            store.insert_block(block);
+                        }
+                        resync = true;
+                    }
+                    Msg::Truncated { size } => {
+                        member.total = size;
+                        member.done = false;
+                        store.insert_separator(i18n::t("banner.rotation"));
+                        resync = true;
+                    }
+                    Msg::Partial { loaded, total } => member.loading = Some((loaded, total)),
+                    Msg::Complete => member.loading = None,
+                    Msg::NoFollow => {
+                        member.no_follow = true;
+                        member.done = true;
+                    }
+                    Msg::Exited { code, retry_in } => {
+                        let note = match (code, retry_in) {
+                            (Some(c), Some(s)) => i18n::tf(
+                                "command.retry.after_exit",
+                                &[("code", c.to_string()), ("secs", s.to_string())],
+                            ),
+                            (Some(c), None) => {
+                                i18n::tf("command.exited.code", &[("code", c.to_string())])
+                            }
+                            (None, Some(s)) => {
+                                i18n::tf("command.retry.after_end", &[("secs", s.to_string())])
+                            }
+                            (None, None) => i18n::t("command.exited").to_string(),
+                        };
+                        let bad = code.is_some_and(|c| c != 0) || retry_in.is_some();
+                        member.note = Some((note, bad));
+                        member.done = true;
+                    }
+                    Msg::Error { msg, fatal } => {
+                        member.err = Some(msg);
+                        if fatal {
+                            member.done = true;
+                        }
+                    }
+                    Msg::HostKeyPrompt(info) => host_prompts.push((member.id, info)),
+                }
+            }
+        }
+        (grew, resync)
+    }
+
     fn poll(&mut self) {
         // 版本检查结果:由独立线程取回,这里只做无阻塞读取
         self.drain_update();
@@ -7444,122 +9500,125 @@ impl AppView {
         let mut active_scroll_top = false;
         for ti in 0..self.tabs.len() {
             let mut grew = 0usize;
-            while let Ok(m) = self.tabs[ti].msg_rx.try_recv() {
-                let tab = &mut self.tabs[ti];
-                match m {
-                    Msg::Append {
-                        data,
-                        offset,
-                        size,
-                        at,
-                    } => {
-                        let dropped_before = tab.store.dropped;
-                        tab.exit_note = None;
-                        let len_before = tab.store.len();
-                        tab.store.push_bytes(&data, &tab.engine, at);
-                        tab.store.bytes_loaded = offset;
-                        tab.store.set_total(size);
-                        tab.err = None;
-                        let new_total = tab.store.len();
-                        grew += new_total.saturating_sub(len_before);
-                        if tab.store.dropped != dropped_before {
-                            // 环形丢弃后索引整体前移,全量重建(折叠组按旧下标失效)
-                            tab.fold_state.clear();
-                            tab.rebuild_matched();
-                            tab.rebuild_view();
-                        } else {
-                            // 增量维护匹配集与可见行
-                            let matcher = tab.matcher.clone();
-                            for i in len_before..new_total {
-                                let line = &tab.store.lines[i];
-                                let hit = matcher.as_ref().is_some_and(|m| m.matches(&line.text));
-                                let visible = tab.passes(tab.display_level(line), &line.text);
-                                if hit {
-                                    tab.matched.push(i as u32);
-                                }
-                                if visible {
-                                    tab.view.push(i as u32);
-                                    if tab.folding() {
-                                        // 末组可能被延长,消息处理完后统一重建
-                                        tab.rows_dirty = true;
-                                    } else {
-                                        tab.rows.push(Row {
-                                            line: i as u32,
-                                            fold: None,
-                                        });
-                                    }
-                                }
+            // 派生视图(匹配集/可见行/折叠组/行高)需要全量重建:时间线中间插入、
+            // 源重载、环形丢弃都会让行下标位移
+            let mut resync = false;
+            if self.tabs[ti].timeline.is_some() {
+                let (g, r) = self.drain_timeline(ti, &mut host_prompts);
+                grew += g;
+                resync = r;
+            } else {
+                while let Ok(m) = self.tabs[ti].msg_rx.try_recv() {
+                    let tab = &mut self.tabs[ti];
+                    match m {
+                        Msg::Append {
+                            data,
+                            offset,
+                            size,
+                            at,
+                        } => {
+                            let dropped_before = tab.store.dropped;
+                            tab.exit_note = None;
+                            let len_before = tab.store.len();
+                            tab.store
+                                .push_bytes(&data, &tab.engine, at, Some(&mut tab.stamp), 0);
+                            tab.store.bytes_loaded = offset;
+                            tab.store.set_total(size);
+                            tab.err = None;
+                            let new_total = tab.store.len();
+                            grew += new_total.saturating_sub(len_before);
+                            if tab.store.dropped != dropped_before {
+                                // 环形丢弃后索引整体前移,全量重建(折叠组按旧下标失效)
+                                resync = true;
+                            } else {
+                                tab.incremental_grow(len_before);
                             }
                         }
-                    }
-                    Msg::Replace { data, offset, size } => {
-                        tab.store.reset_with(&data, offset, &tab.engine);
-                        tab.store.set_total(size);
-                        tab.err = None;
-                        tab.pending_new = 0;
-                        // 行下标整体更换,折叠组不再有对应位置
-                        tab.fold_state.clear();
-                        // 跳尾请求的响应:显示「已跳至末尾」banner;其他 Replace 清除旧 banner
-                        if tab.pending_tail_banner {
-                            tab.tail_banner = Some((offset, size));
-                            tab.pending_tail_banner = false;
+                        Msg::Replace { data, offset, size } => {
+                            tab.stamp.reset(None);
+                            tab.store
+                                .reset_with(&data, offset, &tab.engine, Some(&mut tab.stamp));
+                            tab.store.set_total(size);
+                            tab.err = None;
+                            tab.pending_new = 0;
+                            // 行下标整体更换,折叠组不再有对应位置
+                            tab.fold_state.clear();
+                            // 跳尾请求的响应:显示「已跳至末尾」banner;其他 Replace 清除旧 banner
+                            if tab.pending_tail_banner {
+                                tab.tail_banner = Some((offset, size));
+                                tab.pending_tail_banner = false;
+                                if ti == self.active {
+                                    active_view_reset = true;
+                                }
+                            } else {
+                                tab.tail_banner = None;
+                            }
+                            if tab.pending_scroll_top {
+                                tab.pending_scroll_top = false;
+                                if ti == self.active {
+                                    active_scroll_top = true;
+                                }
+                            }
+                            tab.rebuild_matched();
+                            tab.rebuild_view();
+                        }
+                        Msg::Truncated { size } => {
+                            tab.store.insert_separator(i18n::t("banner.rotation"));
+                            tab.store.set_total(size);
+                            tab.rebuild_matched();
+                            tab.rebuild_view();
                             if ti == self.active {
                                 active_view_reset = true;
                             }
-                        } else {
-                            tab.tail_banner = None;
                         }
-                        if tab.pending_scroll_top {
-                            tab.pending_scroll_top = false;
-                            if ti == self.active {
-                                active_scroll_top = true;
+                        Msg::Partial { loaded, total } => tab.loading = Some((loaded, total)),
+                        Msg::Complete => tab.loading = None,
+                        Msg::NoFollow => tab.no_follow = true,
+                        Msg::Exited { code, retry_in } => {
+                            let note = match (code, retry_in) {
+                                (Some(c), Some(s)) => i18n::tf(
+                                    "command.retry.after_exit",
+                                    &[("code", c.to_string()), ("secs", s.to_string())],
+                                ),
+                                (Some(c), None) => {
+                                    i18n::tf("command.exited.code", &[("code", c.to_string())])
+                                }
+                                (None, Some(s)) => {
+                                    i18n::tf("command.retry.after_end", &[("secs", s.to_string())])
+                                }
+                                (None, None) => i18n::t("command.exited").to_string(),
+                            };
+                            let bad = code.is_some_and(|c| c != 0) || retry_in.is_some();
+                            tab.exit_note = Some((note, bad));
+                        }
+                        Msg::Error { msg, fatal } => {
+                            tab.err = Some(msg.clone());
+                            if fatal {
+                                tab.paused = true;
+                                if is_auth_error(&msg) {
+                                    auth_fail = Some((ti, msg));
+                                }
                             }
                         }
-                        tab.rebuild_matched();
-                        tab.rebuild_view();
+                        Msg::HostKeyPrompt(info) => host_prompts.push((tab.id, info)),
                     }
-                    Msg::Truncated { size } => {
-                        tab.store.insert_separator(i18n::t("banner.rotation"));
-                        tab.store.set_total(size);
-                        tab.rebuild_matched();
-                        tab.rebuild_view();
-                        if ti == self.active {
-                            active_view_reset = true;
-                        }
-                    }
-                    Msg::Partial { loaded, total } => tab.loading = Some((loaded, total)),
-                    Msg::Complete => tab.loading = None,
-                    Msg::NoFollow => tab.no_follow = true,
-                    Msg::Exited { code, retry_in } => {
-                        let note = match (code, retry_in) {
-                            (Some(c), Some(s)) => i18n::tf(
-                                "command.retry.after_exit",
-                                &[("code", c.to_string()), ("secs", s.to_string())],
-                            ),
-                            (Some(c), None) => {
-                                i18n::tf("command.exited.code", &[("code", c.to_string())])
-                            }
-                            (None, Some(s)) => {
-                                i18n::tf("command.retry.after_end", &[("secs", s.to_string())])
-                            }
-                            (None, None) => i18n::t("command.exited").to_string(),
-                        };
-                        let bad = code.is_some_and(|c| c != 0) || retry_in.is_some();
-                        tab.exit_note = Some((note, bad));
-                    }
-                    Msg::Error { msg, fatal } => {
-                        tab.err = Some(msg.clone());
-                        if fatal {
-                            tab.paused = true;
-                            if is_auth_error(&msg) {
-                                auth_fail = Some((ti, msg));
-                            }
-                        }
-                    }
-                    Msg::HostKeyPrompt(info) => host_prompts.push((tab.id, info)),
                 }
             }
             let tab = &mut self.tabs[ti];
+            if resync {
+                // 行下标整体变化:折叠组/行高缓存/游标/选区不再对应,全部重置
+                tab.fold_state.clear();
+                tab.heights.clear();
+                tab.heights_w = 0.0;
+                tab.match_cursor = 0;
+                tab.sel_anchor = None;
+                tab.sel_focus = None;
+                tab.rebuild_matched();
+                tab.rebuild_view();
+                if ti == self.active {
+                    active_view_reset = true;
+                }
+            }
             // 折叠组可能因新行加入而延长:本帧消息处理完后统一重建一次
             if tab.rows_dirty {
                 tab.rebuild_rows();
@@ -7655,8 +9714,12 @@ impl AppView {
         let gen = t0.view_gen;
         let wrap = t0.wrap;
         let show_ln = self.settings.show_line_numbers;
-        // 时间戳列只对真实日志源开放(代码/JSON/欢迎页没有「输出时间」概念)
-        let show_ts = self.settings.show_timestamps && t0.params.is_some();
+        // 时间戳列只对真实日志源开放(代码/JSON/欢迎页没有「输出时间」概念);
+        // 时间线必须显示时间,否则合并顺序无从判断
+        let show_ts = (self.settings.show_timestamps && t0.params.is_some())
+            || t0.timeline.as_ref().is_some_and(|m| !m.is_empty());
+        // 来源色标列:只在时间线里出现
+        let show_src = t0.timeline.as_ref().is_some_and(|m| !m.is_empty());
         // 折叠图标列只对真实日志源显示(代码/JSON/欢迎页没有多行记录概念)
         let show_fold = t0.follow_level && t0.params.is_some() && t0.code.is_none();
         // 可用文本宽度:优先用滚动区实际宽度(首帧回退到窗口宽度)
@@ -7671,7 +9734,8 @@ impl AppView {
         let gutter = px(24.0)
             + if show_fold { px(FOLD_W) } else { px(0.0) }
             + if show_ln { px(52.0) } else { px(0.0) }
-            + if show_ts { px(TS_W) } else { px(0.0) };
+            + if show_ts { px(TS_W) } else { px(0.0) }
+            + if show_src { px(SRC_W) } else { px(0.0) };
         let wrap_w = f32::from((viewport_w - gutter).max(px(120.0)));
         let row_h = theme::row_h();
         let font_size = theme::log_scaled(13.0);
@@ -7752,8 +9816,11 @@ impl AppView {
             .map(|s| theme::hex(s))
             .collect();
         let show_ln = self.settings.show_line_numbers;
-        // 时间戳列:只对真实日志源显示(与 row_sizes 的列宽计算保持一致)
-        let show_ts = self.settings.show_timestamps && t.params.is_some();
+        // 时间戳列:只对真实日志源显示(与 row_sizes 的列宽计算保持一致);
+        // 时间线默认显示,合并顺序才看得懂
+        let show_ts = (self.settings.show_timestamps && t.params.is_some())
+            || t.timeline.as_ref().is_some_and(|m| !m.is_empty());
+        let show_src = t.timeline.as_ref().is_some_and(|m| !m.is_empty());
         // 折叠图标列与 row_sizes 的列宽计算保持一致
         let show_fold = t.follow_level && t.params.is_some() && t.code.is_none();
         // 时区偏移每帧取一次,避免逐行查时区
@@ -7894,11 +9961,39 @@ impl AppView {
                     v.select_row(li as usize, e.modifiers.shift, e.modifiers.platform, w, cx);
                 }),
             );
-            // 输出时间(本地):仅本次查看期间跟随读到的行有时间;历史加载的行留空占位
+            // 来源色标(仅时间线):同一来源的行用同一颜色,配合来源条辨认
+            if show_src && line.level != SEP {
+                let idx = line.src as usize;
+                let name = t
+                    .timeline
+                    .as_ref()
+                    .and_then(|m| m.get(idx))
+                    .map(|m| m.label.as_str())
+                    .unwrap_or("");
+                row = row.child(
+                    div()
+                        .w(px(SRC_W))
+                        .flex_shrink_0()
+                        .pr(px(6.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(theme::log_scaled(10.0)))
+                        .text_color(tl_color(pal, idx))
+                        .child(SharedString::from(tl_badge(name))),
+                );
+            }
+            // 输出时间(本地):行内时间戳优先(历史文件也能看到真实时间),
+            // 没有原文时间时退回接收时间;只有推算值且无接收时间时淡显
             if show_ts && line.level != SEP {
-                let text = line
-                    .at
-                    .map(|ms| crate::lines::fmt_local_time(ms, ts_offset))
+                let (ms, dim) = if !line.est {
+                    (line.ts.or(line.at), false)
+                } else if line.at.is_none() {
+                    (line.ts, true)
+                } else {
+                    (line.at, false)
+                };
+                let text = ms
+                    .map(|v| crate::lines::fmt_local_time(v, ts_offset))
                     .unwrap_or_default();
                 row = row.child(
                     div()
@@ -7906,7 +10001,11 @@ impl AppView {
                         .flex_shrink_0()
                         .pr(px(10.0))
                         .text_size(px(theme::log_scaled(11.0)))
-                        .text_color(theme::hex(pal.text3))
+                        .text_color(if dim {
+                            theme::hexa(pal.text3, 0.55)
+                        } else {
+                            theme::hex(pal.text3)
+                        })
                         .child(text),
                 );
             }
@@ -8147,12 +10246,21 @@ impl AppView {
             let Some(t) = self.active_tab_mut() else {
                 return;
             };
-            let _ = t.cmd_tx.send(Cmd::SeekEnd);
+            if let Some(members) = t.timeline.as_ref() {
+                // 时间线:每个来源各自跳到末尾;合并视图没有单一 Replace,不挂「已跳至末尾」banner
+                for m in members {
+                    let _ = m.cmd_tx.send(Cmd::SeekEnd);
+                    let _ = m.cmd_tx.send(Cmd::Pause(false));
+                }
+                t.pending_tail_banner = false;
+            } else {
+                let _ = t.cmd_tx.send(Cmd::SeekEnd);
+                t.pending_tail_banner = true;
+                let _ = t.cmd_tx.send(Cmd::Pause(false));
+            }
             t.follow = true;
             t.pending_new = 0;
             t.paused = false;
-            t.pending_tail_banner = true;
-            let _ = t.cmd_tx.send(Cmd::Pause(false));
         }
         self.suppress_follow_until = Some(Instant::now() + Duration::from_millis(1000));
         self.off_bottom_frames = 0;
@@ -8163,7 +10271,15 @@ impl AppView {
     /// 命令源从输出缓存(spool)回放,文件源照旧重读文件;两者语义一致。
     fn load_all(&mut self) {
         if let Some(t) = self.active_tab_mut() {
-            let _ = t.cmd_tx.send(Cmd::SeekStart);
+            if let Some(members) = t.timeline.as_mut() {
+                for m in members {
+                    let _ = m.cmd_tx.send(Cmd::SeekStart);
+                    m.loading = None;
+                    m.done = false;
+                }
+            } else {
+                let _ = t.cmd_tx.send(Cmd::SeekStart);
+            }
             t.follow = false;
             t.pending_new = 0;
             t.tail_banner = None;
@@ -8189,7 +10305,13 @@ impl AppView {
             t.follow = !t.follow;
             t.pending_new = 0;
             t.paused = !t.follow; // 跟进中→暂停;暂停→恢复
-            let _ = t.cmd_tx.send(Cmd::Pause(t.paused));
+            if let Some(members) = t.timeline.as_ref() {
+                for m in members {
+                    let _ = m.cmd_tx.send(Cmd::Pause(t.paused));
+                }
+            } else {
+                let _ = t.cmd_tx.send(Cmd::Pause(t.paused));
+            }
             t.follow
         };
         if follow {
@@ -8220,6 +10342,18 @@ impl AppView {
         t.pending_scroll_top = false;
         if t.stream {
             let _ = t.cmd_tx.send(Cmd::Clear);
+        }
+        if let Some(members) = t.timeline.as_mut() {
+            // 时间线:清屏=所有来源一起清空(含各自的残行与继承链)
+            for m in members {
+                let _ = m.cmd_tx.send(Cmd::Clear);
+                m.splitter.clear();
+                m.stamp.reset(Some(m.anchor_ms));
+                m.prev_level = crate::level::NONE;
+                m.bytes = 0;
+                m.total = 0;
+                m.done = false;
+            }
         }
         cx.notify();
     }
@@ -8284,8 +10418,13 @@ impl AppView {
                 }
                 t.err = None;
                 t.store.clear();
-                t.store
-                    .push_bytes(text.as_bytes(), &crate::code::no_level_engine(), None);
+                t.store.push_bytes(
+                    text.as_bytes(),
+                    &crate::code::no_level_engine(),
+                    None,
+                    None,
+                    0,
+                );
                 t.rebuild_view();
                 t.rebuild_matched();
                 self.rows_cache.invalidate();
@@ -8531,6 +10670,10 @@ impl AppView {
         let has_tabs = !self.tabs.is_empty();
         let is_welcome = cur.is_some_and(|t| t.welcome);
         let is_settings = cur.is_some_and(|t| t.settings);
+        let is_timeline = cur.is_some_and(|t| t.timeline.is_some());
+        let tl_empty = cur
+            .and_then(|t| t.timeline.as_ref())
+            .is_some_and(|m| m.is_empty());
 
         // —— 代码文件视图:语言标记、只读/编辑切换、保存 ——
         let code_doc = cur.and_then(|t| t.code.as_ref());
@@ -8708,8 +10851,12 @@ impl AppView {
 
         // —— 标签条 ——
         let ent_tab = cx.entity();
+        let picked_ids = self.tab_pick.clone();
         let mut bar: Vec<AnyElement> = Vec::new();
         for (idx, (id, title, sel)) in tabs_meta.iter().enumerate() {
+            let picked = picked_ids.contains(id);
+            // listener 要求 'static,先取出标签 id(闭包直接捕获引用会借用 tabs_meta)
+            let tab_id = *id;
             bar.push(
                 div()
                     .id(SharedString::from(format!("tab-{id}")))
@@ -8723,11 +10870,20 @@ impl AppView {
                     .rounded_t(px(6.0))
                     .bg(if *sel {
                         theme::hex(pal.bg_layout)
+                    } else if picked {
+                        theme::hex(pal.fill)
                     } else {
                         gpui_kit::transparent_black()
                     })
                     .hover(|s| s.bg(theme::hex(pal.fill)))
-                    .on_click(cx.listener(move |v, _e, window, cx| v.switch_tab(idx, window, cx)))
+                    .on_click(cx.listener(move |v, e: &ClickEvent, window, cx| {
+                        // ⌘/Ctrl+点击:加入或移出待聚合集合;普通点击照常切换
+                        if e.modifiers().secondary(cx) {
+                            v.toggle_tab_pick(tab_id, cx);
+                        } else {
+                            v.switch_tab(idx, window, cx);
+                        }
+                    }))
                     // 右键:关闭 / 关闭其他(egui 版同)
                     .context_menu({
                         let ent = ent_tab.clone();
@@ -8738,11 +10894,19 @@ impl AppView {
                                     ent.update(cx, |v, cx| v.close_tab(idx, w, cx));
                                 }
                             }))
+                            .item(PopupMenuItem::new(i18n::t("tab.close_others")).on_click({
+                                let ent = ent.clone();
+                                move |_, w, cx| {
+                                    ent.update(cx, |v, cx| v.close_other_tabs(idx, w, cx));
+                                }
+                            }))
                             .item(
-                                PopupMenuItem::new(i18n::t("tab.close_others")).on_click({
+                                PopupMenuItem::new(i18n::t("tab.aggregate")).on_click({
                                     let ent = ent.clone();
-                                    move |_, w, cx| {
-                                        ent.update(cx, |v, cx| v.close_other_tabs(idx, w, cx));
+                                    move |_, _w, cx| {
+                                        ent.update(cx, |v, cx| {
+                                            v.open_aggregate_dialog(Some(tab_id), cx)
+                                        });
                                     }
                                 }),
                             )
@@ -8757,6 +10921,8 @@ impl AppView {
                             .text_size(px(theme::scaled(12.5)))
                             .text_color(if *sel {
                                 theme::hex(pal.text1)
+                            } else if picked {
+                                theme::hex(pal.primary)
                             } else {
                                 theme::hex(pal.text2)
                             })
@@ -8797,6 +10963,54 @@ impl AppView {
                     .into_any_element(),
             );
         }
+        // —— 多选聚合:⌘/Ctrl+点击标签后可一键合并 ——
+        let pick_n = self.tab_pick.len();
+        if pick_n >= 2 {
+            bar.push(
+                div()
+                    .id("btn-aggregate")
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(8.0))
+                    .h(px(26.0))
+                    .mr(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme::hex(pal.fill))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child(
+                        svg()
+                            .path("icons/timeline.svg")
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .text_color(theme::hex(pal.primary)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.primary))
+                            .child(i18n::tf(
+                                "tab.aggregate.picked",
+                                &[("n", pick_n.to_string())],
+                            )),
+                    )
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                            div()
+                                .text_size(px(theme::scaled(11.0)))
+                                .child(i18n::t("tab.aggregate.hint"))
+                        })
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|v, _e, window, cx| {
+                        let picks = v.tab_pick.clone();
+                        v.aggregate_tabs(&picks, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let ent_new = cx.entity();
         bar.push(
             div()
                 .id("btn-new")
@@ -8818,9 +11032,59 @@ impl AppView {
                     .build(window, cx)
                 })
                 .on_click(cx.listener(|v, _e, window, cx| v.add_blank_tab(window, cx)))
+                // 右键:两种新建入口(当前行为仍是新建标签页)
+                .context_menu({
+                    let ent = ent_new.clone();
+                    move |menu, _window, _cx| {
+                        menu.item(PopupMenuItem::new(i18n::t("shortcut.new_tab")).on_click({
+                            let ent = ent.clone();
+                            move |_, w, cx| {
+                                ent.update(cx, |v, cx| v.add_blank_tab(w, cx));
+                            }
+                        }))
+                        .item(
+                            PopupMenuItem::new(i18n::t("tab.new_timeline")).on_click({
+                                let ent = ent.clone();
+                                move |_, w, cx| {
+                                    ent.update(cx, |v, cx| v.add_timeline_tab(w, cx));
+                                }
+                            }),
+                        )
+                    }
+                })
                 .into_any_element(),
         );
         bar.push(div().flex_1().into_any_element());
+        bar.push(
+            div()
+                .id("btn-timeline")
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .mr(px(2.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(theme::hex(pal.fill)))
+                .child(
+                    svg()
+                        .path("icons/git-merge.svg")
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .text_color(theme::hex(pal.text2)),
+                )
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                        div()
+                            .text_size(px(theme::scaled(11.0)))
+                            .child(i18n::t("timeline.new.hint"))
+                    })
+                    .build(window, cx)
+                })
+                .on_click(cx.listener(|v, _e, window, cx| v.add_timeline_tab(window, cx)))
+                .into_any_element(),
+        );
         bar.push(
             div()
                 .id("btn-settings")
@@ -9384,17 +11648,41 @@ impl AppView {
                     theme::hex(pal.text3),
                 ));
             }
+            if let Some(members) = &t.timeline {
+                segs.push((
+                    i18n::tf("timeline.sources", &[("n", members.len().to_string())]),
+                    theme::hex(pal.text2),
+                ));
+                let bad = members.iter().filter(|m| m.err.is_some()).count();
+                if bad > 0 {
+                    segs.push((
+                        i18n::tf("timeline.sources_error", &[("n", bad.to_string())]),
+                        theme::hex(pal.error),
+                    ));
+                }
+                if t.time_from.is_some() || t.time_to.is_some() {
+                    segs.push((
+                        i18n::t("timeline.filtered").to_string(),
+                        theme::hex(pal.primary),
+                    ));
+                }
+            }
+            let (loaded, total) = if let Some(members) = &t.timeline {
+                // 合并视图没有单一文件偏移:各来源字节数相加
+                (
+                    members.iter().map(|m| m.bytes).sum::<u64>(),
+                    members.iter().map(|m| m.total).sum::<u64>(),
+                )
+            } else {
+                (t.store.bytes_loaded, t.store.total_size)
+            };
             segs.push((
                 if t.stream {
                     // 命令源的 size 就是输出缓存(spool)当前长度;跳尾 Replace 后
                     // bytes_loaded 只是尾部起点,不能代表“已接收多少”,所以用 total。
-                    i18n::tf("status.received", &[("size", fmt_size(t.store.total_size))])
+                    i18n::tf("status.received", &[("size", fmt_size(total))])
                 } else {
-                    format!(
-                        "{}/{}",
-                        fmt_size(t.store.bytes_loaded),
-                        fmt_size(t.store.total_size)
-                    )
+                    format!("{}/{}", fmt_size(loaded), fmt_size(total))
                 },
                 theme::hex(pal.text3),
             ));
@@ -9601,6 +11889,13 @@ impl AppView {
             },
         };
 
+        // 时间线来源条:放在日志区上方,先于 body 构建(渲染需要 &mut cx)
+        let member_bar: Option<AnyElement> = if is_timeline && !tl_empty {
+            Some(self.render_timeline_bar(ti, pal, cx))
+        } else {
+            None
+        };
+
         // —— 主体 ——
         let body = if has_tabs {
             if is_settings {
@@ -9618,12 +11913,21 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .child(self.render_welcome(ti, cx))
+            } else if tl_empty {
+                // 时间线还没有来源:整块内容为添加引导
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.render_timeline_empty(ti, cx))
             } else {
                 div()
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
                     .flex_col()
+                    .children(member_bar)
                     .child(toolbar)
                     .children(banner)
                     .child(content_area)
@@ -10044,6 +12348,48 @@ fn validate_ssh_conn(host: &str, user: &str, port_txt: &str) -> Option<String> {
 }
 
 /// 由参数生成命令执行计划(预设按当前字段值重新展开,避免沿用旧 PID)
+/// 切分并标注某个来源的一批字节(时间线用)
+///
+/// 残行、级别继承链、时间继承链都留在这个来源里:合并不打断各源自己的续行语义
+fn parse_member_block(
+    member: &mut TlSrc,
+    engine: &Engine,
+    data: &[u8],
+    at: Option<i64>,
+    src: u8,
+) -> Vec<crate::lines::Line> {
+    let texts = member.splitter.push(data);
+    let mut prev = member.prev_level;
+    let mut block = Vec::with_capacity(texts.len());
+    for text in texts {
+        block.push(crate::lines::annotate(
+            text,
+            engine,
+            Some(&mut member.stamp),
+            at,
+            src,
+            &mut prev,
+        ));
+    }
+    member.prev_level = prev;
+    block
+}
+
+/// 源的时间锚点(Unix 毫秒):本地文件用 mtime,缺日期的时间戳据此补齐;
+/// 其余源没有可用的历史时间,取打开时刻
+fn source_anchor_ms(params: &SourceParams) -> i64 {
+    if let SourceParams::Local { path } = params {
+        if let Ok(md) = std::fs::metadata(path) {
+            if let Ok(t) = md.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    return d.as_millis() as i64;
+                }
+            }
+        }
+    }
+    crate::timestamps::now_ms()
+}
+
 fn command_plan(settings: &Settings, params: &SourceParams) -> Option<CommandPlan> {
     let SourceParams::Command {
         argv,
@@ -10419,6 +12765,82 @@ fn switch_el(id: impl Into<ElementId>, on: bool, pal: &'static Palette) -> State
                 .rounded_full()
                 .bg(theme::hex(if on { pal.on_primary } else { pal.text3 })),
         )
+}
+
+/// 时间线「添加来源」的四个入口(空引导页与添加弹窗共用)
+fn timeline_source_links(
+    pal: &'static Palette,
+    cx: &mut Context<AppView>,
+    ti: usize,
+) -> AnyElement {
+    fn entry(
+        id: &'static str,
+        label: &str,
+        pal: &'static Palette,
+        f: impl Fn(&mut AppView, &ClickEvent, &mut Window, &mut Context<AppView>) + 'static,
+        cx: &Context<AppView>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .cursor(CursorStyle::PointingHand)
+            .px(px(14.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme::hex(pal.border))
+            .text_size(px(theme::scaled(12.5)))
+            .text_color(theme::hex(pal.text1))
+            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+            .child(label.to_string())
+            .on_click(cx.listener(f))
+            .into_any_element()
+    }
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .child(entry(
+            "tl-src-file",
+            i18n::t("timeline.src.file"),
+            pal,
+            move |v, _e, _w, cx| v.timeline_browse(ti, cx),
+            cx,
+        ))
+        .child(entry(
+            "tl-src-ssh",
+            "SSH",
+            pal,
+            move |v, _e, window, cx| v.open_ssh_dialog(window, cx),
+            cx,
+        ))
+        .child(entry(
+            "tl-src-url",
+            "URL",
+            pal,
+            move |v, _e, window, cx| v.open_url_dialog(window, cx),
+            cx,
+        ))
+        .child(entry(
+            "tl-src-cmd",
+            i18n::t("source.command"),
+            pal,
+            move |v, _e, window, cx| v.open_cmd_dialog(window, cx),
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// 时间线来源短标记:取标签前两个字符(行首色标)
+fn tl_badge(label: &str) -> String {
+    label.chars().take(2).collect()
+}
+
+/// 时间线来源颜色:借用 ANSI 调色板按序号循环,同一标签页内可区分
+fn tl_color(pal: &'static Palette, idx: usize) -> Hsla {
+    theme::hex(pal.ansi[idx % pal.ansi.len()])
 }
 
 /// 对话框按钮(primary=主题色实底)

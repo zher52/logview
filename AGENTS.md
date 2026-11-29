@@ -31,7 +31,7 @@
 ```bash
 cargo build                      # 调试构建(依赖按 opt-level=2 编译)
 cargo run -- sample/app.log      # 打开示例日志
-cargo test --locked              # 107 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
+cargo test --locked              # 123 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
 cargo fmt --all                  # CI 会检查
 cargo clippy --all-targets --locked
 
@@ -52,7 +52,8 @@ src/
 ├── assets.rs      内置图标 SVG 表(ionicons 子集),其余回退 gpui-kit
 ├── ansi.rs        行内 ANSI SGR 解析(剥离控制序列,产出纯文本 + 样式区间)
 ├── level.rs       Level 常量/别名、LevelConfig/Rule、Engine(正则编译 + 逐行判定)
-├── lines.rs       LineStore:字节流→行(UTF-8 安全)、行数上限环形丢弃
+├── lines.rs       LineStore:字节流→行(UTF-8 安全)、级别/时间标注、有序并入、行数上限环形丢弃
+├── timestamps.rs  行内时间戳解析:内置+自定义格式配置、缺日期/时区按锚点补齐、无时间戳行继承
 ├── search.rs      SearchState + Matcher(文本/正则、大小写、高亮区间)
 ├── links.rs       URL/POSIX/Windows/相对路径识别、重叠消解、JSON 行探测
 ├── ssrf.rs        URL 校验与网段表(纯函数,已被单测覆盖)
@@ -125,6 +126,14 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 ### 8. 代码视图
 
 `code.rs` 提供按扩展名的语言判定与逐行高亮；`MAX_CODE_BYTES = 2 MiB`（超出按日志打开）、`MAX_PREVIEW_BYTES = 512 KiB`（Markdown 预览上限）；Markdown 的本地图片按文档目录解析，缺失时显示提示。
+
+### 9. 时间线合并（多来源）
+
+- 入口：标签栏「时间线」按钮（`AppView::add_timeline_tab`）；空时间线显示添加引导，已有来源时显示来源条。SSH / URL / 命令对话框与文件选择器在时间线页里提交会调 `open_in_tab` → `add_timeline_member`，拖入窗口的文件也追加到当前时间线。已打开的标签还能右键「聚合到新时间线…」（`open_aggregate_dialog`，勾选列表）或 ⌘/Ctrl+点击标签多选后点工具栏「聚合」（`aggregate_tabs`）：接管各标签的行数据、worker 通道与继承链（`LineStore::take_partial` 转交残行、`adopt_block` 重映射 `src`），不重新读取来源，聚合后原标签关闭。
+- 每个来源保留自己的 worker、`LineSplitter`（残行）、`Stamper`（时间继承链）与 `prev_level`（级别继承链）；`parse_member_block` 负责切分与标注，合并只发生在 `LineStore::insert_block`。
+- 排序键 `(Line.ts, Line.src)`，分隔行恒排末尾。尾部追加走增量维护；迟到行插到中间会返回插入点 < 原长度，调用方必须全量重建 `matched/view` 并清空折叠组、行高缓存与选区。
+- `Line.ts` 与 `Line.est`：原文时间优先；识别不到时继承同源上一条（`est = true`），再不行用锚点兜底。过滤与排序用 `ts`，展示优先原文时间、否则接收时间。
+- 时间过滤区间存在 `Tab.time_from/time_to`，由 `Tab::passes` 参与可见行判定；输入解析在 `timestamps::parse_bound`。
 
 ## 硬性安全约束（不得弱化）
 

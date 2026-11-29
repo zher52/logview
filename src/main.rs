@@ -24,6 +24,7 @@ mod ssrf;
 mod store;
 mod tail;
 mod theme;
+mod timestamps;
 
 use app_view::AppView;
 use gpui_kit::{px, size, AppContext as _, WindowOptions};

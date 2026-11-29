@@ -9,6 +9,7 @@ use crate::command::{builtin_presets, CommandPreset};
 use crate::i18n;
 use crate::level::{builtin_configs, LevelConfig};
 use crate::source::{SourceParams, SshAuth};
+use crate::timestamps::{builtin_configs as builtin_ts_configs, TimestampConfig};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Settings {
@@ -62,6 +63,9 @@ pub struct Settings {
     pub primary_color: String,
     #[serde(default = "builtin_configs")]
     pub configs: Vec<LevelConfig>,
+    /// 时间格式配置(内置 + 自定义;合并视图的排序键来自这里)
+    #[serde(default = "builtin_ts_configs")]
+    pub ts_configs: Vec<TimestampConfig>,
     #[serde(default)]
     pub recents: Vec<Recent>,
     /// 设置页可增删改的 SSH 主机列表(主机输入框下拉的来源之一)
@@ -259,6 +263,7 @@ impl Default for Settings {
             highlight_light: "#9db4ff".to_string(),
             primary_color: String::new(),
             configs: builtin_configs(),
+            ts_configs: builtin_ts_configs(),
             recents: Vec::new(),
             ssh_hosts: Vec::new(),
             recents_limit: default_recents_limit(),
@@ -289,6 +294,12 @@ pub fn load() -> Settings {
     for b in builtin_configs() {
         if !s.configs.iter().any(|c| c.id == b.id) {
             s.configs.push(b);
+        }
+    }
+    // 时间格式配置同样按 id 补齐
+    for b in builtin_ts_configs() {
+        if !s.ts_configs.iter().any(|c| c.id == b.id) {
+            s.ts_configs.push(b);
         }
     }
     // 命令预设同样按 id 补齐:用户自定义的保留,内置的新增项追加
@@ -407,6 +418,16 @@ mod tests {
         v.as_object_mut().unwrap().remove("ssh_hosts");
         let s: Settings = serde_json::from_value(v).unwrap();
         assert!(s.ssh_hosts.is_empty());
+    }
+
+    #[test]
+    fn settings_without_ts_configs_use_builtins() {
+        // 旧设置文件没有时间格式配置:补齐内置配置
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("ts_configs");
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(s.ts_configs.len(), builtin_ts_configs().len());
+        assert!(s.ts_configs.iter().all(|c| c.built_in));
     }
 
     #[test]
