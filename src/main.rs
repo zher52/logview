@@ -33,6 +33,16 @@ use gpui_kit::{px, size, AppContext as _, WindowOptions};
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Linux 窗口图标:X11 通过 `_NET_WM_ICON` 显示任务栏/标题栏图标;
+/// Wayland 没有逐窗口图标,由 `app_id` 与桌面条目里的 Icon= 匹配。
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png = include_bytes!("../assets/linux/logview.png");
+    Some(std::sync::Arc::new(
+        image::load_from_memory(png).ok()?.to_rgba8(),
+    ))
+}
+
 /// 应用展示名(Bundle / 菜单栏 / 窗口标题 / 任务栏一致使用)
 fn main() {
     let paths: Vec<std::path::PathBuf> = std::env::args()
@@ -61,6 +71,10 @@ fn main() {
             let options = WindowOptions {
                 window_min_size: Some(size(px(960.0), px(600.0))),
                 titlebar: Some(titlebar),
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                app_id: Some("logview".to_string()),
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                icon: window_icon(),
                 ..gpui_kit::component::TitleBar::window_options()
             };
 

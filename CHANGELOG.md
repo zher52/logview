@@ -2,6 +2,13 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [未发布]
+
+### Fixed
+
+- Windows：把应用图标编进 `logview.exe`（资源 ID 1），任务栏、资源管理器、Alt-Tab 与「打开方式」不再显示默认图标；MSI 开始菜单快捷方式同时指定该图标。
+- Linux：窗口设置 `app_id = "logview"` 并提交 256×256 图标（X11 的 `_NET_WM_ICON`），任务栏/坞站图标与 `.desktop` 条目一致。
+
 ## [0.7.2] - 2026-11-30
 
 ### Fixed

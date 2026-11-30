@@ -39,6 +39,9 @@ ropey = "=2.0.0-beta.1"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 # 行时间戳按本地时区格式化(仅需要 clock/std,不引入 oldtime)
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Linux 窗口图标:把 assets/linux/logview.png 解码成 RgbaImage 交给 GPUI(X11 的 _NET_WM_ICON)。
+# png feature 已由 gpui 依赖开启,这里只显式声明本 crate 直接使用的解码入口。
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # ssh2 → libssh2 在 macOS 上默认链接系统/Homebrew 的 OpenSSL,产物会依赖
 # /usr/local/opt/openssl@X 这类绝对路径(用户机器上没有就打不开);跨架构构建也找不到对应
@@ -53,6 +56,8 @@ ssh2 = { version = "0.9", features = ["openssl-on-win32", "vendored-openssl"] }
 [build-dependencies]
 # 构建期解析 locales/*.toml 并生成查表
 toml = "1.2"
+# Windows：把 logview.rc 里的图标编进 exe（资源 ID 1），非 Windows 目标自动跳过
+embed-resource = "3"
 
 [profile.dev]
 opt-level = 1

@@ -1,0 +1,6 @@
+/* Windows 资源脚本。
+ *
+ * 图标资源 ID 必须是 1：GPUI 在 Windows 上启动时按 ID 1 从 exe 读取窗口图标，
+ * Explorer、任务栏、Alt-Tab 也使用同一份资源。
+ */
+1 ICON "assets/windows/logview.ico"

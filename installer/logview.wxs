@@ -78,7 +78,7 @@
     <DirectoryRef Id="AppMenuFolder">
       <Component Id="StartMenuShortcut" Guid="A1E9C7D3-5B42-4F86-8D19-C3F7B2A6E504" Win64="yes">
         <Shortcut Id="AppShortcut" Name="日志查看器" Description="查看本地 / SSH / HTTP 日志"
-                  Target="[INSTALLFOLDER]logview.exe" WorkingDirectory="INSTALLFOLDER" />
+                  Target="[INSTALLFOLDER]logview.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
         <RemoveFolder Id="RemoveAppMenuFolder" On="uninstall" />
         <RegistryValue Root="HKCU" Key="Software\zher52\LogViewer" Type="integer"
                        Name="Installed" Value="1" KeyPath="yes" />
