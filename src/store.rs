@@ -15,6 +15,9 @@ use crate::timestamps::{builtin_configs as builtin_ts_configs, TimestampConfig};
 pub struct Settings {
     pub poll_ms: u64,
     pub max_lines: usize,
+    /// 单标签字节预算(MB):纯文本累计超过后从头丢弃最旧行,宽行日志的内存上限
+    #[serde(default = "default_max_mb")]
+    pub max_mb: u64,
     pub initial_mb: u64,
     pub tail_mb: u64,
     pub show_line_numbers: bool,
@@ -98,6 +101,10 @@ fn default_true() -> bool {
 
 fn default_wrap() -> bool {
     true
+}
+
+fn default_max_mb() -> u64 {
+    128
 }
 
 fn default_fold_lines() -> usize {
@@ -232,6 +239,7 @@ impl Default for Settings {
         Self {
             poll_ms: 1000,
             max_lines: 200_000,
+            max_mb: default_max_mb(),
             initial_mb: 4,
             tail_mb: 2,
             show_line_numbers: true,

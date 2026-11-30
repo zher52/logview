@@ -29,6 +29,10 @@ mod timestamps;
 use app_view::AppView;
 use gpui_kit::{px, size, AppContext as _, WindowOptions};
 
+/// 全局分配器:突发分配后更快把空闲页还给系统(见 Cargo.toml 依赖说明)
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// 应用展示名(Bundle / 菜单栏 / 窗口标题 / 任务栏一致使用)
 fn main() {
     let paths: Vec<std::path::PathBuf> = std::env::args()

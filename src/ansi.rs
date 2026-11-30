@@ -15,37 +15,138 @@ pub enum AnsiColor {
     Rgb(u8, u8, u8),
 }
 
-/// 一条 SGR 序列累积出的样式。颜色用索引保存,渲染时按暗/亮主题取实际色值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AnsiStyle {
-    pub fg: Option<AnsiColor>,
-    pub bg: Option<AnsiColor>,
-    pub bold: bool,
-    pub dim: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub strikethrough: bool,
-    pub inverse: bool,
-}
+/// `fg`/`bg` 的打包值:未设置为 `COLOR_NONE`,`Indexed(n)` 即 n,`Rgb` 为 `0x01RRGGBB`
+const COLOR_NONE: u32 = u32::MAX;
 
-impl AnsiStyle {
-    fn is_plain(self) -> bool {
-        self.fg.is_none()
-            && self.bg.is_none()
-            && !self.bold
-            && !self.dim
-            && !self.italic
-            && !self.underline
-            && !self.strikethrough
-            && !self.inverse
+fn encode_color(c: Option<AnsiColor>) -> u32 {
+    match c {
+        None => COLOR_NONE,
+        Some(AnsiColor::Indexed(n)) => n as u32,
+        Some(AnsiColor::Rgb(r, g, b)) => {
+            0x0100_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+        }
     }
 }
 
-/// 纯文本上的样式区间,`start..end` 为 UTF-8 字节偏移。
+fn decode_color(v: u32) -> Option<AnsiColor> {
+    if v == COLOR_NONE {
+        return None;
+    }
+    if v & 0x0100_0000 == 0 {
+        Some(AnsiColor::Indexed(v as u8))
+    } else {
+        Some(AnsiColor::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    }
+}
+
+/// 字形标志位(测试构造样式时也用)
+pub const F_BOLD: u8 = 1;
+pub const F_DIM: u8 = 1 << 1;
+pub const F_ITALIC: u8 = 1 << 2;
+pub const F_UNDERLINE: u8 = 1 << 3;
+pub const F_STRIKE: u8 = 1 << 4;
+pub const F_INVERSE: u8 = 1 << 5;
+
+/// 一条 SGR 序列累积出的样式。颜色打包成 u32、字形打包成位标志,
+/// 单个 span 从 40B 压到 20B(彩色日志一行可能有多个 span)。
+/// 渲染时通过 `fg()`/`bg()` 取色,按暗/亮主题解析实际色值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnsiStyle {
+    fg: u32,
+    bg: u32,
+    flags: u8,
+}
+
+impl Default for AnsiStyle {
+    fn default() -> Self {
+        Self {
+            fg: COLOR_NONE,
+            bg: COLOR_NONE,
+            flags: 0,
+        }
+    }
+}
+
+impl AnsiStyle {
+    pub fn fg(&self) -> Option<AnsiColor> {
+        decode_color(self.fg)
+    }
+
+    pub fn bg(&self) -> Option<AnsiColor> {
+        decode_color(self.bg)
+    }
+
+    fn set_fg(&mut self, c: Option<AnsiColor>) {
+        self.fg = encode_color(c);
+    }
+
+    fn set_bg(&mut self, c: Option<AnsiColor>) {
+        self.bg = encode_color(c);
+    }
+
+    pub fn bold(&self) -> bool {
+        self.flags & F_BOLD != 0
+    }
+
+    pub fn dim(&self) -> bool {
+        self.flags & F_DIM != 0
+    }
+
+    pub fn italic(&self) -> bool {
+        self.flags & F_ITALIC != 0
+    }
+
+    pub fn underline(&self) -> bool {
+        self.flags & F_UNDERLINE != 0
+    }
+
+    pub fn strikethrough(&self) -> bool {
+        self.flags & F_STRIKE != 0
+    }
+
+    pub fn inverse(&self) -> bool {
+        self.flags & F_INVERSE != 0
+    }
+
+    fn set_flag(&mut self, bit: u8, on: bool) {
+        if on {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    /// 链式构造:设置前景色(测试构造期望样式用)
+    #[cfg(test)]
+    pub fn with_fg(mut self, c: AnsiColor) -> Self {
+        self.fg = encode_color(Some(c));
+        self
+    }
+
+    /// 链式构造:设置背景色(测试构造期望样式用)
+    #[cfg(test)]
+    pub fn with_bg(mut self, c: AnsiColor) -> Self {
+        self.bg = encode_color(Some(c));
+        self
+    }
+
+    /// 链式构造:置字形位(测试构造期望样式用)
+    #[cfg(test)]
+    pub fn with_flag(mut self, bit: u8) -> Self {
+        self.flags |= bit;
+        self
+    }
+
+    fn is_plain(self) -> bool {
+        self.fg == COLOR_NONE && self.bg == COLOR_NONE && self.flags == 0
+    }
+}
+
+/// 纯文本上的样式区间,`start..end` 为 UTF-8 字节偏移(u32 足够:单行文本远小于 4GB)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnsiSpan {
-    pub start: usize,
-    pub end: usize,
+    pub start: u32,
+    pub end: u32,
     pub style: AnsiStyle,
 }
 
@@ -74,7 +175,7 @@ pub fn parse(text: &str) -> Option<Parsed> {
         if bytes[i] == ESC {
             let (next, sgr) = scan_escape(bytes, i);
             if let Some(params) = sgr {
-                push_span(&mut spans, seg_start, out.len(), style);
+                push_span(&mut spans, seg_start as u32, out.len() as u32, style);
                 apply_sgr(params, &mut style);
                 seg_start = out.len();
             }
@@ -89,11 +190,11 @@ pub fn parse(text: &str) -> Option<Parsed> {
         i = next;
     }
 
-    push_span(&mut spans, seg_start, out.len(), style);
+    push_span(&mut spans, seg_start as u32, out.len() as u32, style);
     Some(Parsed { text: out, spans })
 }
 
-fn push_span(spans: &mut Vec<AnsiSpan>, start: usize, end: usize, style: AnsiStyle) {
+fn push_span(spans: &mut Vec<AnsiSpan>, start: u32, end: u32, style: AnsiStyle) {
     if start >= end || style.is_plain() {
         return;
     }
@@ -167,26 +268,26 @@ fn apply_sgr(params: &[u8], style: &mut AnsiStyle) {
         let code = values[i].unwrap_or(0);
         match code {
             0 => *style = AnsiStyle::default(),
-            1 => style.bold = true,
-            2 => style.dim = true,
-            3 => style.italic = true,
-            4 | 21 => style.underline = true,
-            7 => style.inverse = true,
-            9 => style.strikethrough = true,
+            1 => style.set_flag(F_BOLD, true),
+            2 => style.set_flag(F_DIM, true),
+            3 => style.set_flag(F_ITALIC, true),
+            4 | 21 => style.set_flag(F_UNDERLINE, true),
+            7 => style.set_flag(F_INVERSE, true),
+            9 => style.set_flag(F_STRIKE, true),
             22 => {
-                style.bold = false;
-                style.dim = false;
+                style.set_flag(F_BOLD, false);
+                style.set_flag(F_DIM, false);
             }
-            23 => style.italic = false,
-            24 => style.underline = false,
-            27 => style.inverse = false,
-            29 => style.strikethrough = false,
-            30..=37 => style.fg = Some(AnsiColor::Indexed((code - 30) as u8)),
-            39 => style.fg = None,
-            40..=47 => style.bg = Some(AnsiColor::Indexed((code - 40) as u8)),
-            49 => style.bg = None,
-            90..=97 => style.fg = Some(AnsiColor::Indexed((code - 90 + 8) as u8)),
-            100..=107 => style.bg = Some(AnsiColor::Indexed((code - 100 + 8) as u8)),
+            23 => style.set_flag(F_ITALIC, false),
+            24 => style.set_flag(F_UNDERLINE, false),
+            27 => style.set_flag(F_INVERSE, false),
+            29 => style.set_flag(F_STRIKE, false),
+            30..=37 => style.set_fg(Some(AnsiColor::Indexed((code - 30) as u8))),
+            39 => style.set_fg(None),
+            40..=47 => style.set_bg(Some(AnsiColor::Indexed((code - 40) as u8))),
+            49 => style.set_bg(None),
+            90..=97 => style.set_fg(Some(AnsiColor::Indexed((code - 90 + 8) as u8))),
+            100..=107 => style.set_bg(Some(AnsiColor::Indexed((code - 100 + 8) as u8))),
             38 | 48 | 58 => {
                 // 38/48 = 前景/背景色,58 = 下划线色(解析但忽略)
                 match values.get(i + 1).copied().flatten() {
@@ -231,8 +332,8 @@ fn apply_sgr(params: &[u8], style: &mut AnsiStyle) {
 
 fn set_extended_color(style: &mut AnsiStyle, code: u16, color: AnsiColor) {
     match code {
-        38 => style.fg = Some(color),
-        48 => style.bg = Some(color),
+        38 => style.set_fg(Some(color)),
+        48 => style.set_bg(Some(color)),
         _ => {}
     }
 }
@@ -255,10 +356,7 @@ mod tests {
             vec![AnsiSpan {
                 start: 0,
                 end: 3,
-                style: AnsiStyle {
-                    fg: Some(AnsiColor::Indexed(1)),
-                    ..Default::default()
-                },
+                style: AnsiStyle::default().with_fg(AnsiColor::Indexed(1)),
             }]
         );
     }
@@ -267,15 +365,10 @@ mod tests {
     fn parses_256_and_truecolor() {
         let (text, spans) = spans("\x1b[38;5;196mA\x1b[48;2;1;2;3mB");
         assert_eq!(text, "AB");
-        let first = AnsiStyle {
-            fg: Some(AnsiColor::Indexed(196)),
-            ..Default::default()
-        };
-        let second = AnsiStyle {
-            fg: Some(AnsiColor::Indexed(196)),
-            bg: Some(AnsiColor::Rgb(1, 2, 3)),
-            ..Default::default()
-        };
+        let first = AnsiStyle::default().with_fg(AnsiColor::Indexed(196));
+        let second = AnsiStyle::default()
+            .with_fg(AnsiColor::Indexed(196))
+            .with_bg(AnsiColor::Rgb(1, 2, 3));
         assert_eq!(
             spans[0],
             AnsiSpan {
@@ -298,16 +391,9 @@ mod tests {
     fn parses_styles_and_resets() {
         let (text, spans) = spans("\x1b[1;2;3;4;7;9;31mX\x1b[22;23;24;27;29;39mY");
         assert_eq!(text, "XY");
-        let style = AnsiStyle {
-            fg: Some(AnsiColor::Indexed(1)),
-            bold: true,
-            dim: true,
-            italic: true,
-            underline: true,
-            strikethrough: true,
-            inverse: true,
-            ..Default::default()
-        };
+        let style = AnsiStyle::default()
+            .with_fg(AnsiColor::Indexed(1))
+            .with_flag(F_BOLD | F_DIM | F_ITALIC | F_UNDERLINE | F_STRIKE | F_INVERSE);
         assert_eq!(
             spans,
             vec![AnsiSpan {
@@ -334,10 +420,7 @@ mod tests {
             vec![AnsiSpan {
                 start: 3,
                 end: 6,
-                style: AnsiStyle {
-                    fg: Some(AnsiColor::Indexed(2)),
-                    ..Default::default()
-                },
+                style: AnsiStyle::default().with_fg(AnsiColor::Indexed(2)),
             }]
         );
     }

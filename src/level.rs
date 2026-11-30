@@ -207,6 +207,8 @@ impl Engine {
     }
 
     /// 按 id 集合编译(标签页记住的是配置 id,配置增删后仍可对齐)
+    /// 与 `compile_ids_preferring` 传空优先列表等价;生产路径统一走共享缓存,测试直接用
+    #[cfg(test)]
     pub fn compile_ids(configs: &[LevelConfig], ids: &[String]) -> Engine {
         Self::compile_ids_preferring(configs, ids, &[])
     }

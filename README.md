@@ -319,6 +319,7 @@ Linux:打包产物内含 `.desktop`(`Exec=logview %f`),`./install.sh` 安装后�
 计划中:
 
 - [ ] 自动安装更新(需代码签名与 Apple 公证,当前不具备条件;暂以「检查更新 + 手动下载」代替)
+- [ ] 降低 macOS 空载内存基线(上游问题):GPUI 的 `CAMetalDisplayLink` 帧同步会驻留 3–4 张窗口大小的 IOSurface,占用随窗口面积线性增长(见 [gpui-kit#3946](https://github.com/longbridge/gpui-kit/issues/3946));待上游支持逐窗口配置帧延迟与 drawable 数量后跟进
 
 ## FAQ
 

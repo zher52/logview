@@ -116,6 +116,8 @@
 "settings.tail_limit.desc" = "Bytes read by \\\"Jump to end\\\" (1–512 MB)"
 "settings.max_lines" = "Line limit"
 "settings.max_lines.desc" = "Oldest lines are dropped in a ring buffer beyond this (≥1000)"
+"settings.max_mb" = "Byte budget (MB)"
+"settings.max_mb.desc" = "Drop oldest lines once text exceeds this; hard cap for wide-line logs (16–4096)"
 "settings.config_io" = "Config import / export"
 "settings.config_io.desc" = "Export all analysis configs as JSON; importing replaces the current set"
 
@@ -696,6 +698,9 @@
 "about.version.desc" = "Semantic version, sourced from Cargo.toml"
 "about.copy" = "Copy version info"
 "about.copied" = "Version info copied"
+"about.memory" = "Memory (RSS)"
+"about.memory.desc" = "Peak resident memory; most of it is GPU window buffers that scale with window size, not log data"
+"about.memory.data" = "log data"
 "about.license" = "License"
 "about.license.desc" = "AGPL-3.0-only: redistributions must stay open source"
 "about.license.open" = "View license"
