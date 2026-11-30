@@ -113,6 +113,8 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/delete.svg",
         include_bytes!("../assets/icons/delete.svg"),
     ),
+    // 命令预设:复制内置预设
+    ("icons/copy.svg", include_bytes!("../assets/icons/copy.svg")),
     // 分析配置规则块:新增规则 / 只读锁定
     (
         "icons/rule-add.svg",
