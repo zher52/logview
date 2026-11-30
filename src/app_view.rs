@@ -1503,6 +1503,7 @@ impl RowsCache {
 
 /// 当前进程最大常驻内存(RSS)。extern 直连 `getrusage`,避免只为读一个数引入 libc 依赖;
 /// macOS 返回字节、Linux 返回 KB,这里统一换算成字节;失败返回 0。
+#[cfg(not(windows))]
 fn rss_bytes() -> u64 {
     // 只用前 3 个字段,但结构体必须预留出完整 rusage 的大小(macOS/glibc 均为 144B)
     #[repr(C)]
@@ -1530,6 +1531,12 @@ fn rss_bytes() -> u64 {
     } else {
         ru.ru_maxrss as u64 * 1024
     }
+}
+
+/// Windows 无 `getrusage`,读不出 RSS(返回 0,关于页只显示日志数据占用)
+#[cfg(windows)]
+fn rss_bytes() -> u64 {
+    0
 }
 
 /// 字节数 → 人类可读(MB / KB)
@@ -9298,17 +9305,25 @@ impl AppView {
                     .font_family(about_mono)
                     .text_size(px(theme::scaled(12.0)))
                     .text_color(theme::hex(pal.text2))
-                    .child(format!(
-                        "{} · {} {}",
-                        format_memory(rss_bytes()),
-                        i18n::t("about.memory.data"),
-                        format_memory(
-                            self.tabs
-                                .iter()
-                                .map(|t| t.store.heap_bytes())
-                                .sum::<usize>() as u64
-                        )
-                    ))
+                    .child({
+                        let data = self
+                            .tabs
+                            .iter()
+                            .map(|t| t.store.heap_bytes())
+                            .sum::<usize>() as u64;
+                        match rss_bytes() {
+                            // 平台读不出 RSS(Windows):只显示日志数据
+                            0 => {
+                                format!("{} {}", i18n::t("about.memory.data"), format_memory(data))
+                            }
+                            rss => format!(
+                                "{} · {} {}",
+                                format_memory(rss),
+                                i18n::t("about.memory.data"),
+                                format_memory(data)
+                            ),
+                        }
+                    })
                     .into_any_element(),
             ),
             row(
