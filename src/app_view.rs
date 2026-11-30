@@ -2153,6 +2153,17 @@ impl AppView {
     /// `switch_tab` 因 `i == active` 直接返回,表现为「点 + 没有反应」
     /// (Windows 上从开始菜单启动即空白页,最容易碰到)。
     fn add_blank_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 欢迎页只保留一个:已有欢迎页时切过去,不再重复创建
+        if let Some(i) = self.tabs.iter().position(|t| t.welcome) {
+            self.dialog = Dialog::None;
+            if i == self.active {
+                // 已在欢迎页:切换没有视觉变化,给一次轻提示,避免被当成点击失效
+                self.show_toast(i18n::t("tab.blank.exists"), window.mouse_position(), cx);
+            } else {
+                self.switch_tab(i, window, cx);
+            }
+            return;
+        }
         let mut t = Tab::blank(&self.settings, self.settings_rev, &mut self.engines);
         t.id = self.next_tab_id;
         self.next_tab_id += 1;

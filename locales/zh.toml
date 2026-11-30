@@ -687,6 +687,7 @@
 "agg.apply" = "聚合"
 
 "tab.new_timeline" = "新建时间线"
+"tab.blank.exists" = "已有一个空白标签页"
 "ts.formats" = "格式串"
 "ts.format_add.tip" = "添加一条格式"
 "ts.format_del.tip" = "删除这条格式"
