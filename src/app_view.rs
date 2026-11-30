@@ -18,22 +18,22 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{
-    Input, InputContentType, InputEvent, InputState, Textarea, TextareaState,
+    Input, InputContentType, InputEvent, InputState, NumberInput, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::Colorize;
 use gpui_kit::component::{
-    v_virtual_list, ActiveTheme as _, Sizable as _, TitleBar, VirtualListScrollHandle,
+    v_virtual_list, ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
+    VirtualListScrollHandle,
 };
 use gpui_kit::{
     div, point, px, svg, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId,
     Entity, ExternalPaths, FocusHandle, Focusable as _, HighlightStyle, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, SharedUri,
-    Size, Stateful, StatefulInteractiveElement as _, Styled as _, TextAlign, TextRun,
-    UnderlineStyle, Window,
+    Size, Stateful, StatefulInteractiveElement as _, Styled as _, TextRun, UnderlineStyle, Window,
 };
 use gpui_kit::{AnyElement, ClipboardItem, PathPromptOptions};
 
@@ -3054,6 +3054,27 @@ impl AppView {
             e.update(cx, |s, cx| s.set_value(v, window, cx));
             e
         };
+        // 数字输入:步进/上下键按 step 增减,失焦时按 min/max 收敛(与提交逻辑一致)
+        let mkn = |v: String,
+                   step: f64,
+                   min: Option<f64>,
+                   max: Option<f64>,
+                   window: &mut Window,
+                   cx: &mut Context<Self>| {
+            let e = cx.new(|cx| {
+                let s = InputState::new(window, cx).step(step);
+                let s = match min {
+                    Some(min) => s.min(min),
+                    None => s,
+                };
+                match max {
+                    Some(max) => s.max(max),
+                    None => s,
+                }
+            });
+            e.update(cx, |s, cx| s.set_value(v, window, cx));
+            e
+        };
         let s = &self.settings;
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(i18n::t("settings.search.placeholder"))
@@ -3098,15 +3119,71 @@ impl AppView {
             ts_err: None,
             ts_notice: None,
             deco_light: None,
-            poll_ms: mk(s.poll_ms.to_string(), window, cx),
-            max_lines: mk(s.max_lines.to_string(), window, cx),
-            max_mb: mk(s.max_mb.to_string(), window, cx),
-            initial_mb: mk(s.initial_mb.to_string(), window, cx),
-            tail_mb: mk(s.tail_mb.to_string(), window, cx),
-            recents_limit: mk(s.recents_limit.to_string(), window, cx),
-            fold_lines: mk(s.fold_lines.to_string(), window, cx),
-            ui_font_size: mk(format_size(s.ui_font_size), window, cx),
-            log_font_size: mk(format_size(s.log_font_size), window, cx),
+            poll_ms: mkn(s.poll_ms.to_string(), 100.0, Some(200.0), None, window, cx),
+            max_lines: mkn(
+                s.max_lines.to_string(),
+                1000.0,
+                Some(1000.0),
+                None,
+                window,
+                cx,
+            ),
+            max_mb: mkn(
+                s.max_mb.to_string(),
+                16.0,
+                Some(16.0),
+                Some(4096.0),
+                window,
+                cx,
+            ),
+            initial_mb: mkn(
+                s.initial_mb.to_string(),
+                1.0,
+                Some(1.0),
+                Some(512.0),
+                window,
+                cx,
+            ),
+            tail_mb: mkn(
+                s.tail_mb.to_string(),
+                1.0,
+                Some(1.0),
+                Some(512.0),
+                window,
+                cx,
+            ),
+            recents_limit: mkn(
+                s.recents_limit.to_string(),
+                1.0,
+                Some(1.0),
+                Some(500.0),
+                window,
+                cx,
+            ),
+            fold_lines: mkn(
+                s.fold_lines.to_string(),
+                1.0,
+                Some(1.0),
+                Some(99.0),
+                window,
+                cx,
+            ),
+            ui_font_size: mkn(
+                format_size(s.ui_font_size),
+                0.5,
+                Some(theme::FONT_SIZE_MIN as f64),
+                Some(theme::FONT_SIZE_MAX as f64),
+                window,
+                cx,
+            ),
+            log_font_size: mkn(
+                format_size(s.log_font_size),
+                0.5,
+                Some(theme::FONT_SIZE_MIN as f64),
+                Some(theme::FONT_SIZE_MAX as f64),
+                window,
+                cx,
+            ),
             ui_font_family: mk(s.ui_font_family.clone(), window, cx),
             log_font_family: mk(s.log_font_family.clone(), window, cx),
             color_dark,
@@ -3121,7 +3198,7 @@ impl AppView {
             host_edit: None,
             h_name: mk(String::new(), window, cx),
             h_host: mk(String::new(), window, cx),
-            h_port: mk("22".to_string(), window, cx),
+            h_port: mkn("22".to_string(), 1.0, Some(1.0), Some(65535.0), window, cx),
             h_user: mk(String::new(), window, cx),
             host_err: None,
             host_notice: None,
@@ -7853,7 +7930,7 @@ impl AppView {
                         pal,
                         i18n::t("ssh.port"),
                         None,
-                        text_input(&hp_e, 96.0),
+                        number_field(&hp_e, 96.0, false),
                     ))
                     .child(settings_row(
                         pal,
@@ -8052,7 +8129,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.recents_limit"),
                     Some(i18n::t("settings.recents_limit.desc").into()),
-                    num_input(&rl_e, 96.0, i18n::t("unit.items"), pal),
+                    num_input(&rl_e, 120.0, i18n::t("unit.items"), pal),
                 ),
             ),
             (
@@ -8143,7 +8220,7 @@ impl AppView {
                     .opacity(if follow_level { 1.0 } else { 0.45 })
                     .child(num_input_ex(
                         &fold_n_e,
-                        96.0,
+                        120.0,
                         i18n::t("unit.lines"),
                         pal,
                         !follow_level,
@@ -8197,7 +8274,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.ui_font_size"),
                     Some(i18n::t("settings.ui_font_size.desc").into()),
-                    num_input(&ui_size_e, 96.0, "pt", pal),
+                    num_input(&ui_size_e, 120.0, "pt", pal),
                 ),
             ),
             (
@@ -8206,7 +8283,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.log_font_size"),
                     Some(i18n::t("settings.log_font_size.desc").into()),
-                    num_input(&log_size_e, 96.0, "pt", pal),
+                    num_input(&log_size_e, 120.0, "pt", pal),
                 ),
             ),
             (
@@ -8357,7 +8434,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.poll_interval"),
                     Some(i18n::t("settings.poll_interval.desc").into()),
-                    num_input(&poll_e, 110.0, "ms", pal),
+                    num_input(&poll_e, 134.0, "ms", pal),
                 ),
             ),
             (
@@ -8366,7 +8443,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.initial_load"),
                     Some(i18n::t("settings.initial_load.desc").into()),
-                    num_input(&init_e, 110.0, "MB", pal),
+                    num_input(&init_e, 134.0, "MB", pal),
                 ),
             ),
             (
@@ -8375,7 +8452,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.tail_limit"),
                     Some(i18n::t("settings.tail_limit.desc").into()),
-                    num_input(&tail_e, 110.0, "MB", pal),
+                    num_input(&tail_e, 134.0, "MB", pal),
                 ),
             ),
         ];
@@ -8386,7 +8463,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.max_lines"),
                     Some(i18n::t("settings.max_lines.desc").into()),
-                    num_input(&max_e, 130.0, i18n::t("unit.lines"), pal),
+                    num_input(&max_e, 154.0, i18n::t("unit.lines"), pal),
                 ),
             ),
             (
@@ -8395,7 +8472,7 @@ impl AppView {
                     pal,
                     i18n::t("settings.max_mb"),
                     Some(i18n::t("settings.max_mb.desc").into()),
-                    num_input(&maxmb_e, 110.0, "MB", pal),
+                    num_input(&maxmb_e, 134.0, "MB", pal),
                 ),
             ),
         ];
@@ -13918,7 +13995,7 @@ fn validate_url_addr(url: &str) -> Option<String> {
 
 /// 设置页数字输入(右侧单位)
 ///
-/// 文本右对齐:数值个位/小数点靠近单位一侧,纵向扫视更容易比较大小。
+/// 用步进组件:两侧 −/+ 按钮、上下键都能按步长增减;数值居中,单位紧跟右侧。
 fn num_input(
     e: &Entity<InputState>,
     w: f32,
@@ -13936,24 +14013,28 @@ fn num_input_ex(
     pal: &'static Palette,
     disabled: bool,
 ) -> AnyElement {
-    div()
+    let mut row = div()
         .flex()
         .items_center()
         .gap(px(6.0))
-        .child(
-            div().w(px(w)).child(
-                Input::new(e)
-                    .small()
-                    .text_align(TextAlign::Right)
-                    .disabled(disabled),
-            ),
-        )
-        .child(
+        .child(number_field(e, w, disabled));
+    if !unit.is_empty() {
+        row = row.child(
             div()
                 .text_size(px(theme::scaled(11.0)))
                 .text_color(theme::hex(pal.text3))
                 .child(unit),
-        )
+        );
+    }
+    row.into_any_element()
+}
+
+/// 数字输入本体:宽度含两侧步进按钮,数值由组件居中显示
+fn number_field(e: &Entity<InputState>, w: f32, disabled: bool) -> AnyElement {
+    NumberInput::new(e)
+        .small()
+        .w(px(w))
+        .disabled(disabled)
         .into_any_element()
 }
 
