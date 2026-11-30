@@ -252,7 +252,7 @@ Tail Worker 线程 × 每标签(轮询 size → 分块增量读,1MB/块,每周�
 ```bash
 cargo build                      # 调试构建(依赖以 opt-level=2 编译,UI 流畅)
 cargo clippy --all-targets       # lint
-cargo test --locked              # 100 项单元测试 + 2 项打包校验
+cargo test --locked              # 139 项单元测试 + 2 项打包校验
 cargo run -- sample/app.log      # 运行并打开示例日志
 cargo run -- sample/ansi.log     # 查看行内 ANSI 颜色示例
 ```
