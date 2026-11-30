@@ -108,6 +108,8 @@ struct TlSrc {
     id: u64,
     label: String,
     params: SourceParams,
+    /// 是否参与合并视图(关闭后该来源暂不显示,仍继续接收)
+    enabled: bool,
     cmd_tx: crossbeam_channel::Sender<Cmd>,
     msg_rx: crossbeam_channel::Receiver<Msg>,
     stamp: Stamper,
@@ -764,8 +766,20 @@ impl Tab {
         self.rows.iter().position(|r| r.line == real)
     }
 
+    /// 时间线来源是否参与合并视图(非时间线标签恒为 true)
+    fn member_on(&self, src: u8) -> bool {
+        match &self.timeline {
+            Some(m) => m.get(src as usize).is_none_or(|s| s.enabled),
+            None => true,
+        }
+    }
+
     /// 行是否可见:分隔行恒显;隐藏级别与过滤模式叠加
     fn passes(&self, line: &crate::lines::Line) -> bool {
+        // 时间线来源开关:关闭的来源暂不参与合并视图(数据仍在)
+        if !self.member_on(line.src) {
+            return false;
+        }
         if line.level == SEP {
             return true;
         }
@@ -1997,6 +2011,7 @@ impl AppView {
             id: self.next_tab_id,
             label: params.label(),
             params: params.clone(),
+            enabled: true,
             cmd_tx,
             msg_rx,
             stamp: Stamper::new(tab.ts.clone(), Some(anchor_ms), offset),
@@ -2111,6 +2126,7 @@ impl AppView {
                 id: t.id,
                 label: t.display_title(),
                 params,
+                enabled: true,
                 cmd_tx: t.cmd_tx.clone(),
                 msg_rx: t.msg_rx.clone(),
                 stamp: t.stamp.clone(),
@@ -2241,6 +2257,22 @@ impl AppView {
             return;
         }
         self.dialog = Dialog::None;
+        cx.notify();
+    }
+
+    /// 切换某个来源是否参与合并视图
+    fn toggle_timeline_member(&mut self, ti: usize, k: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(ti) else {
+            return;
+        };
+        let Some(members) = tab.timeline.as_mut() else {
+            return;
+        };
+        let Some(m) = members.get_mut(k) else {
+            return;
+        };
+        m.enabled = !m.enabled;
+        tab.rebuild_view();
         cx.notify();
     }
 
@@ -5187,6 +5219,7 @@ impl AppView {
         let mut chips: Vec<AnyElement> = Vec::new();
         for (k, m) in members.iter().enumerate() {
             let color = tl_color(pal, k);
+            let on = m.enabled;
             let (status, status_color) = if let Some(e) = &m.err {
                 (i18n::td(e), theme::hex(pal.error))
             } else if let Some((loaded, total)) = m.loading {
@@ -5221,6 +5254,43 @@ impl AppView {
                 .rounded(px(4.0))
                 .bg(theme::hex(pal.fill))
                 .text_size(px(theme::scaled(11.5)))
+                .child({
+                    // 来源开关:关闭后该来源暂不参与合并视图(仍继续接收)
+                    let tip: SharedString = if on {
+                        i18n::t("timeline.src.on").into()
+                    } else {
+                        i18n::t("timeline.src.off").into()
+                    };
+                    div()
+                        .id(SharedString::from(format!("tl-on-{k}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(theme::hex(if on { pal.primary } else { pal.text3 }))
+                        .bg(if on {
+                            theme::hex(pal.primary)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_size(px(theme::scaled(9.0)))
+                        .text_color(theme::hex(pal.bg_layout))
+                        .child(if on { "✓" } else { "" })
+                        .tooltip(move |window, cx| {
+                            let tip = tip.clone();
+                            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                                div().text_size(px(theme::scaled(11.0))).child(tip.clone())
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(
+                            cx.listener(move |v, _e, _w, cx| v.toggle_timeline_member(ti, k, cx)),
+                        )
+                })
                 .child(
                     div()
                         .w(px(7.0))
@@ -5235,7 +5305,7 @@ impl AppView {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_color(theme::hex(pal.text1))
+                        .text_color(theme::hex(if on { pal.text1 } else { pal.text3 }))
                         .child(SharedString::from(label)),
                 );
             if !status.is_empty() {

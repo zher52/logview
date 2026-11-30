@@ -770,6 +770,8 @@
 "timeline.added" = "Источник добавлен: {name}"
 "timeline.src.file" = "Локальный файл"
 "timeline.src.done" = "загружено"
+"timeline.src.on" = "Источник участвует; нажмите, чтобы исключить"
+"timeline.src.off" = "Источник исключён; нажмите, чтобы вернуть"
 "timeline.src.error" = "ошибка"
 "timeline.sources" = "Источников: {n}"
 "timeline.sources_error" = "Источников с ошибкой: {n}"

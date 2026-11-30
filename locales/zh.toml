@@ -770,6 +770,8 @@
 "timeline.added" = "已添加来源:{name}"
 "timeline.src.file" = "本地文件"
 "timeline.src.done" = "已加载"
+"timeline.src.on" = "该来源参与聚合,点击暂时排除"
+"timeline.src.off" = "该来源已排除,点击恢复参与"
 "timeline.src.error" = "错误"
 "timeline.sources" = "{n} 个来源"
 "timeline.sources_error" = "{n} 个来源出错"

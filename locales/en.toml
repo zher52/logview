@@ -770,6 +770,8 @@
 "timeline.added" = "Source added: {name}"
 "timeline.src.file" = "Local file"
 "timeline.src.done" = "loaded"
+"timeline.src.on" = "This source is merged; click to exclude"
+"timeline.src.off" = "Excluded from the merge; click to include"
 "timeline.src.error" = "error"
 "timeline.sources" = "{n} sources"
 "timeline.sources_error" = "{n} sources failing"
