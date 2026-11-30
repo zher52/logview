@@ -687,6 +687,7 @@
 "agg.apply" = "Объединить"
 
 "tab.new_timeline" = "Новый таймлайн"
+"tab.blank.exists" = "Пустая вкладка уже открыта"
 "ts.formats" = "Шаблоны"
 "ts.format_add.tip" = "Добавить шаблон"
 "ts.format_del.tip" = "Удалить этот шаблон"

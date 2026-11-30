@@ -687,6 +687,7 @@
 "agg.apply" = "Aggregate"
 
 "tab.new_timeline" = "New timeline"
+"tab.blank.exists" = "A blank tab is already open"
 "ts.formats" = "Patterns"
 "ts.format_add.tip" = "Add a pattern"
 "ts.format_del.tip" = "Remove this pattern"

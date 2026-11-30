@@ -16,6 +16,7 @@ fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=locales");
     emit_git_hash(&root);
+    embed_windows_icon(&root);
 
     let mut tables: Vec<BTreeMap<String, String>> = Vec::new();
     for lang in LANGS {
@@ -120,6 +121,19 @@ fn main() {
 
     let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("locales.rs");
     std::fs::write(&dest, out).unwrap();
+}
+
+/// Windows：把 `logview.rc` 编进 exe。资源 ID 1 是 GPUI/Win32 读取窗口图标的位置，
+/// Explorer、任务栏与 Alt-Tab 也复用该图标；其他平台直接跳过，不要求 rc.exe。
+fn embed_windows_icon(root: &std::path::Path) {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=logview.rc");
+    println!("cargo:rerun-if-changed=assets/windows/logview.ico");
+    embed_resource::compile(root.join("logview.rc"), embed_resource::NONE)
+        .manifest_optional()
+        .expect("嵌入 Windows 图标资源失败（需要 MSVC 的 rc.exe 或 windres）");
 }
 
 /// 把提交短哈希写进 `GIT_HASH` 环境变量，供「关于」页展示与报障时核对版本。
