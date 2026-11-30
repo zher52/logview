@@ -9,6 +9,7 @@
 //!
 //! 复数用 [`tn`]：按语言规则拼 `{id}.one` / `{id}.few`，缺失时回退到基础 ID。
 
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 mod tables {
@@ -25,7 +26,15 @@ pub enum Lang {
     Ru,
 }
 
+#[cfg(not(test))]
 static CURRENT: AtomicU8 = AtomicU8::new(Lang::Zh as u8);
+
+/// 测试用例并行跑在各自线程上，语言必须线程局部：
+/// 否则 i18n 用例切换语言会污染同时运行的其他用例。
+#[cfg(test)]
+thread_local! {
+    static CURRENT: std::cell::Cell<u8> = std::cell::Cell::new(Lang::Zh as u8);
+}
 
 impl Lang {
     pub const ALL: [Lang; 3] = [Lang::Zh, Lang::En, Lang::Ru];
@@ -87,11 +96,18 @@ fn zh(id: &str) -> Option<&'static str> {
 }
 
 pub fn set(lang: Lang) {
+    #[cfg(not(test))]
     CURRENT.store(lang as u8, Ordering::Relaxed);
+    #[cfg(test)]
+    CURRENT.with(|c| c.set(lang as u8));
 }
 
 pub fn lang() -> Lang {
-    match CURRENT.load(Ordering::Relaxed) {
+    #[cfg(not(test))]
+    let cur = CURRENT.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let cur = CURRENT.with(|c| c.get());
+    match cur {
         x if x == Lang::En as u8 => Lang::En,
         x if x == Lang::Ru as u8 => Lang::Ru,
         _ => Lang::Zh,
