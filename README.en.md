@@ -426,7 +426,7 @@ Linux: the tarball contains `.desktop` (`Exec=logview %f`); after `./install.sh`
 
 ### Roadmap
 
-Recently completed (0.3 – 0.5):
+Recently completed (0.3 – 0.6):
 
 - [x] macOS `.app` bundling and file associations (`./scripts/make_app.sh`, Finder "Open With"; releases
   provide arm64 / x86_64 dmg)
@@ -452,6 +452,13 @@ Recently completed (0.3 – 0.5):
   their own time inherit the previous line of the same source), with time-range filtering; open tabs
   can be merged via the tab context menu ("Aggregate into new timeline…") or ⌘/Ctrl multi-select
   (their content and workers are taken over, nothing is re-read)
+- [x] Timestamp format configuration (Settings → Time format): built-in ISO 8601 / date-time / syslog /
+  access-log / time-only plus custom, chrono directives edited per line, invalid directives flagged red,
+  open tabs re-stamped immediately
+- [x] Per-source toggles and "Ungroup timeline": a checkbox in front of each source excludes it from the
+  merge (data keeps arriving) and restores it anytime; an aggregated timeline can be split back into tabs
+- [x] macOS menu bar: app menu with About / Settings… / Quit, plus a Help menu (shortcuts & usage)
+- [x] Aggregation entry tightened: "Aggregate into new timeline" only on single-log tabs
 
 Planned:
 
