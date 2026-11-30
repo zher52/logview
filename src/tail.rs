@@ -97,6 +97,9 @@ enum ReaderMsg {
 
 const CHUNK: usize = 1 << 20; // 单次读取 1MB
 const TICK_BUDGET: u64 = 8 << 20; // 每个轮询周期最多读 8MB
+/// 消息队列高水位:UI 端长时间不消费(全量重建/换行测量)时暂停读取,
+/// 避免无界通道积压上百 MB 的 Append;数据留在文件里,下轮补读,不丢。
+const MSG_HIGH_WATER: usize = 128;
 const TAIL_ALIGN: u64 = 64 << 10; // 跳到末尾时行对齐窗口
 
 /// 当前本地时间(Unix 毫秒),用于给跟随读到的行打接收时间戳
@@ -352,6 +355,10 @@ fn worker(
         }
         if !supports_range {
             continue; // 无跟随能力
+        }
+        // 背压高水位:UI 端消费停滞时本轮不读,等队列排空再继续
+        if tx.len() > MSG_HIGH_WATER {
+            continue;
         }
         if last_tick.elapsed() < Duration::from_millis(poll_ms.max(200)) {
             continue;

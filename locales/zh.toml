@@ -116,6 +116,8 @@
 "settings.tail_limit.desc" = "「跳到末尾」一次读取的大小(1–512 MB)"
 "settings.max_lines" = "行数上限"
 "settings.max_lines.desc" = "超出后环形丢弃最旧行(≥1000)"
+"settings.max_mb" = "字节预算(MB)"
+"settings.max_mb.desc" = "纯文本累计超过后从头丢弃最旧行,宽行日志的内存上限(16–4096)"
 "settings.config_io" = "配置导入 / 导出"
 "settings.config_io.desc" = "导出全部分析配置为 JSON;导入会整体替换现有配置"
 
@@ -696,6 +698,9 @@
 "about.version.desc" = "语义化版本号,唯一来源是 Cargo.toml"
 "about.copy" = "复制版本信息"
 "about.copied" = "已复制版本信息"
+"about.memory" = "内存占用"
+"about.memory.desc" = "进程最大常驻内存(RSS);大部分为 GPU 窗口缓冲,随窗口面积变化,与打开的日志数量关系不大"
+"about.memory.data" = "日志数据"
 "about.license" = "许可证"
 "about.license.desc" = "AGPL-3.0-only:修改后分发须同样开放源码"
 "about.license.open" = "查看许可证"

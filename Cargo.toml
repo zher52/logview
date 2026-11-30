@@ -28,6 +28,9 @@ dirs = "7"
 open = "5"
 anyhow = "1"
 crossbeam-channel = "0.5"
+# 全局分配器:macOS 默认 malloc 在突发分配(批量加载/级别重判定)后迟迟不还页给系统,
+# mimalloc 的 decay 策略让 RSS 更贴近活字节数(理由见 PR 说明)
+mimalloc = "0.1"
 ssh2 = "0.9"
 sha2 = "0.11"
 base64 = "0.23"

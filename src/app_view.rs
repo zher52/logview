@@ -201,6 +201,64 @@ struct AggSrc {
     anchor_ms: i64,
 }
 
+/// 跨标签共享的编译产物:时间戳引擎单例 + 按启用集共享的级别引擎缓存
+///
+/// 每个标签独立编译同一套正则约 2MB/标签,共享后多标签场景显著省内存,开标签也更快。
+/// `set_rev` 在 settings_rev 变化后整体失效缓存,不会跨配置代次串用。
+struct SharedEngines {
+    /// 当前配置代次(与 AppView.settings_rev 同步)
+    rev: u64,
+    ts: Arc<TsEngine>,
+    /// 排序后的启用集 + prefer 前缀 → 编译好的级别引擎
+    level: std::collections::HashMap<String, Arc<Engine>>,
+}
+
+impl SharedEngines {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            rev: 0,
+            ts: Arc::new(TsEngine::compile(&settings.ts_configs)),
+            level: std::collections::HashMap::new(),
+        }
+    }
+
+    /// 配置代次变化后丢弃上一代次的全部编译产物
+    fn set_rev(&mut self, rev: u64) {
+        if self.rev != rev {
+            self.rev = rev;
+            self.level.clear();
+        }
+    }
+
+    /// 取(或编译)某启用集对应的级别引擎;`prefer` 决定规则优先级(logcat 等)
+    fn level_engine(
+        &mut self,
+        configs: &[LevelConfig],
+        ids: &[String],
+        prefer: &[String],
+    ) -> Arc<Engine> {
+        let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let key = format!("{}\u{1}{}", prefer.join(","), sorted.join(","));
+        if let Some(e) = self.level.get(&key) {
+            return e.clone();
+        }
+        let first: Vec<&str> = prefer.iter().map(String::as_str).collect();
+        let e = Arc::new(Engine::compile_ids_preferring(configs, ids, &first));
+        self.level.insert(key, e.clone());
+        e
+    }
+}
+
+/// 启用集对应的优先规则:logcat 规则行首锚定,必须优先于「通用单词」
+fn prefer_for(ids: &[String]) -> Vec<String> {
+    if ids.iter().any(|x| x == "builtin-android-logcat") {
+        vec!["builtin-android-logcat".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// 单个日志标签:worker 通道 + 行存储 + 检索/过滤状态 + 视图管线
 pub struct Tab {
     id: u64,
@@ -213,7 +271,7 @@ pub struct Tab {
     cmd_tx: crossbeam_channel::Sender<Cmd>,
     msg_rx: crossbeam_channel::Receiver<Msg>,
     store: LineStore,
-    engine: Engine,
+    engine: Arc<Engine>,
     // 检索
     query: String,
     regex: bool,
@@ -357,7 +415,12 @@ impl Tab {
             .unwrap_or_else(|| self.title.clone())
     }
 
-    fn open(settings: &Settings, params: SourceParams) -> Tab {
+    fn open(
+        settings: &Settings,
+        params: SourceParams,
+        rev: u64,
+        shared: &mut SharedEngines,
+    ) -> Tab {
         let plan = command_plan(settings, &params);
         let (tx, rx) = tail::spawn(
             params.clone(),
@@ -376,16 +439,13 @@ impl Tab {
                 enabled_ids.push(id);
             }
         }
-        // logcat 规则是行首锚定的格式规则,必须优先于「通用单词」,否则正文里的
-        // error/warn 会覆盖行首的真实级别。
-        let prefer: &[&str] = if enabled_ids.iter().any(|x| x == "builtin-android-logcat") {
-            &["builtin-android-logcat"]
-        } else {
-            &[]
-        };
-        let engine = Engine::compile_ids_preferring(&settings.configs, &enabled_ids, prefer);
+        shared.set_rev(rev);
+        let prefer = prefer_for(&enabled_ids);
+        let engine = shared.level_engine(&settings.configs, &enabled_ids, &prefer);
         let stream = matches!(&params, SourceParams::Command { .. });
-        let ts = Arc::new(TsEngine::compile(&settings.ts_configs));
+        let ts = shared.ts.clone();
+        let mut store = LineStore::new(settings.max_lines);
+        store.max_bytes = settings.max_mb << 20;
         let anchor_ms = source_anchor_ms(&params);
         let stamp = Stamper::new(
             ts.clone(),
@@ -399,7 +459,7 @@ impl Tab {
             params: Some(params),
             cmd_tx: tx,
             msg_rx: rx,
-            store: LineStore::new(settings.max_lines),
+            store,
             engine,
             query: String::new(),
             regex: false,
@@ -451,11 +511,15 @@ impl Tab {
     }
 
     /// 空白标签页:不启动 worker,内容为内嵌的「打开日志源」欢迎页
-    fn blank(settings: &Settings) -> Tab {
+    fn blank(settings: &Settings, rev: u64, shared: &mut SharedEngines) -> Tab {
         let (tx, _cmd_rx) = crossbeam_channel::unbounded::<Cmd>();
         let (_msg_tx, rx) = crossbeam_channel::unbounded::<Msg>();
         let enabled_ids = Self::default_enabled(settings);
-        let ts = Arc::new(TsEngine::compile(&settings.ts_configs));
+        shared.set_rev(rev);
+        let ts = shared.ts.clone();
+        let engine = shared.level_engine(&settings.configs, &enabled_ids, &[]);
+        let mut store = LineStore::new(settings.max_lines);
+        store.max_bytes = settings.max_mb << 20;
         Tab {
             id: 0,
             title: String::new(),
@@ -463,8 +527,8 @@ impl Tab {
             params: None,
             cmd_tx: tx,
             msg_rx: rx,
-            store: LineStore::new(settings.max_lines),
-            engine: Engine::compile_ids(&settings.configs, &enabled_ids),
+            store,
+            engine,
             query: String::new(),
             regex: false,
             case_sensitive: false,
@@ -515,8 +579,8 @@ impl Tab {
     }
 
     /// 时间线标签页:把多个日志源按时间合并到同一视图;没有来源时显示添加引导
-    fn timeline(settings: &Settings) -> Tab {
-        let mut t = Tab::blank(settings);
+    fn timeline(settings: &Settings, rev: u64, shared: &mut SharedEngines) -> Tab {
+        let mut t = Tab::blank(settings, rev, shared);
         t.welcome = false;
         t.title_id = Some("tab.timeline");
         t.title = String::new();
@@ -526,8 +590,8 @@ impl Tab {
     }
 
     /// 设置标签页:与空白页相同的占位结构,内容由 AppView.settings_panel 渲染
-    fn settings(settings: &Settings) -> Tab {
-        let mut t = Tab::blank(settings);
+    fn settings(settings: &Settings, rev: u64, shared: &mut SharedEngines) -> Tab {
+        let mut t = Tab::blank(settings, rev, shared);
         t.title_id = Some("settings.title");
         t.welcome = false;
         t.settings = true;
@@ -535,8 +599,14 @@ impl Tab {
     }
 
     /// 纯文本标签页(JSON prettify 等):无 worker,内容一次性灌入行存储
-    fn text(settings: &Settings, title: String, text: &str) -> Tab {
-        let mut t = Tab::blank(settings);
+    fn text(
+        settings: &Settings,
+        title: String,
+        text: &str,
+        rev: u64,
+        shared: &mut SharedEngines,
+    ) -> Tab {
+        let mut t = Tab::blank(settings, rev, shared);
         t.welcome = false;
         t.title = title;
         t.title_id = None;
@@ -550,8 +620,15 @@ impl Tab {
     }
 
     /// 代码/文本文件标签页:不启动 worker,按语言逐行高亮(只读;可按需切换编辑)
-    fn code_file(settings: &Settings, path: &str, lang: crate::code::Lang, text: &str) -> Tab {
-        let mut t = Tab::blank(settings);
+    fn code_file(
+        settings: &Settings,
+        path: &str,
+        lang: crate::code::Lang,
+        text: &str,
+        rev: u64,
+        shared: &mut SharedEngines,
+    ) -> Tab {
+        let mut t = Tab::blank(settings, rev, shared);
         t.welcome = false;
         t.title_id = None;
         t.title = std::path::Path::new(path)
@@ -581,7 +658,12 @@ impl Tab {
     }
 
     /// 可识别为代码/配置文件时构造代码标签;读不到文本(二进制/无权限)返回 None
-    fn try_code_tab(settings: &Settings, path: &str) -> Option<Tab> {
+    fn try_code_tab(
+        settings: &Settings,
+        path: &str,
+        rev: u64,
+        shared: &mut SharedEngines,
+    ) -> Option<Tab> {
         let lang = crate::code::lang_for_path(path)?;
         // 大文件按日志文件加载:编辑器和整份文本着色不适合超大文件
         if let Ok(meta) = std::fs::metadata(path) {
@@ -590,7 +672,7 @@ impl Tab {
             }
         }
         let text = std::fs::read_to_string(path).ok()?;
-        Some(Tab::code_file(settings, path, lang, &text))
+        Some(Tab::code_file(settings, path, lang, &text, rev, shared))
     }
 
     fn compile_search(&mut self) {
@@ -660,11 +742,6 @@ impl Tab {
                 if folding {
                     // 末组可能被延长,消息处理完后统一重建
                     self.rows_dirty = true;
-                } else {
-                    self.rows.push(Row {
-                        line: i as u32,
-                        fold: None,
-                    });
                 }
             }
         }
@@ -700,6 +777,33 @@ impl Tab {
         self.follow_level
     }
 
+    /// 虚拟列表行数:折叠关闭时不物化 rows,行数即视图长度
+    fn row_count(&self) -> usize {
+        if self.rows.is_empty() {
+            self.view.len()
+        } else {
+            self.rows.len()
+        }
+    }
+
+    /// 虚拟列表第 pos 行对应的(真实行号, 折叠标记);折叠关闭时直接取视图
+    fn row_at(&self, pos: usize) -> Option<(u32, Option<FoldMark>)> {
+        if self.rows.is_empty() {
+            self.view.get(pos).map(|&line| (line, None))
+        } else {
+            self.rows.get(pos).map(|r| (r.line, r.fold))
+        }
+    }
+
+    /// 第 pos 行对应的真实行号
+    fn row_line(&self, pos: usize) -> Option<u32> {
+        if self.rows.is_empty() {
+            self.view.get(pos).copied()
+        } else {
+            self.rows.get(pos).map(|r| r.line)
+        }
+    }
+
     fn group_expanded(&self, start: u32) -> bool {
         self.fold_state
             .get(&start)
@@ -710,6 +814,13 @@ impl Tab {
     /// 由可见行构造虚拟列表行;多行记录(两条有级别行之间的连续无级别行)
     /// 超过保留行数时,把折叠图标挂在其前一行的行首
     fn rebuild_rows(&mut self) {
+        if !self.folding() {
+            // 折叠关闭:行序与视图一致,不再重复物化一份 rows
+            self.rows.clear();
+            self.rows.shrink_to_fit();
+            self.rows_dirty = false;
+            return;
+        }
         let levels = &self.store.lines;
         let rows = build_rows(
             &self.view,
@@ -750,7 +861,12 @@ impl Tab {
 
     /// 某日志行在虚拟列表中的位置;被折叠隐藏时先展开所在组再定位
     fn row_index(&mut self, real: u32) -> Option<usize> {
-        if let Some(p) = self.rows.iter().position(|r| r.line == real) {
+        let direct = if self.rows.is_empty() {
+            self.view.iter().position(|&l| l == real)
+        } else {
+            self.rows.iter().position(|r| r.line == real)
+        };
+        if let Some(p) = direct {
             return Some(p);
         }
         if !self.folding() || self.store.lines.get(real as usize)?.level != crate::level::NONE {
@@ -799,7 +915,7 @@ impl Tab {
         }
         // 时间过滤:行内时间与继承时间都参与,口径与合并排序一致
         if self.time_from.is_some() || self.time_to.is_some() {
-            let Some(ts) = line.ts else { return false };
+            let Some(ts) = line.ts_ms() else { return false };
             if self.time_from.is_some_and(|lo| ts < lo) {
                 return false;
             }
@@ -815,28 +931,41 @@ impl Tab {
 
     /// 本标签页启用的配置数量
     /// 切换本标签页的一项分析配置(不影响设置里的全局默认值)
-    fn toggle_config(&mut self, configs: &[LevelConfig], id: &str) {
+    fn toggle_config(
+        &mut self,
+        configs: &[LevelConfig],
+        id: &str,
+        rev: u64,
+        shared: &mut SharedEngines,
+    ) {
         if let Some(pos) = self.enabled_ids.iter().position(|x| x == id) {
             self.enabled_ids.remove(pos);
         } else {
             self.enabled_ids.push(id.to_string());
         }
-        self.recompile(configs);
+        self.recompile_with(rev, configs, shared);
         self.heights.clear();
         self.heights_w = 0.0;
         self.relevel = Some(0);
     }
 
-    fn recompile(&mut self, configs: &[LevelConfig]) {
-        self.engine = Engine::compile_ids(configs, &self.enabled_ids);
+    /// 用共享缓存重建本标签的级别引擎(设置变更/开关配置后调用)
+    fn recompile_with(&mut self, rev: u64, configs: &[LevelConfig], shared: &mut SharedEngines) {
+        shared.set_rev(rev);
+        let prefer = self.prefer_ids();
+        self.engine = shared.level_engine(configs, &self.enabled_ids, &prefer);
+    }
+
+    fn prefer_ids(&self) -> Vec<String> {
+        prefer_for(&self.enabled_ids)
     }
 
     /// 时间格式配置变更后重建引擎,并按各来源的继承链重算所有行的 `ts`
     ///
     /// 继承链逐源推进(合并视图里各源仍保持自身顺序),重算后的状态写回
     /// 标签/成员,后续实时行继续沿用最后一条已知时间。
-    fn restamp(&mut self, configs: &[TimestampConfig]) {
-        self.ts = Arc::new(TsEngine::compile(configs));
+    fn restamp(&mut self, ts: Arc<TsEngine>) {
+        self.ts = ts;
         let offset = crate::timestamps::local_offset_secs();
         let mut chains: Vec<Stamper> = match &self.timeline {
             Some(members) => members
@@ -854,11 +983,11 @@ impl Tab {
             };
             match st.stamp(&line.text) {
                 Some((ms, est)) => {
-                    line.ts = Some(ms);
+                    line.ts = ms;
                     line.est = est;
                 }
                 None => {
-                    line.ts = None;
+                    line.ts = crate::lines::NONE_TS;
                     line.est = false;
                 }
             }
@@ -882,7 +1011,7 @@ impl Tab {
     }
 
     /// 设置里的配置列表变化后,按 id 对齐本标签页的启用集合
-    fn reconcile_configs(&mut self, configs: &[LevelConfig]) {
+    fn reconcile_configs(&mut self, configs: &[LevelConfig], rev: u64, shared: &mut SharedEngines) {
         let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         self.enabled_ids.retain(|id| ids.contains(&id.as_str()));
         // 新增的配置使用设置里的默认启用值(已见过的配置保持标签页自己的选择)
@@ -892,7 +1021,7 @@ impl Tab {
             }
         }
         self.known_ids = configs.iter().map(|c| c.id.clone()).collect();
-        self.recompile(configs);
+        self.recompile_with(rev, configs, shared);
         self.relevel = Some(0);
     }
 
@@ -1226,6 +1355,7 @@ struct SettingsDialog {
     // 数值参数(文本输入,停止输入后防抖生效)
     poll_ms: Entity<InputState>,
     max_lines: Entity<InputState>,
+    max_mb: Entity<InputState>,
     initial_mb: Entity<InputState>,
     tail_mb: Entity<InputState>,
     /// 最近打开保存条数
@@ -1331,6 +1461,8 @@ enum PickTarget {
 enum SetField {
     PollMs,
     MaxLines,
+    /// 单标签字节预算(MB)
+    MaxMb,
     InitialMb,
     TailMb,
     UiFontSize,
@@ -1347,21 +1479,65 @@ enum SetField {
 
 /// 虚拟列表行尺寸缓存
 struct RowsCache {
-    /// (tab_id, 可见行数, 视图代次, 换行, 可用宽度, 已测量高度数)
-    key: (u64, usize, u64, bool, f32, usize),
+    /// (tab_id, 可见行数, 视图代次, 换行, 可用宽度)
+    key: (u64, usize, u64, bool, f32),
+    /// 构建 sizes 时已测量的高度数:自动换行测量推进时只补算新增区间,不整帧重建
+    measured: usize,
     sizes: Rc<Vec<Size<Pixels>>>,
 }
 
 impl RowsCache {
     fn new() -> Self {
         Self {
-            key: (0, usize::MAX, 0, false, 0.0, 0),
+            key: (0, usize::MAX, 0, false, 0.0),
+            measured: 0,
             sizes: Rc::new(Vec::new()),
         }
     }
 
     fn invalidate(&mut self) {
-        self.key = (0, usize::MAX, 0, false, 0.0, 0);
+        self.key = (0, usize::MAX, 0, false, 0.0);
+        self.measured = 0;
+    }
+}
+
+/// 当前进程最大常驻内存(RSS)。extern 直连 `getrusage`,避免只为读一个数引入 libc 依赖;
+/// macOS 返回字节、Linux 返回 KB,这里统一换算成字节;失败返回 0。
+fn rss_bytes() -> u64 {
+    // 只用前 3 个字段,但结构体必须预留出完整 rusage 的大小(macOS/glibc 均为 144B)
+    #[repr(C)]
+    struct RUsage {
+        ru_utime: [i64; 2],
+        ru_stime: [i64; 2],
+        ru_maxrss: i64,
+        _rest: [i64; 20],
+    }
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+    }
+    let mut ru = RUsage {
+        ru_utime: [0; 2],
+        ru_stime: [0; 2],
+        ru_maxrss: 0,
+        _rest: [0; 20],
+    };
+    // SAFETY:结构体按平台 rusage 布局预留了完整空间,系统写入不会越界
+    if unsafe { getrusage(0, &mut ru) } != 0 || ru.ru_maxrss <= 0 {
+        return 0;
+    }
+    if cfg!(target_os = "macos") {
+        ru.ru_maxrss as u64
+    } else {
+        ru.ru_maxrss as u64 * 1024
+    }
+}
+
+/// 字节数 → 人类可读(MB / KB)
+fn format_memory(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{:.0} MB", bytes as f64 / (1 << 20) as f64)
+    } else {
+        format!("{} KB", bytes / 1024)
     }
 }
 
@@ -1545,9 +1721,9 @@ fn ansi_row_highlights(
     spans
         .iter()
         .filter_map(|span| {
-            let mut fg = span.style.fg.map(|c| ansi_color(c, pal));
-            let mut bg = span.style.bg.map(|c| ansi_color(c, pal));
-            if span.style.inverse {
+            let mut fg = span.style.fg().map(|c| ansi_color(c, pal));
+            let mut bg = span.style.bg().map(|c| ansi_color(c, pal));
+            if span.style.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
             }
             let mut style = HighlightStyle {
@@ -1555,29 +1731,30 @@ fn ansi_row_highlights(
                 background_color: bg,
                 ..Default::default()
             };
-            if span.style.bold {
+            if span.style.bold() {
                 style.font_weight = Some(gpui_kit::FontWeight::BOLD);
             }
-            if span.style.italic {
+            if span.style.italic() {
                 style.font_style = Some(gpui_kit::FontStyle::Italic);
             }
-            if span.style.dim {
+            if span.style.dim() {
                 style.fade_out = Some(0.6);
             }
-            if span.style.underline {
+            if span.style.underline() {
                 style.underline = Some(UnderlineStyle {
                     thickness: px(1.0),
                     color: fg,
                     wavy: false,
                 });
             }
-            if span.style.strikethrough {
+            if span.style.strikethrough() {
                 style.strikethrough = Some(gpui_kit::StrikethroughStyle {
                     thickness: px(1.0),
                     color: fg,
                 });
             }
-            (style != HighlightStyle::default()).then_some((span.start..span.end, style))
+            (style != HighlightStyle::default())
+                .then_some((span.start as usize..span.end as usize, style))
         })
         .collect()
 }
@@ -1781,6 +1958,8 @@ pub struct AppView {
     config_menu: Option<(f32, f32)>,
     /// 设置版本号:变更后驱动各标签重编译引擎
     settings_rev: u64,
+    /// 跨标签共享的编译产物(时间戳引擎 + 级别引擎缓存)
+    engines: SharedEngines,
     /// 凭据相关的一次性提示(状态栏展示,成功后清空)
     cred_notice: Option<String>,
     /// 欢迎页「清除最近打开」的二次确认状态
@@ -1829,6 +2008,7 @@ impl AppView {
         theme::set_font_sizes(settings.ui_font_size, settings.log_font_size);
         // 启动期凭据迁移的提示(设置文件不持久化该字段)
         let cred_notice = settings.cred_notice.clone();
+        let engines = SharedEngines::new(&settings);
 
         let mut view = Self {
             tabs: Vec::new(),
@@ -1846,6 +2026,7 @@ impl AppView {
             pending_menu: None,
             config_menu: None,
             settings_rev: 0,
+            engines,
             cred_notice,
             recents_confirm: false,
             save_scheduled: false,
@@ -1955,7 +2136,7 @@ impl AppView {
             self.switch_tab(i, window, cx);
             return;
         }
-        let mut t = Tab::blank(&self.settings);
+        let mut t = Tab::blank(&self.settings, self.settings_rev, &mut self.engines);
         t.id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(t);
@@ -1991,7 +2172,9 @@ impl AppView {
         let id = self.tabs[ti].id;
         // 代码/配置文件:直接用代码视图替换空白标签
         if let SourceParams::Local { path } = &params {
-            if let Some(mut t) = Tab::try_code_tab(&self.settings, path) {
+            if let Some(mut t) =
+                Tab::try_code_tab(&self.settings, path, self.settings_rev, &mut self.engines)
+            {
                 t.id = id;
                 self.tabs[ti] = t;
                 self.active = ti;
@@ -2001,7 +2184,12 @@ impl AppView {
                 return;
             }
         }
-        let mut t = Tab::open(&self.settings, params.clone());
+        let mut t = Tab::open(
+            &self.settings,
+            params.clone(),
+            self.settings_rev,
+            &mut self.engines,
+        );
         t.id = id;
         self.tabs[ti] = t;
         self.active = ti;
@@ -2020,7 +2208,7 @@ impl AppView {
             self.switch_tab(i, window, cx);
             return;
         }
-        let mut t = Tab::timeline(&self.settings);
+        let mut t = Tab::timeline(&self.settings, self.settings_rev, &mut self.engines);
         t.id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(t);
@@ -2083,7 +2271,7 @@ impl AppView {
             }
         }
         if changed {
-            tab.recompile(configs);
+            tab.recompile_with(self.settings_rev, configs, &mut self.engines);
             tab.relevel = Some(0);
         }
     }
@@ -2121,7 +2309,10 @@ impl AppView {
         // 先取出(留空占位)再倒序删除,避免下标漂移
         let mut taken: Vec<Tab> = Vec::new();
         for &i in &idxs {
-            let t = std::mem::replace(&mut self.tabs[i], Tab::blank(&self.settings));
+            let t = std::mem::replace(
+                &mut self.tabs[i],
+                Tab::blank(&self.settings, self.settings_rev, &mut self.engines),
+            );
             taken.push(t);
         }
         for &i in idxs.iter().rev() {
@@ -2136,7 +2327,7 @@ impl AppView {
             }
         }
 
-        let mut tl = Tab::timeline(&self.settings);
+        let mut tl = Tab::timeline(&self.settings, self.settings_rev, &mut self.engines);
         tl.id = self.next_tab_id;
         self.next_tab_id += 1;
         tl.follow = true;
@@ -2195,7 +2386,12 @@ impl AppView {
         tl.timeline = Some(members);
         tl.agg_src = agg_src;
         tl.enabled_ids = enabled;
-        tl.recompile(&self.settings.configs);
+        self.engines.set_rev(self.settings_rev);
+        let tl_configs = self.settings.configs.clone();
+        let tl_prefer = tl.prefer_ids();
+        tl.engine = self
+            .engines
+            .level_engine(&tl_configs, &tl.enabled_ids, &tl_prefer);
         tl.rebuild_view();
         self.tabs.push(tl);
         self.active = self.tabs.len() - 1;
@@ -2223,7 +2419,12 @@ impl AppView {
         self.close_tab(ti, window, cx);
         let start = self.tabs.len();
         for s in srcs {
-            let mut t = Tab::open(&self.settings, s.params);
+            let mut t = Tab::open(
+                &self.settings,
+                s.params,
+                self.settings_rev,
+                &mut self.engines,
+            );
             t.id = self.next_tab_id;
             self.next_tab_id += 1;
             t.title = s.title;
@@ -2432,7 +2633,7 @@ impl AppView {
             .lines
             .iter()
             .rev()
-            .find_map(|l| l.ts)
+            .find_map(|l| l.ts_ms())
             .unwrap_or_else(crate::timestamps::now_ms);
         let ts_engine = std::sync::Arc::new(TsEngine::compile(&self.settings.ts_configs));
         let mut bad = false;
@@ -2481,7 +2682,7 @@ impl AppView {
         tab.rebuild_view();
         self.dialog = Dialog::None;
         self.rows_cache.invalidate();
-        if self.tabs.get(ti).is_some_and(|t| !t.rows.is_empty()) {
+        if self.tabs.get(ti).is_some_and(|t| t.row_count() > 0) {
             self.list.scroll_to_item(0, ScrollStrategy::Top);
         }
         self.suppress_follow_until = Some(Instant::now() + Duration::from_millis(600));
@@ -2596,7 +2797,9 @@ impl AppView {
         }
         // 本地代码/配置文件:用只读高亮视图打开,不启动 tail worker
         if let SourceParams::Local { path } = &params {
-            if let Some(mut t) = Tab::try_code_tab(&self.settings, path) {
+            if let Some(mut t) =
+                Tab::try_code_tab(&self.settings, path, self.settings_rev, &mut self.engines)
+            {
                 t.id = self.next_tab_id;
                 self.next_tab_id += 1;
                 self.tabs.push(t);
@@ -2607,7 +2810,12 @@ impl AppView {
                 return;
             }
         }
-        let mut t = Tab::open(&self.settings, params.clone());
+        let mut t = Tab::open(
+            &self.settings,
+            params.clone(),
+            self.settings_rev,
+            &mut self.engines,
+        );
         t.id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(t);
@@ -2864,6 +3072,7 @@ impl AppView {
             deco_light: None,
             poll_ms: mk(s.poll_ms.to_string(), window, cx),
             max_lines: mk(s.max_lines.to_string(), window, cx),
+            max_mb: mk(s.max_mb.to_string(), window, cx),
             initial_mb: mk(s.initial_mb.to_string(), window, cx),
             tail_mb: mk(s.tail_mb.to_string(), window, cx),
             recents_limit: mk(s.recents_limit.to_string(), window, cx),
@@ -2925,6 +3134,7 @@ impl AppView {
         // 文本类输入:防抖 450ms 生效;颜色输入:合法值随输入即时生效
         self.watch_set_field(&dlg.poll_ms, SetField::PollMs, cx);
         self.watch_set_field(&dlg.max_lines, SetField::MaxLines, cx);
+        self.watch_set_field(&dlg.max_mb, SetField::MaxMb, cx);
         self.watch_set_field(&dlg.initial_mb, SetField::InitialMb, cx);
         self.watch_set_field(&dlg.tail_mb, SetField::TailMb, cx);
         self.watch_set_field(&dlg.recents_limit, SetField::RecentsLimit, cx);
@@ -2979,13 +3189,13 @@ impl AppView {
         match convert.filter(|ti| *ti < self.tabs.len()) {
             Some(ti) => {
                 let id = self.tabs[ti].id;
-                let mut t = Tab::settings(&self.settings);
+                let mut t = Tab::settings(&self.settings, self.settings_rev, &mut self.engines);
                 t.id = id;
                 self.tabs[ti] = t;
                 self.active = ti;
             }
             None => {
-                let mut t = Tab::settings(&self.settings);
+                let mut t = Tab::settings(&self.settings, self.settings_rev, &mut self.engines);
                 t.id = self.next_tab_id;
                 self.next_tab_id += 1;
                 self.tabs.push(t);
@@ -3039,6 +3249,7 @@ impl AppView {
     fn settings_apply(&mut self, configs_changed: bool, cx: &mut Context<Self>) {
         self.settings.poll_ms = self.settings.poll_ms.max(200);
         self.settings.max_lines = self.settings.max_lines.max(1000);
+        self.settings.max_mb = self.settings.max_mb.clamp(16, 4096);
         self.settings.initial_mb = self.settings.initial_mb.clamp(1, 512);
         self.settings.tail_mb = self.settings.tail_mb.clamp(1, 512);
         self.settings.recents_limit = self.settings.recents_limit.clamp(1, 500);
@@ -3069,9 +3280,10 @@ impl AppView {
         );
         for tab in &mut self.tabs {
             tab.store.max_lines = self.settings.max_lines;
+            tab.store.max_bytes = self.settings.max_mb << 20;
             tab.apply_display_settings(follow, fold_default, fold_lines);
             if configs_changed {
-                tab.reconcile_configs(&self.settings.configs);
+                tab.reconcile_configs(&self.settings.configs, self.settings_rev, &mut self.engines);
             }
         }
         self.rows_cache.invalidate();
@@ -3159,6 +3371,7 @@ impl AppView {
             (
                 read(&d.poll_ms),
                 read(&d.max_lines),
+                read(&d.max_mb),
                 read(&d.initial_mb),
                 read(&d.tail_mb),
                 read(&d.ui_font_size),
@@ -3169,8 +3382,19 @@ impl AppView {
                 read(&d.fold_lines),
             )
         };
-        let (poll, max, initial, tail, ui_size, log_size, ui_fam, log_fam, recents_n, fold_n) =
-            vals;
+        let (
+            poll,
+            max,
+            maxmb,
+            initial,
+            tail,
+            ui_size,
+            log_size,
+            ui_fam,
+            log_fam,
+            recents_n,
+            fold_n,
+        ) = vals;
         match field {
             SetField::TsFormat => {}
             SetField::PollMs => {
@@ -3181,6 +3405,11 @@ impl AppView {
             SetField::MaxLines => {
                 if let Ok(v) = max.parse::<usize>() {
                     self.settings.max_lines = v.max(1000);
+                }
+            }
+            SetField::MaxMb => {
+                if let Ok(v) = maxmb.parse::<u64>() {
+                    self.settings.max_mb = v.clamp(16, 4096);
                 }
             }
             SetField::InitialMb => {
@@ -3919,11 +4148,16 @@ impl AppView {
 
     /// 时间格式配置变化后:所有已打开的标签重算行时间(过滤结果随之更新)
     fn restamp_all(&mut self) {
+        // 引擎只编译一次,所有标签共享同一实例
         let configs = self.settings.ts_configs.clone();
+        let ts = Arc::new(TsEngine::compile(&configs));
+        self.engines.ts = ts.clone();
         for t in self.tabs.iter_mut() {
             // 只重算真正有日志来源的标签:纯文本/代码/欢迎页没有时间语义
             if t.params.is_some() || t.timeline.is_some() {
-                t.restamp(&configs);
+                t.restamp(ts.clone());
+            } else {
+                t.ts = ts.clone();
             }
         }
         self.rows_cache.invalidate();
@@ -7308,6 +7542,7 @@ impl AppView {
         let search_e = d.search.clone();
         let poll_e = d.poll_ms.clone();
         let max_e = d.max_lines.clone();
+        let maxmb_e = d.max_mb.clone();
         let init_e = d.initial_mb.clone();
         let tail_e = d.tail_mb.clone();
         let ui_size_e = d.ui_font_size.clone();
@@ -8057,15 +8292,26 @@ impl AppView {
                 ),
             ),
         ];
-        let memory: Vec<(String, AnyElement)> = vec![(
-            "行数上限 max lines 内存".into(),
-            settings_row(
-                pal,
-                i18n::t("settings.max_lines"),
-                Some(i18n::t("settings.max_lines.desc").into()),
-                num_input(&max_e, 130.0, i18n::t("unit.lines"), pal),
+        let memory: Vec<(String, AnyElement)> = vec![
+            (
+                "行数上限 max lines 内存".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.max_lines"),
+                    Some(i18n::t("settings.max_lines.desc").into()),
+                    num_input(&max_e, 130.0, i18n::t("unit.lines"), pal),
+                ),
             ),
-        )];
+            (
+                "字节预算 max mb 内存".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.max_mb"),
+                    Some(i18n::t("settings.max_mb.desc").into()),
+                    num_input(&maxmb_e, 110.0, "MB", pal),
+                ),
+            ),
+        ];
 
         // —— 分析配置(搜索时的条目)——
         let mut cfg_entries: Vec<(String, AnyElement)> = Vec::new();
@@ -9044,11 +9290,33 @@ impl AppView {
                 settings_row(pal, title, Some(desc.into()), control),
             )
         };
-        let about_rows: Vec<(String, AnyElement)> = vec![row(
-            i18n::t("about.license"),
-            i18n::t("about.license.desc"),
-            license_control,
-        )];
+        let about_rows: Vec<(String, AnyElement)> = vec![
+            row(
+                i18n::t("about.memory"),
+                i18n::t("about.memory.desc"),
+                div()
+                    .font_family(about_mono)
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.text2))
+                    .child(format!(
+                        "{} · {} {}",
+                        format_memory(rss_bytes()),
+                        i18n::t("about.memory.data"),
+                        format_memory(
+                            self.tabs
+                                .iter()
+                                .map(|t| t.store.heap_bytes())
+                                .sum::<usize>() as u64
+                        )
+                    ))
+                    .into_any_element(),
+            ),
+            row(
+                i18n::t("about.license"),
+                i18n::t("about.license.desc"),
+                license_control,
+            ),
+        ];
         let link_rows: Vec<(String, AnyElement)> = vec![
             row(
                 i18n::t("about.repo"),
@@ -9933,8 +10201,10 @@ impl AppView {
         };
         let id = cfg.id.clone();
         let configs = self.settings.configs.clone();
-        if let Some(t) = self.active_tab_mut() {
-            t.toggle_config(&configs, &id);
+        let rev = self.settings_rev;
+        let ti = self.active;
+        if let Some(t) = self.tabs.get_mut(ti) {
+            t.toggle_config(&configs, &id, rev, &mut self.engines);
         }
         self.rows_cache.invalidate();
     }
@@ -10338,6 +10608,12 @@ impl AppView {
             if tab.rows_dirty {
                 tab.rebuild_rows();
             }
+            // 批量加载完成后释放 Vec 翻倍扩容留下的多余空间(最多可省一半容量)
+            if tab.loading.is_none()
+                && tab.store.lines.capacity() > tab.store.lines.len().saturating_mul(2) + 1024
+            {
+                tab.store.lines.shrink_to_fit();
+            }
             if grew > 0 {
                 if tab.follow {
                     if ti == self.active {
@@ -10404,7 +10680,7 @@ impl AppView {
     /// 于是视图与滚动条永远比真实末尾少一批行(表现为「日志在滚、滚动条停住不动」
     /// 以及跟随被 `at_bottom` 判定连续失败后自行解除)。
     fn scroll_to_end(&self) {
-        let n = self.tabs.get(self.active).map_or(0, |t| t.rows.len());
+        let n = self.tabs.get(self.active).map_or(0, |t| t.row_count());
         if n == 0 {
             return;
         }
@@ -10425,7 +10701,7 @@ impl AppView {
             return Rc::new(Vec::new());
         };
         let key_tab = t0.id;
-        let n = t0.rows.len();
+        let n = t0.row_count();
         let gen = t0.view_gen;
         let wrap = t0.wrap;
         let show_ln = self.settings.show_line_numbers;
@@ -10483,12 +10759,17 @@ impl AppView {
         }
 
         let tab = &self.tabs[ti];
-        let key = (key_tab, n, gen, wrap, wrap_w, tab.heights.len());
-        if self.rows_cache.key != key {
+        let key = (key_tab, n, gen, wrap, wrap_w);
+        let measured_now = tab.heights.len();
+        if self.rows_cache.key != key || measured_now < self.rows_cache.measured {
+            // 结构变化(换标签/开关换行/重建视图/宽度变化/高度被截断):整表重建
             let char_w = font_size * 0.6;
             let mut v = Vec::with_capacity(n);
-            for row in &tab.rows {
-                let li = row.line as usize;
+            for pos in 0..n {
+                let li = match tab.row_line(pos) {
+                    Some(l) => l as usize,
+                    None => continue,
+                };
                 let height = if wrap {
                     tab.heights.get(li).copied().unwrap_or_else(|| {
                         estimate_row_height(&tab.store.lines[li].text, wrap_w, char_w, row_h)
@@ -10503,8 +10784,35 @@ impl AppView {
             }
             self.rows_cache = RowsCache {
                 key,
+                measured: measured_now,
                 sizes: Rc::new(v),
             };
+        } else if measured_now > self.rows_cache.measured && wrap {
+            // 测量推进:rows 按行号单调递增,测量边界之前的行不受影响,
+            // 只补算边界之后的尾部(此前整帧重算 20 万行是明显的 CPU 抖动源)
+            let old = self.rows_cache.measured;
+            let split = if tab.rows.is_empty() {
+                tab.view.partition_point(|&l| (l as usize) < old)
+            } else {
+                tab.rows.partition_point(|r| (r.line as usize) < old)
+            };
+            let char_w = font_size * 0.6;
+            let sizes_rc = Rc::make_mut(&mut self.rows_cache.sizes);
+            sizes_rc.truncate(split);
+            for pos in split..n {
+                let li = match tab.row_line(pos) {
+                    Some(l) => l as usize,
+                    None => continue,
+                };
+                let height = tab.heights.get(li).copied().unwrap_or_else(|| {
+                    estimate_row_height(&tab.store.lines[li].text, wrap_w, char_w, row_h)
+                });
+                sizes_rc.push(Size {
+                    width: px(0.0),
+                    height: px(height.max(row_h)),
+                });
+            }
+            self.rows_cache.measured = measured_now;
         }
         self.rows_cache.sizes.clone()
     }
@@ -10556,12 +10864,10 @@ impl AppView {
 
         let mut out = Vec::with_capacity(range.end - range.start);
         for pos in range {
-            let Some(kind) = t.rows.get(pos).copied() else {
+            let Some((li, fold_mark)) = t.row_at(pos) else {
                 continue;
             };
             let h = sizes.get(pos).map(|s| s.height).unwrap_or(px(row_h));
-            let li = kind.line;
-            let fold_mark = kind.fold;
             let Some(line) = t.store.lines.get(li as usize) else {
                 continue;
             };
@@ -10701,11 +11007,11 @@ impl AppView {
             // 没有原文时间时退回接收时间;只有推算值且无接收时间时淡显
             if show_ts && line.level != SEP {
                 let (ms, dim) = if !line.est {
-                    (line.ts.or(line.at), false)
-                } else if line.at.is_none() {
-                    (line.ts, true)
+                    (line.ts_ms().or(line.at_ms()), false)
+                } else if line.at == crate::lines::NONE_TS {
+                    (line.ts_ms(), true)
                 } else {
-                    (line.at, false)
+                    (line.at_ms(), false)
                 };
                 let text = ms
                     .map(|v| crate::lines::fmt_local_time(v, ts_offset))
@@ -10899,7 +11205,7 @@ impl AppView {
                 let this_end = this.clone();
                 menu.item(PopupMenuItem::new(i18n::t("links.copy_line")).on_click(
                     move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_row.clone()));
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_row.to_string()));
                     },
                 ))
                 .item(
@@ -10945,6 +11251,8 @@ impl AppView {
             &self.settings,
             format!("JSON · {}", self.tabs[self.active].display_title()),
             &pretty,
+            self.settings_rev,
+            &mut self.engines,
         );
         tab.id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -11212,7 +11520,7 @@ impl AppView {
             .get(a..=b)
             .map(|rows| {
                 rows.iter()
-                    .map(|l| l.text.as_str())
+                    .map(|l| l.text.as_ref())
                     .collect::<Vec<_>>()
                     .join("\n")
             })
@@ -14000,17 +14308,37 @@ mod tests {
     }
 
     #[test]
+    fn tabs_share_compiled_engines() {
+        // 多标签共享编译产物:同一设置下连续开标签,时间戳与级别引擎必须是同一实例
+        let s = crate::store::Settings::default();
+        let mut shared = super::SharedEngines::new(&s);
+        let a = super::Tab::blank(&s, 0, &mut shared);
+        let b = super::Tab::blank(&s, 0, &mut shared);
+        assert!(std::sync::Arc::ptr_eq(&a.ts, &b.ts), "时间戳引擎应共享");
+        assert!(
+            std::sync::Arc::ptr_eq(&a.engine, &b.engine),
+            "级别引擎应共享"
+        );
+    }
+
+    #[test]
     fn fixed_tab_titles_use_semantic_ids() {
         let s = crate::store::Settings::default();
-        let blank = super::Tab::blank(&s);
+        let blank = super::Tab::blank(&s, 0, &mut super::SharedEngines::new(&s));
         assert_eq!(blank.title_id, Some("tab.new"));
         assert_eq!(blank.display_title(), i18n::t("tab.new"));
 
-        let settings = super::Tab::settings(&s);
+        let settings = super::Tab::settings(&s, 0, &mut super::SharedEngines::new(&s));
         assert_eq!(settings.title_id, Some("settings.title"));
         assert_eq!(settings.display_title(), i18n::t("settings.title"));
 
-        let text = super::Tab::text(&s, "note.log".into(), "line\n");
+        let text = super::Tab::text(
+            &s,
+            "note.log".into(),
+            "line\n",
+            0,
+            &mut super::SharedEngines::new(&s),
+        );
         assert_eq!(text.title_id, None);
         assert_eq!(text.display_title(), "note.log");
     }
@@ -14199,10 +14527,7 @@ mod tests {
         let spans = [AnsiSpan {
             start: 0,
             end: 4,
-            style: AnsiStyle {
-                fg: Some(AnsiColor::Indexed(1)),
-                ..Default::default()
-            },
+            style: AnsiStyle::default().with_fg(AnsiColor::Indexed(1)),
         }];
         let ansi = ansi_row_highlights(&spans, pal);
         let links = [Link {

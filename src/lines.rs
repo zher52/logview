@@ -10,24 +10,40 @@ use crate::ansi::{self, AnsiSpan};
 use crate::level::{Engine, LEVEL_COUNT, NONE, SEP};
 use crate::timestamps::Stamper;
 
+/// `at`/`ts` 的哨兵值:表示「无时间」(真实 Unix 毫秒不会取到 i64::MIN)
+pub const NONE_TS: i64 = i64::MIN;
+
 #[derive(Clone)]
 pub struct Line {
-    /// 已剥离 ANSI 控制序列的纯文本
-    pub text: String,
+    /// 已剥离 ANSI 控制序列的纯文本(Box<str> 比 String 少 8B 头)
+    pub text: Box<str>,
     /// 行内 ANSI 样式区间(相对 `text` 的字节偏移);无样式时为空
     pub ansi: Box<[AnsiSpan]>,
     pub level: u8,
     /// 「无级别跟随上一条已知级别」的有效级别:无级别行取前一条已知级别,
     /// 分隔行(SEP)与文件开头的无级别行保持 NONE。展示/筛选/计数按此项取值。
     pub inherit: u8,
-    /// 该行的本地接收时间(Unix 毫秒);历史加载的行无法得知输出时间,为 None
-    pub at: Option<i64>,
-    /// 排序/过滤用的时间(Unix 毫秒):行内时间戳优先,否则继承同源上一条或锚点
-    pub ts: Option<i64>,
+    /// 该行的本地接收时间(Unix 毫秒);历史加载的行无法得知输出时间,为 `NONE_TS`
+    pub at: i64,
+    /// 排序/过滤用的时间(Unix 毫秒):行内时间戳优先,否则继承同源上一条或锚点;
+    /// 无值时为 `NONE_TS`(排序键恰好最小,等价于排在最前)
+    pub ts: i64,
     /// `ts` 是否为推算值(非本行原文时间)
     pub est: bool,
     /// 来源序号(合并视图用于着色与回溯;单源视图恒为 0)
     pub src: u8,
+}
+
+impl Line {
+    /// 排序/过滤用时间;`NONE_TS` 转成 None
+    pub fn ts_ms(&self) -> Option<i64> {
+        (self.ts != NONE_TS).then_some(self.ts)
+    }
+
+    /// 本地接收时间;`NONE_TS` 转成 None
+    pub fn at_ms(&self) -> Option<i64> {
+        (self.at != NONE_TS).then_some(self.at)
+    }
 }
 
 /// 字节流切行器:跨批次保留未完成的行(每个日志源一个)
@@ -113,18 +129,18 @@ pub fn annotate(
                 st.set_fallback(at);
             }
             match st.stamp(&text) {
-                Some((ms, est)) => (Some(ms), est),
-                None => (None, false),
+                Some((ms, est)) => (ms, est),
+                None => (NONE_TS, false),
             }
         }
-        None => (None, false),
+        None => (NONE_TS, false),
     };
     Line {
-        text,
+        text: text.into_boxed_str(),
         ansi,
         level,
         inherit,
-        at,
+        at: at.unwrap_or(NONE_TS),
         ts,
         est,
         src,
@@ -136,7 +152,8 @@ fn sort_key(l: &Line) -> (i64, u8) {
     if l.level == SEP {
         (i64::MAX, u8::MAX)
     } else {
-        (l.ts.unwrap_or(i64::MIN), l.src)
+        // 无时间的哨兵值恰为 i64::MIN,天然排在最前
+        (l.ts, l.src)
     }
 }
 
@@ -151,6 +168,10 @@ pub struct LineStore {
     /// 按来源的有效级别计数(跟随模式)
     src_follow: Vec<[u64; 7]>,
     pub max_lines: usize,
+    /// 单标签字节预算(纯文本累计,0 = 不限):宽行日志的内存上限,超出后从头丢弃
+    pub max_bytes: u64,
+    /// 当前行文本总字节数(与 text_bytes 预算比较用)
+    text_bytes: u64,
     pub bytes_loaded: u64,
     pub total_size: u64,
     pub dropped: u64,
@@ -166,6 +187,8 @@ impl LineStore {
             src_counts: Vec::new(),
             src_follow: Vec::new(),
             max_lines,
+            max_bytes: 0,
+            text_bytes: 0,
             bytes_loaded: 0,
             total_size: 0,
             dropped: 0,
@@ -180,6 +203,7 @@ impl LineStore {
         self.src_counts.clear();
         self.src_follow.clear();
         self.splitter.clear();
+        self.text_bytes = 0;
         self.bytes_loaded = 0;
         self.dropped = 0;
     }
@@ -211,6 +235,7 @@ impl LineStore {
             self.counts[line.level as usize] += 1;
             self.follow_counts[line.inherit as usize] += 1;
             self.bump_src(line.src, line.level, line.inherit);
+            self.text_bytes += line.text.len() as u64;
             self.lines.push(line);
         }
         let added = self.lines.len() - start;
@@ -245,7 +270,7 @@ impl LineStore {
             return self.lines.len();
         }
         // 块内先按时间稳定排序(同一时刻保留源内原始顺序)
-        block.sort_by_key(|l| l.ts.unwrap_or(i64::MIN));
+        block.sort_by_key(|l| l.ts);
         let len = self.lines.len();
         if len == 0 || sort_key(&self.lines[len - 1]) <= sort_key(&block[0]) {
             self.lines.extend(block);
@@ -317,6 +342,7 @@ impl LineStore {
     fn recount(&mut self) {
         self.counts = [0; 7];
         self.follow_counts = [0; 7];
+        self.text_bytes = 0;
         for l in &self.lines {
             if (l.level as usize) < LEVEL_COUNT {
                 self.counts[l.level as usize] += 1;
@@ -324,6 +350,7 @@ impl LineStore {
             if (l.inherit as usize) < LEVEL_COUNT {
                 self.follow_counts[l.inherit as usize] += 1;
             }
+            self.text_bytes += l.text.len() as u64;
         }
         self.rebuild_src_counts();
     }
@@ -391,29 +418,40 @@ impl LineStore {
     }
 
     fn enforce_cap(&mut self) {
-        if self.lines.len() > self.max_lines {
-            let excess = self.lines.len() - self.max_lines;
-            for l in self.lines.drain(..excess) {
-                if (l.level as usize) < 7 {
-                    self.counts[l.level as usize] = self.counts[l.level as usize].saturating_sub(1);
-                }
-                if (l.inherit as usize) < 7 {
-                    self.follow_counts[l.inherit as usize] =
-                        self.follow_counts[l.inherit as usize].saturating_sub(1);
-                }
-                let s = l.src as usize;
-                if s != u8::MAX as usize {
-                    if (l.level as usize) < LEVEL_COUNT && s < self.src_counts.len() {
-                        self.src_counts[s][l.level as usize] =
-                            self.src_counts[s][l.level as usize].saturating_sub(1);
-                    }
-                    if (l.inherit as usize) < LEVEL_COUNT && s < self.src_follow.len() {
-                        self.src_follow[s][l.inherit as usize] =
-                            self.src_follow[s][l.inherit as usize].saturating_sub(1);
-                    }
-                }
-                self.dropped += 1;
+        // 丢弃前缀行数:行数上限 + 字节预算(至少保留 1 行,单行超长不由这里处理)
+        let mut cut = self.lines.len().saturating_sub(self.max_lines);
+        if self.max_bytes > 0 && self.text_bytes > self.max_bytes {
+            let mut over = self.text_bytes - self.max_bytes;
+            let n = self.lines.len();
+            while over > 0 && cut + 1 < n {
+                over = over.saturating_sub(self.lines[cut].text.len() as u64);
+                cut += 1;
             }
+        }
+        if cut == 0 {
+            return;
+        }
+        for l in self.lines.drain(..cut) {
+            self.text_bytes = self.text_bytes.saturating_sub(l.text.len() as u64);
+            if (l.level as usize) < 7 {
+                self.counts[l.level as usize] = self.counts[l.level as usize].saturating_sub(1);
+            }
+            if (l.inherit as usize) < 7 {
+                self.follow_counts[l.inherit as usize] =
+                    self.follow_counts[l.inherit as usize].saturating_sub(1);
+            }
+            let s = l.src as usize;
+            if s != u8::MAX as usize {
+                if (l.level as usize) < LEVEL_COUNT && s < self.src_counts.len() {
+                    self.src_counts[s][l.level as usize] =
+                        self.src_counts[s][l.level as usize].saturating_sub(1);
+                }
+                if (l.inherit as usize) < LEVEL_COUNT && s < self.src_follow.len() {
+                    self.src_follow[s][l.inherit as usize] =
+                        self.src_follow[s][l.inherit as usize].saturating_sub(1);
+                }
+            }
+            self.dropped += 1;
         }
     }
 
@@ -423,13 +461,14 @@ impl LineStore {
 
     /// 插入分隔行(轮换提示),level = SEP,不参与计数
     pub fn insert_separator(&mut self, text: &str) {
+        self.text_bytes += text.len() as u64;
         self.lines.push(Line {
-            text: text.to_owned(),
+            text: text.to_owned().into_boxed_str(),
             ansi: Box::default(),
             level: SEP,
             inherit: SEP,
-            at: None,
-            ts: None,
+            at: NONE_TS,
+            ts: NONE_TS,
             est: false,
             src: u8::MAX,
         });
@@ -496,6 +535,16 @@ impl LineStore {
     pub fn len(&self) -> usize {
         self.lines.len()
     }
+
+    /// 行存储常驻内存估算:结构体数组 + 每行文本 + 样式区间(不含派生视图与分配器开销)
+    pub fn heap_bytes(&self) -> usize {
+        let mut total = self.lines.capacity() * std::mem::size_of::<Line>();
+        for l in &self.lines {
+            total += l.text.len();
+            total += l.ansi.len() * std::mem::size_of::<AnsiSpan>();
+        }
+        total
+    }
 }
 
 /// 本地时区偏移(秒)。每帧取一次即可,避免逐行查询时区(DST 切换也能跟上)
@@ -546,14 +595,14 @@ mod tests {
             0,
         );
         st.push_bytes(b"c\n", &eng, None, Some(&mut stamp), 0);
-        assert_eq!(st.lines[0].at, Some(1_700_000_000_000));
-        assert_eq!(st.lines[1].at, Some(1_700_000_000_000));
-        assert_eq!(st.lines[2].at, None);
+        assert_eq!(st.lines[0].at_ms(), Some(1_700_000_000_000));
+        assert_eq!(st.lines[1].at_ms(), Some(1_700_000_000_000));
+        assert_eq!(st.lines[2].at_ms(), None);
         // reset_with / 分隔行一律不带接收时间
         st.reset_with(b"d\n", 0, &eng, None);
         st.insert_separator(crate::i18n::t("banner.rotation_short"));
-        assert_eq!(st.lines[0].at, None);
-        assert_eq!(st.lines[1].at, None);
+        assert_eq!(st.lines[0].at_ms(), None);
+        assert_eq!(st.lines[1].at_ms(), None);
     }
 
     #[test]
@@ -666,7 +715,7 @@ mod tests {
         let mut st = LineStore::new(10);
         st.push_bytes(b"\x1b[31mERROR\x1b[0m boom\n", &eng, None, None, 0);
 
-        assert_eq!(st.lines[0].text, "ERROR boom");
+        assert_eq!(&*st.lines[0].text, "ERROR boom");
         assert_eq!(st.lines[0].level, crate::level::ERROR);
         assert_eq!(st.lines[0].ansi.len(), 1);
         assert_eq!(st.lines[0].ansi[0].start, 0);
@@ -686,12 +735,12 @@ mod tests {
     fn merged_blocks_are_ordered_and_mid_insert_shifts_tail() {
         let mut st = LineStore::new(100);
         let mk = |ts: i64, text: &str, src: u8| Line {
-            text: text.to_string(),
+            text: text.into(),
             ansi: Box::default(),
             level: NONE,
             inherit: NONE,
-            at: None,
-            ts: Some(ts),
+            at: NONE_TS,
+            ts,
             est: false,
             src,
         };
@@ -700,11 +749,11 @@ mod tests {
         // 源 1 的行插到中间
         let pos = st.insert_block(vec![mk(15, "c", 1)]);
         assert_eq!(pos, 1);
-        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_str()).collect();
+        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["a", "c", "b"]);
         // 同一毫秒按来源号排,保证确定性
         st.insert_block(vec![mk(20, "d", 1)]);
-        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_str()).collect();
+        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["a", "c", "b", "d"]);
         assert_eq!(st.counts[NONE as usize], 4);
     }
@@ -713,19 +762,19 @@ mod tests {
     fn separators_stay_at_tail_and_survive_merging() {
         let mut st = LineStore::new(100);
         let line = |ts: i64, text: &str| Line {
-            text: text.to_string(),
+            text: text.into(),
             ansi: Box::default(),
             level: NONE,
             inherit: NONE,
-            at: None,
-            ts: Some(ts),
+            at: NONE_TS,
+            ts,
             est: false,
             src: 0,
         };
         st.insert_block(vec![line(100, "a")]);
         st.insert_separator("rotated");
         st.insert_block(vec![line(90, "late")]);
-        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_str()).collect();
+        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["late", "a", "rotated"]);
     }
 
@@ -734,18 +783,18 @@ mod tests {
         // 聚合:A 标签的行接管成源 1,与源 0 按时间交错,来源号全部改写
         let mut st = LineStore::new(100);
         let line = |ts: i64, text: &str, src: u8| Line {
-            text: text.to_string(),
+            text: text.into(),
             ansi: Box::default(),
             level: NONE,
             inherit: NONE,
-            at: None,
-            ts: Some(ts),
+            at: NONE_TS,
+            ts,
             est: false,
             src,
         };
         st.adopt_block(vec![line(10, "a1", 0), line(30, "a2", 0)], 0);
         st.adopt_block(vec![line(20, "b1", 9), line(25, "b2", 9)], 1);
-        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_str()).collect();
+        let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["a1", "b1", "b2", "a2"]);
         assert!(st.lines.iter().all(|l| l.src <= 1));
         assert_eq!(st.counts[NONE as usize], 4);
@@ -755,12 +804,12 @@ mod tests {
     fn retain_src_drops_only_that_source_and_recounts() {
         let mut st = LineStore::new(100);
         let line = |text: &str, src: u8| Line {
-            text: text.to_string(),
+            text: text.into(),
             ansi: Box::default(),
             level: INFO,
             inherit: INFO,
-            at: None,
-            ts: Some(1),
+            at: NONE_TS,
+            ts: 1,
             est: false,
             src,
         };
@@ -821,7 +870,7 @@ mod tests {
         // 源 1 的历史整体晚到:插到源 0 的时间前面/中间
         assert_eq!(st.insert_block(block_b), 0);
 
-        let texts: Vec<(&str, u8)> = st.lines.iter().map(|l| (l.text.as_str(), l.src)).collect();
+        let texts: Vec<(&str, u8)> = st.lines.iter().map(|l| (l.text.as_ref(), l.src)).collect();
         assert_eq!(texts[0].1, 1);
         assert_eq!(texts[1].0, "2026-11-25T09:30:03Z ERROR boom");
         assert_eq!(texts[2].0, "  at Foo.java:42");
@@ -831,6 +880,42 @@ mod tests {
         assert!(st.lines[2].est);
         assert_eq!(st.lines[2].inherit, crate::level::ERROR);
         assert_eq!(st.lines[3].level, crate::level::INFO);
+    }
+
+    #[test]
+    fn line_struct_stays_slim() {
+        // 内存优化的回归锚点:Line 56B(哨兵时间 + Box<str>),AnsiSpan 20B(打包样式)。
+        // 若改动字段导致体积回升,请确认收益并同步更新此断言。
+        assert_eq!(std::mem::size_of::<Line>(), 56);
+        assert_eq!(std::mem::size_of::<crate::ansi::AnsiSpan>(), 20);
+    }
+
+    #[test]
+    fn byte_budget_drops_oldest_lines() {
+        // 字节预算:纯文本累计超过上限时从头丢弃,至少保留最后一行
+        let eng = no_engine();
+        let mut st = LineStore::new(1000);
+        st.max_bytes = 8;
+        st.push_bytes(b"aaaa\nbbbb\ncccc\n", &eng, None, None, 0);
+        assert_eq!(st.len(), 2, "12B 文本超出 8B 预算,应从头丢弃到只剩 2 行");
+        assert_eq!(st.dropped, 1);
+        assert!(st.text_bytes <= 8);
+
+        // 行数上限仍然同时生效
+        st.max_bytes = 0;
+        st.max_lines = 1;
+        st.push_bytes(b"dddd\n", &eng, None, None, 0);
+        assert!(st.len() <= 1);
+    }
+
+    #[test]
+    fn heap_bytes_tracks_lines_and_text() {
+        let eng = no_engine();
+        let mut st = LineStore::new(100);
+        assert_eq!(st.heap_bytes(), 0);
+        st.push_bytes(b"hello\n", &eng, None, None, 0);
+        let expect = std::mem::size_of::<Line>() * st.lines.capacity() + 5;
+        assert_eq!(st.heap_bytes(), expect);
     }
 
     #[test]
