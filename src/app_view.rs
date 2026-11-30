@@ -31,8 +31,9 @@ use gpui_kit::{
     div, point, px, svg, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId,
     Entity, ExternalPaths, FocusHandle, Focusable as _, HighlightStyle, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, SharedUri, Size, Stateful,
-    StatefulInteractiveElement as _, Styled as _, TextAlign, TextRun, UnderlineStyle, Window,
+    ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, SharedUri,
+    Size, Stateful, StatefulInteractiveElement as _, Styled as _, TextAlign, TextRun,
+    UnderlineStyle, Window,
 };
 use gpui_kit::{AnyElement, ClipboardItem, PathPromptOptions};
 
@@ -1414,6 +1415,17 @@ struct SettingsDialog {
     p_level_cfg: Option<String>,
     p_err: Option<String>,
     p_notice: Option<String>,
+    // —— 设置页滚动句柄:新增条目后把新项滚进可视区域 ——
+    cfg_list: ScrollHandle,
+    cfg_detail: ScrollHandle,
+    cfg_rules: ScrollHandle,
+    ts_list: ScrollHandle,
+    ts_detail: ScrollHandle,
+    ts_formats: ScrollHandle,
+    host_list: ScrollHandle,
+    preset_list: ScrollHandle,
+    preset_page: ScrollHandle,
+    preset_editor: ScrollHandle,
 }
 
 /// 已保存主机的编辑目标
@@ -2136,13 +2148,11 @@ impl AppView {
     }
 
     /// 新建空白标签页:内嵌「打开日志源」表单,不启动 worker
-    /// 已存在空白标签页时直接切过去,避免重复创建
+    ///
+    /// 每次点击都新建:旧实现遇到已存在的空白页会静默切过去,而当前就在空白页时
+    /// `switch_tab` 因 `i == active` 直接返回,表现为「点 + 没有反应」
+    /// (Windows 上从开始菜单启动即空白页,最容易碰到)。
     fn add_blank_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(i) = self.tabs.iter().position(|t| t.welcome) {
-            self.dialog = Dialog::None;
-            self.switch_tab(i, window, cx);
-            return;
-        }
         let mut t = Tab::blank(&self.settings, self.settings_rev, &mut self.engines);
         t.id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -3119,6 +3129,16 @@ impl AppView {
             p_level_cfg: None,
             p_err: None,
             p_notice: None,
+            cfg_list: ScrollHandle::new(),
+            cfg_detail: ScrollHandle::new(),
+            cfg_rules: ScrollHandle::new(),
+            ts_list: ScrollHandle::new(),
+            ts_detail: ScrollHandle::new(),
+            ts_formats: ScrollHandle::new(),
+            host_list: ScrollHandle::new(),
+            preset_list: ScrollHandle::new(),
+            preset_page: ScrollHandle::new(),
+            preset_editor: ScrollHandle::new(),
         };
         for (i, p) in dlg.pick_dark.clone().iter().enumerate() {
             self.watch_picker(p, PickTarget::LevelDark(i), window, cx);
@@ -3772,6 +3792,10 @@ impl AppView {
         }
         self.rebuild_rule_inputs(window, cx);
         self.settings_apply(true, cx);
+        if let Some(d) = self.settings_panel.as_ref() {
+            d.cfg_list.scroll_to_bottom();
+            d.cfg_detail.set_offset(point(px(0.0), px(0.0)));
+        }
     }
 
     fn del_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4034,6 +4058,10 @@ impl AppView {
         self.rebuild_ts_inputs(window, cx);
         self.restamp_all();
         self.schedule_save(cx);
+        if let Some(d) = self.settings_panel.as_ref() {
+            d.ts_list.scroll_to_bottom();
+            d.ts_detail.set_offset(point(px(0.0), px(0.0)));
+        }
         cx.notify();
     }
 
@@ -4131,6 +4159,10 @@ impl AppView {
         self.rebuild_ts_inputs(window, cx);
         self.restamp_all();
         self.schedule_save(cx);
+        if let Some(d) = self.settings_panel.as_ref() {
+            d.ts_detail.scroll_to_bottom();
+            d.ts_formats.scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -4231,6 +4263,9 @@ impl AppView {
         }
         self.rebuild_rule_inputs(window, cx);
         self.settings_apply(true, cx);
+        if let Some(d) = self.settings_panel.as_ref() {
+            d.cfg_rules.scroll_to_bottom();
+        }
     }
 
     fn del_rule(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4737,16 +4772,23 @@ impl AppView {
             port: port.unwrap_or(22),
             user,
         };
+        let mut added = false;
         match edit {
             Some(HostEdit::Existing(i)) if i < self.settings.ssh_hosts.len() => {
                 self.settings.ssh_hosts[i] = entry;
             }
-            _ => self.settings.ssh_hosts.push(entry),
+            _ => {
+                self.settings.ssh_hosts.push(entry);
+                added = true;
+            }
         }
         crate::store::save(&self.settings);
         if let Some(d) = self.settings_panel.as_mut() {
             d.host_edit = None;
             d.host_err = None;
+            if added {
+                d.host_list.scroll_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -4790,6 +4832,9 @@ impl AppView {
             d.p_fields.clear();
             d.p_resolve.clear();
             d.p_level_cfg = None;
+            // 编辑卡在列表下方:滚到页底让新卡进入可视区,内容从顶部开始
+            d.preset_page.scroll_to_bottom();
+            d.preset_editor.set_offset(point(px(0.0), px(0.0)));
         }
         cx.notify();
     }
@@ -4849,6 +4894,7 @@ impl AppView {
         };
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_fields.push(row);
+            d.preset_editor.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -4879,6 +4925,7 @@ impl AppView {
         };
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_resolve.push(row);
+            d.preset_editor.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -4985,6 +5032,10 @@ impl AppView {
             }
             return;
         }
+        let is_new = !matches!(
+            edit,
+            Some(PresetEdit::Existing(i)) if i < self.settings.command_presets.len()
+        );
         match edit {
             Some(PresetEdit::Existing(i)) if i < self.settings.command_presets.len() => {
                 self.settings.command_presets[i] = preset;
@@ -4996,6 +5047,9 @@ impl AppView {
             d.preset_edit = None;
             d.p_err = None;
             d.p_notice = Some(i18n::t("presets.notice.saved").to_string());
+            if is_new {
+                d.preset_list.scroll_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -5021,7 +5075,9 @@ impl AppView {
     }
 
     /// 内置预设不能直接改:复制成自定义项(id 重新生成)
-    fn preset_duplicate(&mut self, i: usize, cx: &mut Context<Self>) {
+    ///
+    /// 复制后直接展开新项的编辑卡,并把新项滚进列表可视区(新项追加在末尾)。
+    fn preset_duplicate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(src) = self.settings.command_presets.get(i).cloned() else {
             return;
         };
@@ -5031,14 +5087,20 @@ impl AppView {
         copy.builtin = false;
         self.settings.command_presets.push(copy);
         crate::store::save(&self.settings);
+        let idx = self.settings.command_presets.len() - 1;
+        self.preset_begin_edit(idx, window, cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_notice = Some(i18n::t("presets.notice.copied").to_string());
+            d.preset_list.scroll_to_bottom();
+            d.preset_page.scroll_to_bottom();
+            d.preset_editor.set_offset(point(px(0.0), px(0.0)));
         }
         cx.notify();
     }
 
     /// 从 `~/.ssh/config` 导入具体主机(通配/Match 块跳过;与现有条目去重)
     fn host_import_ssh_config(&mut self, cx: &mut Context<Self>) {
+        let mut imported = 0usize;
         let notice = match crate::ssh_config::load() {
             Ok(list) => {
                 let mut added = 0usize;
@@ -5057,6 +5119,7 @@ impl AppView {
                 if added > 0 {
                     crate::store::save(&self.settings);
                 }
+                imported = added;
                 match (added, dup) {
                     (0, 0) => i18n::t("ssh.import.empty").to_string(),
                     (0, n) => i18n::tf("ssh.import.duplicates", &[("n", n.to_string())]),
@@ -5072,6 +5135,9 @@ impl AppView {
         if let Some(d) = self.settings_panel.as_mut() {
             d.host_notice = Some(notice);
             d.host_err = None;
+            if imported > 0 {
+                d.host_list.scroll_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -5103,6 +5169,9 @@ impl AppView {
         }
         if added > 0 {
             crate::store::save(&self.settings);
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.host_list.scroll_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -8424,6 +8493,7 @@ impl AppView {
 
             let mut list = div()
                 .id("ts-list")
+                .track_scroll(&d.ts_list)
                 .w(px(216.0))
                 .flex_shrink_0()
                 .flex()
@@ -8497,6 +8567,7 @@ impl AppView {
 
             let mut detail = div()
                 .id("ts-detail")
+                .track_scroll(&d.ts_detail)
                 .flex_1()
                 .min_w(px(0.0))
                 .flex()
@@ -8658,9 +8729,11 @@ impl AppView {
                     )
                 };
                 detail = detail.child(settings_group(
+                    "ts-formats",
                     i18n::t("ts.formats"),
                     fmt_action,
                     fmt_rows,
+                    Some(d.ts_formats.clone()),
                     pal,
                 ));
                 detail = detail.child(
@@ -8706,6 +8779,7 @@ impl AppView {
         let config_page: AnyElement = {
             let mut list = div()
                 .id("cfg-list")
+                .track_scroll(&d.cfg_list)
                 .w(px(216.0))
                 .flex_shrink_0()
                 .flex()
@@ -8788,6 +8862,7 @@ impl AppView {
 
             let mut detail = div()
                 .id("cfg-detail")
+                .track_scroll(&d.cfg_detail)
                 .flex_1()
                 .min_w(px(0.0))
                 .flex()
@@ -9041,9 +9116,11 @@ impl AppView {
                     );
                 }
                 detail = detail.child(settings_group(
+                    "cfg-rules",
                     i18n::t("configs.rules"),
                     Some(rules_action.into_any_element()),
                     rule_rows,
+                    Some(d.cfg_rules.clone()),
                     pal,
                 ));
                 detail = detail.child(
@@ -9466,7 +9543,7 @@ impl AppView {
 
         let mut matched = 0usize;
         let mut groups: Vec<AnyElement> = Vec::new();
-        for (page, group_title, entries, action) in groups_all {
+        for (gi, (page, group_title, entries, action)) in groups_all.into_iter().enumerate() {
             if !searching && page != tab_sel {
                 continue;
             }
@@ -9485,7 +9562,20 @@ impl AppView {
             } else {
                 group_title.to_string()
             };
-            groups.push(settings_group(title, action, rows, pal));
+            // SSH 主机列表会变长:给它挂滚动句柄,新增主机后滚到新行
+            let scroll = if group_title == i18n::t("settings.group.ssh_hosts") {
+                Some(d.host_list.clone())
+            } else {
+                None
+            };
+            groups.push(settings_group(
+                SharedString::from(format!("set-group-{gi}")),
+                title,
+                action,
+                rows,
+                scroll,
+                pal,
+            ));
         }
 
         // —— 命令预设:图形化编辑(名称 / argv / 执行方式;字段与取值命令等高级项仍在 settings.json) ——
@@ -9546,32 +9636,33 @@ impl AppView {
                                 .child(format!("{} · {}", scope, crate::command::display(&p.argv))),
                         ),
                 );
+            // 行内动作统一用 Ionicons 图标按钮(与其它设置页一致),含义由 tooltip 说明
             if p.builtin {
                 row = row.child(
-                    host_btn(
+                    panel_icon_btn(
                         SharedString::from(format!("preset-copy-{i}")),
-                        i18n::t("presets.duplicate"),
-                        false,
+                        "icons/copy.svg",
+                        SharedString::from(i18n::t("presets.duplicate")),
                         pal,
                     )
-                    .on_click(cx.listener(move |v, _e, _w, cx| v.preset_duplicate(i, cx))),
+                    .on_click(cx.listener(move |v, _e, w, cx| v.preset_duplicate(i, w, cx))),
                 );
             } else {
                 row = row
                     .child(
-                        host_btn(
+                        panel_icon_btn(
                             SharedString::from(format!("preset-edit-{i}")),
-                            i18n::t("presets.edit"),
-                            false,
+                            "icons/edit.svg",
+                            SharedString::from(i18n::t("presets.edit")),
                             pal,
                         )
                         .on_click(cx.listener(move |v, _e, w, cx| v.preset_begin_edit(i, w, cx))),
                     )
                     .child(
-                        host_btn(
+                        panel_icon_btn(
                             SharedString::from(format!("preset-del-{i}")),
-                            i18n::t("presets.delete"),
-                            false,
+                            "icons/delete.svg",
+                            SharedString::from(i18n::t("presets.delete")),
                             pal,
                         )
                         .on_click(cx.listener(move |v, _e, _w, cx| v.preset_delete(i, cx))),
@@ -9606,10 +9697,10 @@ impl AppView {
                                 )),
                             )
                             .child(
-                                host_btn(
+                                panel_icon_btn(
                                     SharedString::from(format!("pf-del-{fi}")),
-                                    i18n::t("common.delete"),
-                                    false,
+                                    "icons/delete.svg",
+                                    SharedString::from(i18n::t("common.delete")),
                                     pal,
                                 )
                                 .on_click(
@@ -9633,10 +9724,10 @@ impl AppView {
                                     .into_any_element(),
                             )
                             .child(
-                                host_btn(
+                                panel_icon_btn(
                                     SharedString::from(format!("prm-del-{ri}")),
-                                    i18n::t("common.delete"),
-                                    false,
+                                    "icons/delete.svg",
+                                    SharedString::from(i18n::t("common.delete")),
                                     pal,
                                 )
                                 .on_click(
@@ -9687,25 +9778,14 @@ impl AppView {
             }
         }
 
+        // 编辑卡与列表块分开渲染:两块各自限高、各自滚动
+        let mut preset_editor: Option<AnyElement> = None;
         if let Some(ed) = preset_edit_sel {
             let mut ed_box = div()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .px(px(16.0))
-                .py(px(12.0))
-                .bg(theme::hex(pal.fill))
-                .child(
-                    div()
-                        .text_size(px(theme::scaled(12.0)))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme::hex(pal.text2))
-                        .child(if ed == PresetEdit::New {
-                            i18n::t("presets.editing_new")
-                        } else {
-                            i18n::t("presets.editing")
-                        }),
-                )
+                .py(px(6.0))
                 .child(settings_row(
                     pal,
                     i18n::t("presets.name"),
@@ -9759,10 +9839,10 @@ impl AppView {
                         .children(field_rows)
                         .child(
                             div().flex().justify_end().child(
-                                host_btn(
-                                    "preset-field-add".into(),
-                                    i18n::t("presets.fields.add"),
-                                    false,
+                                panel_icon_btn(
+                                    "preset-field-add",
+                                    "icons/config-new.svg",
+                                    SharedString::from(i18n::t("presets.fields.add")),
                                     pal,
                                 )
                                 .on_click(cx.listener(|v, _e, w, cx| v.preset_field_add(w, cx))),
@@ -9782,10 +9862,10 @@ impl AppView {
                         .children(resolve_rows)
                         .child(
                             div().flex().justify_end().child(
-                                host_btn(
-                                    "preset-resolve-add".into(),
-                                    i18n::t("presets.resolve.add"),
-                                    false,
+                                panel_icon_btn(
+                                    "preset-resolve-add",
+                                    "icons/config-new.svg",
+                                    SharedString::from(i18n::t("presets.resolve.add")),
                                     pal,
                                 )
                                 .on_click(cx.listener(|v, _e, w, cx| v.preset_resolve_add(w, cx))),
@@ -9808,47 +9888,89 @@ impl AppView {
             if let Some(e) = p_err {
                 ed_box = ed_box.child(
                     div()
+                        .px(px(16.0))
                         .text_size(px(theme::scaled(11.5)))
                         .text_color(theme::hex(pal.error))
                         .child(e),
                 );
             }
-            preset_rows.push(
-                ed_box
+            // 编辑卡:标题栏右侧收「保存 / 取消」图标,内容区限高后内部滚动
+            preset_editor = Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme::hex(pal.border))
+                    .bg(theme::hex(pal.bg_bar))
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
-                            .gap(px(8.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(theme::hex(pal.split))
+                            .bg(theme::hex(pal.fill))
                             .child(
-                                host_btn("preset-save".into(), i18n::t("common.save"), true, pal)
-                                    .on_click(cx.listener(|v, _e, _w, cx| v.preset_save(cx))),
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(theme::scaled(11.5)))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme::hex(pal.text2))
+                                    .child(if ed == PresetEdit::New {
+                                        i18n::t("presets.editing_new")
+                                    } else {
+                                        i18n::t("presets.editing")
+                                    }),
                             )
                             .child(
-                                host_btn(
-                                    "preset-cancel".into(),
-                                    i18n::t("common.cancel"),
-                                    false,
-                                    pal,
-                                )
-                                .on_click(cx.listener(|v, _e, _w, cx| v.preset_edit_cancel(cx))),
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        panel_icon_btn(
+                                            "preset-save",
+                                            "icons/save.svg",
+                                            SharedString::from(i18n::t("common.save")),
+                                            pal,
+                                        )
+                                        .on_click(cx.listener(|v, _e, _w, cx| v.preset_save(cx))),
+                                    )
+                                    .child(
+                                        panel_icon_btn(
+                                            "preset-cancel",
+                                            "icons/close.svg",
+                                            SharedString::from(i18n::t("common.cancel")),
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|v, _e, _w, cx| v.preset_edit_cancel(cx)),
+                                        ),
+                                    ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("preset-editor")
+                            .track_scroll(&d.preset_editor)
+                            .max_h(px(theme::scaled(PRESET_EDITOR_MAX_H)))
+                            .overflow_y_scroll()
+                            .child(ed_box),
                     )
                     .into_any_element(),
             );
         }
-        if let Some(n) = p_notice {
-            preset_rows.push(
-                div()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .text_size(px(theme::scaled(11.5)))
-                    .text_color(theme::hex(pal.text2))
-                    .child(n)
-                    .into_any_element(),
-            );
-        }
-        let preset_page: AnyElement = div()
+        let mut preset_page = div()
             .id("settings-presets")
+            .track_scroll(&d.preset_page)
             .flex_1()
             .min_h(px(0.0))
             .flex()
@@ -9862,29 +9984,60 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_size(px(theme::scaled(12.0)))
                             .text_color(theme::hex(pal.text2))
                             .child(i18n::t("presets.hint")),
                     )
                     .child(
-                        host_btn("preset-add".into(), i18n::t("presets.add"), true, pal)
-                            .on_click(cx.listener(|v, _e, w, cx| v.preset_begin_new(w, cx))),
+                        panel_icon_btn(
+                            "preset-add",
+                            "icons/config-new.svg",
+                            SharedString::from(i18n::t("presets.add")),
+                            pal,
+                        )
+                        .on_click(cx.listener(|v, _e, w, cx| v.preset_begin_new(w, cx))),
                     ),
             )
+            // 列表块:预设多时在块内滚动,页头与编辑卡保持可见
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(theme::hex(pal.border))
                     .bg(theme::hex(pal.bg_bar))
                     .overflow_hidden()
-                    .children(preset_rows),
-            )
-            .into_any_element();
+                    .child(
+                        div()
+                            .id("preset-list")
+                            .track_scroll(&d.preset_list)
+                            .max_h(px(theme::scaled(PRESET_LIST_MAX_H)))
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .children(preset_rows),
+                    ),
+            );
+        if let Some(editor) = preset_editor {
+            preset_page = preset_page.child(editor);
+        }
+        if let Some(n) = p_notice {
+            preset_page = preset_page.child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text2))
+                    .child(n),
+            );
+        }
+        let preset_page: AnyElement = preset_page.into_any_element();
 
         let body: AnyElement = if tab_sel == 2 && !searching {
             config_page
@@ -11922,6 +12075,7 @@ impl AppView {
                             v.switch_tab(idx, window, cx);
                         }
                     }))
+                    .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
                     // 右键:关闭 / 关闭其他(egui 版同)
                     .context_menu({
                         let ent = ent_tab.clone();
@@ -12009,6 +12163,7 @@ impl AppView {
                                 })
                                 .build(window, cx)
                             })
+                            .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
                             .on_click(cx.listener(move |v, _e, window, cx| {
                                 cx.stop_propagation();
                                 v.close_tab(idx, window, cx);
@@ -12057,6 +12212,7 @@ impl AppView {
                         })
                         .build(window, cx)
                     })
+                    .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
                     .on_click(cx.listener(|v, _e, window, cx| {
                         let picks = v.tab_pick.clone();
                         v.aggregate_tabs(&picks, window, cx);
@@ -12085,6 +12241,7 @@ impl AppView {
                     })
                     .build(window, cx)
                 })
+                .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
                 .on_click(cx.listener(|v, _e, window, cx| v.add_blank_tab(window, cx)))
                 // 右键:两种新建入口(当前行为仍是新建标签页)
                 .context_menu({
@@ -12136,6 +12293,7 @@ impl AppView {
                     })
                     .build(window, cx)
                 })
+                .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
                 .on_click(cx.listener(|v, _e, window, cx| v.add_timeline_tab(window, cx)))
                 .into_any_element(),
         );
@@ -12166,6 +12324,7 @@ impl AppView {
                     })
                     .build(window, cx)
                 })
+                .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
                 .on_click(cx.listener(|v, _e, window, cx| v.open_settings_tab(None, window, cx)))
                 .into_any_element(),
         );
@@ -13345,11 +13504,23 @@ fn settings_row(
         .into_any_element()
 }
 
+/// 分组内容区限高:条目多时在卡片内滚动,不让单个分组把整页撑长
+const SETTINGS_GROUP_MAX_H: f32 = 340.0;
+/// 命令预设列表块限高(块内滚动)
+const PRESET_LIST_MAX_H: f32 = 360.0;
+/// 命令预设编辑卡限高(块内滚动)
+const PRESET_EDITOR_MAX_H: f32 = 420.0;
+
 /// 设置页分组卡片:标题栏(可带右上角动作)+ 若干设置行
+///
+/// 内容区超过 `SETTINGS_GROUP_MAX_H` 后只在卡片内滚动,
+/// 保证同页其它分组仍能被看到。
 fn settings_group(
+    id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     action: Option<AnyElement>,
     rows: Vec<AnyElement>,
+    scroll: Option<ScrollHandle>,
     pal: &'static Palette,
 ) -> AnyElement {
     let title: SharedString = title.into();
@@ -13385,7 +13556,19 @@ fn settings_group(
         .bg(theme::hex(pal.bg_bar))
         .overflow_hidden()
         .child(head)
-        .children(rows)
+        .child({
+            // 内容区滚动句柄:带句柄的分组可在新增条目后滚到新行
+            let body = div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .max_h(px(theme::scaled(SETTINGS_GROUP_MAX_H)))
+                .overflow_y_scroll();
+            match scroll {
+                Some(handle) => body.track_scroll(&handle).children(rows),
+                None => body.children(rows),
+            }
+        })
         .into_any_element()
 }
 
@@ -14211,6 +14394,16 @@ enum ChipStyle {
     Short,
     /// `I`
     Letter,
+}
+
+/// 标题栏内的可点控件在按下时阻止「拖动窗口」的默认行为
+///
+/// gpui 的 TitleBar 把整条标签栏标成拖动区域;Windows 上按下后指针只要轻微移动
+/// 就进入系统移动窗口循环并吞掉 mouse up,`on_click` 便不会触发,表现为「点了没反应」。
+/// 控件按下时调用 `prevent_default()` 后,TitleBar 不再把这次按下当作拖动
+/// (与 gpui-component 的 Button 处理方式一致)。空白处仍可拖动窗口。
+fn keep_titlebar_click(window: &mut Window) {
+    window.prevent_default();
 }
 
 /// 面板图标按钮(28×28,悬停底色,tooltip 说明)
