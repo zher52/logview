@@ -87,12 +87,13 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - `LineStore::push_bytes` 按 `\n` 切字节再解码，天然 UTF-8 断字安全；默认上限 20 万行，超出环形丢弃。ANSI 控制序列在这里剥离，`Line.ansi` 保存纯文本上的样式区间，检索/链接/复制只处理纯文本。
 - 级别在 worker 追加时由 `Engine::eval` 判定；配置变更后由 UI 分帧 `relevel_step`（10 万行/帧）重判定。
 - `Tab.view: Vec<u32>`（过滤/隐藏级别的可见行）与 `Tab.matched`（检索命中）在追加时增量维护，条件变化时全量重建。
+- 时间线检索结果支持「按来源分组」：工具栏「分组」按钮把当前命中集按 `Line.src` 归组（`Dialog::SearchGroups`），点击行经 `jump_to_line` 定位，不重新匹配。
 - 虚拟滚动用 `v_virtual_list` + `VirtualListScrollHandle`；自动换行时 `heights` 缓存行高（宽度变化需失效）。
 - 跟随语义：贴底才跟进；上滚自动暂停并累计 `pending_new`；回到底部恢复。“跳至末尾”先 `SeekEnd` 再等 `Replace`，banner 由 `pending_tail_banner` 控制。
 
 ### 3. 命令源（0.3.0）
 
-- `command.rs` 是**纯数据 + 展开**：`CommandPreset { id, name, local, ssh, argv, fields, resolve, level_config_id, builtin }`；`plan()` 校验必填字段、展开 `${key}`，`resolve` 用于打开前取值（输出第一个词，如 adb PID），每次打开/重连都重新求值。
+- 设置页「命令预设」是图形化编辑器:名称、argv、执行方式、字段(`PresetField`)、取值命令(`ResolveSpec`)、`level_config_id` 都可维护;保存时校验字段 key 唯一。`command.rs` 是**纯数据 + 展开**：`CommandPreset { id, name, local, ssh, argv, fields, resolve, level_config_id, builtin }`；`plan()` 校验必填字段、展开 `${key}`，`resolve` 用于打开前取值（输出第一个词，如 adb PID），每次打开/重连都重新求值。
 - 持久化只存 `preset id + values + restart + raw`（`SourceParams::Command`），不存当次 PID。
 - `source::open_command`：本地直接 `Command::new(argv[0]).args(…)`（**不经过 shell**）；SSH 走登录 shell，非 `raw` 时逐项单引号转义，`raw` 允许管道/重定向。
 - 本地 stdout/stderr 由独立读线程汇入同一 channel；Windows 使用 `CREATE_NO_WINDOW` 避免黑框。

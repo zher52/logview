@@ -985,6 +985,18 @@ enum Dialog {
     Time(TimeForm),
     /// 聚合已打开的标签到一个新时间线
     Aggregate(AggForm),
+    /// 时间线检索结果:按来源分组
+    SearchGroups(Vec<SearchGroup>),
+}
+
+/// 时间线检索结果中的一组(同一来源的命中行)
+struct SearchGroup {
+    src: u8,
+    label: String,
+    /// 命中行(store 下标),每组最多保留 200 条用于展示
+    rows: Vec<u32>,
+    /// 超出展示上限的命中数
+    more: usize,
 }
 
 /// 聚合弹窗状态:勾选的标签 id(用 id 而非下标,弹窗期间关闭标签也不会错位)
@@ -1264,6 +1276,12 @@ struct SettingsDialog {
     p_argv: Entity<TextareaState>,
     p_local: bool,
     p_ssh: bool,
+    /// 字段定义(打开命令时填写的输入框)
+    p_fields: Vec<PresetFieldEdit>,
+    /// 取值命令(打开前执行,取 stdout 第一个词)
+    p_resolve: Vec<PresetResolveEdit>,
+    /// 打开后自动启用的级别配置 id(None = 不指定)
+    p_level_cfg: Option<String>,
     p_err: Option<String>,
     p_notice: Option<String>,
 }
@@ -1282,6 +1300,21 @@ enum HostEdit {
 enum PresetEdit {
     New,
     Existing(usize),
+}
+
+/// 预设「字段」的一行编辑控件
+struct PresetFieldEdit {
+    key: Entity<InputState>,
+    label: Entity<InputState>,
+    default: Entity<InputState>,
+    placeholder: Entity<InputState>,
+    optional: bool,
+}
+
+/// 预设「取值命令」的一行编辑控件
+struct PresetResolveEdit {
+    key: Entity<InputState>,
+    argv: Entity<TextareaState>,
 }
 
 /// 取色器的写回目标
@@ -2865,6 +2898,9 @@ impl AppView {
             p_argv: cx.new(|cx| TextareaState::new(window, cx).rows(6).soft_wrap(false)),
             p_local: true,
             p_ssh: true,
+            p_fields: Vec::new(),
+            p_resolve: Vec::new(),
+            p_level_cfg: None,
             p_err: None,
             p_notice: None,
         };
@@ -4510,6 +4546,9 @@ impl AppView {
                 .update(cx, |s, cx| s.set_value(String::new(), window, cx));
             d.p_local = true;
             d.p_ssh = false;
+            d.p_fields.clear();
+            d.p_resolve.clear();
+            d.p_level_cfg = None;
         }
         cx.notify();
     }
@@ -4522,6 +4561,25 @@ impl AppView {
         if p.builtin {
             return;
         }
+        let fields: Vec<PresetFieldEdit> = p
+            .fields
+            .iter()
+            .map(|f| PresetFieldEdit {
+                key: new_input(&f.key, window, cx),
+                label: new_input(&f.label, window, cx),
+                default: new_input(&f.default, window, cx),
+                placeholder: new_input(&f.placeholder, window, cx),
+                optional: f.optional,
+            })
+            .collect();
+        let resolve: Vec<PresetResolveEdit> = p
+            .resolve
+            .iter()
+            .map(|r| PresetResolveEdit {
+                key: new_input(&r.key, window, cx),
+                argv: new_argv(&r.argv, window, cx),
+            })
+            .collect();
         if let Some(d) = self.settings_panel.as_mut() {
             d.preset_edit = Some(PresetEdit::Existing(i));
             d.p_err = None;
@@ -4532,6 +4590,63 @@ impl AppView {
             });
             d.p_local = p.local;
             d.p_ssh = p.ssh;
+            d.p_fields = fields;
+            d.p_resolve = resolve;
+            d.p_level_cfg = p.level_config_id.clone();
+        }
+        cx.notify();
+    }
+
+    /// 新增一个空白字段行
+    fn preset_field_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = PresetFieldEdit {
+            key: new_input("", window, cx),
+            label: new_input("", window, cx),
+            default: new_input("", window, cx),
+            placeholder: new_input("", window, cx),
+            optional: false,
+        };
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.p_fields.push(row);
+        }
+        cx.notify();
+    }
+
+    fn preset_field_remove(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            if i < d.p_fields.len() {
+                d.p_fields.remove(i);
+            }
+        }
+        cx.notify();
+    }
+
+    fn preset_field_toggle_optional(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            if let Some(f) = d.p_fields.get_mut(i) {
+                f.optional = !f.optional;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 新增一条取值命令行
+    fn preset_resolve_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = PresetResolveEdit {
+            key: new_input("", window, cx),
+            argv: new_argv(&[], window, cx),
+        };
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.p_resolve.push(row);
+        }
+        cx.notify();
+    }
+
+    fn preset_resolve_remove(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            if i < d.p_resolve.len() {
+                d.p_resolve.remove(i);
+            }
         }
         cx.notify();
     }
@@ -4546,15 +4661,44 @@ impl AppView {
 
     /// 保存当前编辑项:只改名称/argv/执行方式,字段与取值命令等高级项保持不变
     fn preset_save(&mut self, cx: &mut Context<Self>) {
-        let Some((name, argv, local, ssh, edit)) = self.settings_panel.as_ref().map(|d| {
-            (
-                d.p_name.read(cx).value().trim().to_string(),
-                crate::command::argv_from_text(&d.p_argv.read(cx).value()),
-                d.p_local,
-                d.p_ssh,
-                d.preset_edit,
-            )
-        }) else {
+        let Some((name, argv, local, ssh, edit, fields, resolve, level_cfg)) =
+            self.settings_panel.as_ref().map(|d| {
+                let mut fields: Vec<crate::command::PresetField> = Vec::new();
+                for f in &d.p_fields {
+                    let key = f.key.read(cx).value().trim().to_string();
+                    if key.is_empty() {
+                        continue; // 整行没填 key 视为未使用
+                    }
+                    let label = f.label.read(cx).value().trim().to_string();
+                    fields.push(crate::command::PresetField {
+                        key: key.clone(),
+                        label: if label.is_empty() { key } else { label },
+                        default: f.default.read(cx).value().trim().to_string(),
+                        placeholder: f.placeholder.read(cx).value().trim().to_string(),
+                        optional: f.optional,
+                    });
+                }
+                let mut resolve: Vec<crate::command::ResolveSpec> = Vec::new();
+                for r in &d.p_resolve {
+                    let key = r.key.read(cx).value().trim().to_string();
+                    let argv = crate::command::argv_from_text(&r.argv.read(cx).value());
+                    if key.is_empty() || argv.is_empty() {
+                        continue;
+                    }
+                    resolve.push(crate::command::ResolveSpec { key, argv });
+                }
+                (
+                    d.p_name.read(cx).value().trim().to_string(),
+                    crate::command::argv_from_text(&d.p_argv.read(cx).value()),
+                    d.p_local,
+                    d.p_ssh,
+                    d.preset_edit,
+                    fields,
+                    resolve,
+                    d.p_level_cfg.clone(),
+                )
+            })
+        else {
             return;
         };
         let existing = match edit {
@@ -4578,6 +4722,17 @@ impl AppView {
         preset.argv = argv;
         preset.local = local;
         preset.ssh = ssh;
+        preset.fields = fields;
+        preset.resolve = resolve;
+        preset.level_config_id = level_cfg;
+        // 字段 key 必须唯一,否则展开 ${key} 会有歧义
+        let mut seen = std::collections::HashSet::new();
+        if preset.fields.iter().any(|f| !seen.insert(f.key.clone())) {
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.p_err = Some(i18n::t("presets.err.dupkey").to_string());
+            }
+            return;
+        }
         if let Err(e) = crate::command::validate(&preset) {
             let msg = match e {
                 crate::command::PresetError::Name => i18n::t("presets.err.name"),
@@ -5209,7 +5364,7 @@ impl AppView {
                 set_input_placeholder(&f.password, i18n::t("ssh.password"), window, cx);
                 set_input_placeholder(&f.header_value, i18n::t("http.header.value"), window, cx);
             }
-            Dialog::None | Dialog::HostKey(_) | Dialog::Aggregate(_) => {}
+            Dialog::None | Dialog::HostKey(_) | Dialog::Aggregate(_) | Dialog::SearchGroups(_) => {}
         }
     }
 
@@ -5646,6 +5801,197 @@ impl AppView {
         dlg_shell("dlg-tl-time", header, body, footer, pal, ui_font)
     }
 
+    /// 时间线检索结果按来源分组:用现有命中集生成,不重新匹配
+    fn open_search_groups(&mut self, cx: &mut Context<Self>) {
+        let ti = self.active.min(self.tabs.len().saturating_sub(1));
+        let Some(t) = self.tabs.get(ti) else {
+            return;
+        };
+        if t.timeline.is_none() || t.matched.is_empty() {
+            return;
+        }
+        let mut groups: Vec<SearchGroup> = Vec::new();
+        for &li in &t.matched {
+            let Some(line) = t.store.lines.get(li as usize) else {
+                continue;
+            };
+            let src = line.src;
+            let pos = match groups.iter().position(|g| g.src == src) {
+                Some(p) => p,
+                None => {
+                    let label = t
+                        .timeline
+                        .as_ref()
+                        .and_then(|m| m.get(src as usize))
+                        .map(|m| m.label.clone())
+                        .unwrap_or_else(|| i18n::t("search.group.unknown").to_string());
+                    groups.push(SearchGroup {
+                        src,
+                        label,
+                        rows: Vec::new(),
+                        more: 0,
+                    });
+                    groups.len() - 1
+                }
+            };
+            if groups[pos].rows.len() < 200 {
+                groups[pos].rows.push(li);
+            } else {
+                groups[pos].more += 1;
+            }
+        }
+        groups.sort_by_key(|g| g.src);
+        self.dialog = Dialog::SearchGroups(groups);
+        cx.notify();
+    }
+
+    /// 滚到指定行并关闭弹窗(行被级别隐藏时不做跳转)
+    fn jump_to_line(&mut self, li: u32, cx: &mut Context<Self>) {
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        let Some(row) = t.row_index(li) else {
+            return;
+        };
+        self.rows_cache.invalidate();
+        self.suppress_follow_until = Some(Instant::now() + Duration::from_millis(300));
+        self.list.scroll_to_item(row, ScrollStrategy::Center);
+        self.dialog = Dialog::None;
+        cx.notify();
+    }
+
+    /// 检索结果按来源分组弹窗
+    fn render_search_groups_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        let Dialog::SearchGroups(groups) = &self.dialog else {
+            return div().into_any_element();
+        };
+        let ti = self.active.min(self.tabs.len().saturating_sub(1));
+        let Some(t) = self.tabs.get(ti) else {
+            return div().into_any_element();
+        };
+        let total: usize = groups.iter().map(|g| g.rows.len() + g.more).sum();
+        let mut rows_out: Vec<AnyElement> = Vec::new();
+        for g in groups {
+            rows_out.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pt(px(10.0))
+                    .pb(px(4.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(tl_color(pal, g.src as usize)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme::hex(pal.text1))
+                            .child(SharedString::from(g.label.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.text3))
+                            .child((g.rows.len() + g.more).to_string()),
+                    )
+                    .into_any_element(),
+            );
+            for &li in &g.rows {
+                let Some(line) = t.store.lines.get(li as usize) else {
+                    continue;
+                };
+                rows_out.push(
+                    div()
+                        .id(SharedString::from(format!("sg-{li}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(pal.text1))
+                        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                        .child(SharedString::from(line.text.clone()))
+                        .on_click(cx.listener(move |v, _e, _w, cx| v.jump_to_line(li, cx)))
+                        .into_any_element(),
+                );
+            }
+            if g.more > 0 {
+                rows_out.push(
+                    div()
+                        .px(px(6.0))
+                        .pb(px(4.0))
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::tf("search.group.more", &[("n", g.more.to_string())]))
+                        .into_any_element(),
+                );
+            }
+        }
+        if rows_out.is_empty() {
+            rows_out.push(
+                div()
+                    .py(px(10.0))
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("search.group.empty"))
+                    .into_any_element(),
+            );
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                div()
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text2))
+                    .child(i18n::tf(
+                        "search.group.desc",
+                        &[("n", total.to_string()), ("g", groups.len().to_string())],
+                    )),
+            )
+            .child(
+                div()
+                    .id("sg-list")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(420.0))
+                    .overflow_y_scroll()
+                    .children(rows_out),
+            );
+        let header = dlg_header(
+            i18n::t("search.group.title"),
+            pal,
+            cx.listener(|v, _e, _w, _cx| v.close_dialog()),
+        );
+        let footer = div()
+            .flex()
+            .justify_end()
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("sg-close", i18n::t("common.close"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.close_dialog())),
+            );
+        dlg_shell("dlg-search-groups", header, body, footer, pal, ui_font)
+    }
+
     fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         match &self.dialog {
             Dialog::None => None,
@@ -5656,6 +6002,7 @@ impl AppView {
             Dialog::AddSrc => Some(self.render_add_dialog(cx)),
             Dialog::Time(_) => Some(self.render_time_dialog(cx)),
             Dialog::Aggregate(_) => Some(self.render_aggregate_dialog(cx)),
+            Dialog::SearchGroups(_) => Some(self.render_search_groups_dialog(cx)),
         }
     }
 
@@ -8949,6 +9296,114 @@ impl AppView {
             }
             preset_rows.push(row.into_any_element());
         }
+        // —— 字段定义 / 取值命令 / 级别配置的编辑行 ——
+        let mut field_rows: Vec<AnyElement> = Vec::new();
+        let mut resolve_rows: Vec<AnyElement> = Vec::new();
+        let mut cfg_chips: Vec<AnyElement> = Vec::new();
+        if preset_edit_sel.is_some() {
+            if let Some(d) = self.settings_panel.as_ref() {
+                for (fi, f) in d.p_fields.iter().enumerate() {
+                    field_rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(text_input(&f.key, 72.0))
+                            .child(text_input(&f.label, 100.0))
+                            .child(text_input(&f.default, 100.0))
+                            .child(text_input(&f.placeholder, 100.0))
+                            .child(
+                                switch_el(
+                                    SharedString::from(format!("pf-opt-{fi}")),
+                                    f.optional,
+                                    pal,
+                                )
+                                .on_click(cx.listener(
+                                    move |v, _e, _w, cx| v.preset_field_toggle_optional(fi, cx),
+                                )),
+                            )
+                            .child(
+                                host_btn(
+                                    SharedString::from(format!("pf-del-{fi}")),
+                                    i18n::t("common.delete"),
+                                    false,
+                                    pal,
+                                )
+                                .on_click(
+                                    cx.listener(move |v, _e, _w, cx| v.preset_field_remove(fi, cx)),
+                                ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                for (ri, r) in d.p_resolve.iter().enumerate() {
+                    resolve_rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(text_input(&r.key, 72.0))
+                            .child(
+                                div()
+                                    .w(px(300.0))
+                                    .child(Textarea::new(&r.argv).small().w_full())
+                                    .into_any_element(),
+                            )
+                            .child(
+                                host_btn(
+                                    SharedString::from(format!("prm-del-{ri}")),
+                                    i18n::t("common.delete"),
+                                    false,
+                                    pal,
+                                )
+                                .on_click(
+                                    cx.listener(move |v, _e, _w, cx| {
+                                        v.preset_resolve_remove(ri, cx)
+                                    }),
+                                ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+            let sel = self
+                .settings_panel
+                .as_ref()
+                .and_then(|d| d.p_level_cfg.clone());
+            let mut items: Vec<(Option<String>, String)> =
+                vec![(None, i18n::t("presets.level_cfg.none").to_string())];
+            for c in &self.settings.configs {
+                items.push((Some(c.id.clone()), c.name.clone()));
+            }
+            for (ci, (id, name)) in items.into_iter().enumerate() {
+                let on = sel == id;
+                let pick = id.clone();
+                cfg_chips.push(
+                    div()
+                        .id(SharedString::from(format!("pcfg-{ci}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(if on {
+                            theme::hexa(pal.primary, 0.12)
+                        } else {
+                            theme::hex(pal.fill)
+                        })
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(if on { pal.primary } else { pal.text2 }))
+                        .child(SharedString::from(name))
+                        .on_click(cx.listener(move |v, _e, _w, cx| {
+                            if let Some(d) = v.settings_panel.as_mut() {
+                                d.p_level_cfg = pick.clone();
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+
         if let Some(ed) = preset_edit_sel {
             let mut ed_box = div()
                 .flex()
@@ -9007,6 +9462,64 @@ impl AppView {
                             }
                             cx.notify();
                         }))
+                        .into_any_element(),
+                ))
+                .child(settings_row(
+                    pal,
+                    i18n::t("presets.fields"),
+                    Some(i18n::t("presets.fields.desc").into()),
+                    div()
+                        .w(px(520.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(field_rows)
+                        .child(
+                            div().flex().justify_end().child(
+                                host_btn(
+                                    "preset-field-add".into(),
+                                    i18n::t("presets.fields.add"),
+                                    false,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|v, _e, w, cx| v.preset_field_add(w, cx))),
+                            ),
+                        )
+                        .into_any_element(),
+                ))
+                .child(settings_row(
+                    pal,
+                    i18n::t("presets.resolve"),
+                    Some(i18n::t("presets.resolve.desc").into()),
+                    div()
+                        .w(px(520.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(resolve_rows)
+                        .child(
+                            div().flex().justify_end().child(
+                                host_btn(
+                                    "preset-resolve-add".into(),
+                                    i18n::t("presets.resolve.add"),
+                                    false,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|v, _e, w, cx| v.preset_resolve_add(w, cx))),
+                            ),
+                        )
+                        .into_any_element(),
+                ))
+                .child(settings_row(
+                    pal,
+                    i18n::t("presets.level_cfg"),
+                    Some(i18n::t("presets.level_cfg.desc").into()),
+                    div()
+                        .w(px(520.0))
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(cfg_chips)
                         .into_any_element(),
                 ));
             if let Some(e) = p_err {
@@ -11371,7 +11884,15 @@ impl AppView {
             }
             // 匹配翻页(▲▼)只在「高亮模式且命中非空」时出现
             let nav_w = if !filter_mode && matched_n > 0 {
-                w_at("▲", chip_size) + w_at("▼", chip_size) + 2.0 * 12.0 + 2.0
+                w_at("▲", chip_size)
+                    + w_at("▼", chip_size)
+                    + 2.0 * 12.0
+                    + 2.0
+                    + if is_timeline {
+                        w_at(i18n::t("search.group"), chip_size) + 14.0
+                    } else {
+                        0.0
+                    }
             } else {
                 0.0
             };
@@ -11587,6 +12108,14 @@ impl AppView {
                         nav_btn("btn-next-match", "▼")
                             .on_click(cx.listener(|v, _e, _w, cx| v.jump_match(true, cx))),
                     )
+                    .children(if is_timeline {
+                        Some(
+                            nav_btn("btn-group-match", i18n::t("search.group"))
+                                .on_click(cx.listener(|v, _e, _w, cx| v.open_search_groups(cx))),
+                        )
+                    } else {
+                        None
+                    })
                     .into_any_element(),
             )
         } else {
@@ -12923,6 +13452,22 @@ fn color_cell(pick: &Entity<ColorPickerState>, input: &Entity<InputState>, w: f3
 }
 
 /// 设置页文本输入
+/// 新建一个带初值的单行输入框(预设字段编辑用)
+fn new_input(v: &str, window: &mut Window, cx: &mut Context<AppView>) -> Entity<InputState> {
+    let e = cx.new(|cx| InputState::new(window, cx));
+    e.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
+    e
+}
+
+/// 新建一个带初值的 argv 文本域(一行一个参数)
+fn new_argv(v: &[String], window: &mut Window, cx: &mut Context<AppView>) -> Entity<TextareaState> {
+    let e = cx.new(|cx| TextareaState::new(window, cx).rows(3).soft_wrap(false));
+    e.update(cx, |s, cx| {
+        s.set_value(crate::command::argv_to_text(v), window, cx)
+    });
+    e
+}
+
 fn text_input(e: &Entity<InputState>, w: f32) -> AnyElement {
     div()
         .w(px(w))

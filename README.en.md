@@ -426,7 +426,7 @@ Linux: the tarball contains `.desktop` (`Exec=logview %f`); after `./install.sh`
 
 ### Roadmap
 
-Recently completed (0.3 – 0.6):
+Recently completed (0.3 – 0.7):
 
 - [x] macOS `.app` bundling and file associations (`./scripts/make_app.sh`, Finder "Open With"; releases
   provide arm64 / x86_64 dmg)
@@ -461,11 +461,14 @@ Recently completed (0.3 – 0.6):
 - [x] Aggregation entry tightened: "Aggregate into new timeline" only on single-log tabs
 - [x] Level counts and search hits scoped to enabled sources (rows from switched-off sources no longer
   count towards the level chips or `▲`/`▼`)
+- [x] Grouped-by-source search results in a merged timeline: the "By source" button lists matches per
+  source and jumps to the selected line
+- [x] Graphical command-preset editor: name / argv / scope / fields / resolve commands / level config
+  are all maintained in Settings, no need to edit `settings.json`
 
 Planned:
 
 - [ ] Grouped-by-source view of unified search results in the timeline
-- [ ] Graphical command-preset editor (currently edit `command_presets` in the settings file)
 - [ ] Automatic updates (needs code signing and Apple notarisation, which are not available yet;
   "check for updates + manual download" stands in for now)
 
