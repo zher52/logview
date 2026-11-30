@@ -146,6 +146,10 @@ pub struct LineStore {
     pub counts: [u64; 7],
     /// 按有效级别计数(开启跟随时使用,无级别行计入前一条已知级别)
     pub follow_counts: [u64; 7],
+    /// 按来源的级别计数(时间线关闭某些来源时按参与来源汇总)
+    src_counts: Vec<[u64; 7]>,
+    /// 按来源的有效级别计数(跟随模式)
+    src_follow: Vec<[u64; 7]>,
     pub max_lines: usize,
     pub bytes_loaded: u64,
     pub total_size: u64,
@@ -159,6 +163,8 @@ impl LineStore {
             lines: Vec::new(),
             counts: [0; 7],
             follow_counts: [0; 7],
+            src_counts: Vec::new(),
+            src_follow: Vec::new(),
             max_lines,
             bytes_loaded: 0,
             total_size: 0,
@@ -171,6 +177,8 @@ impl LineStore {
         self.lines.clear();
         self.counts = [0; 7];
         self.follow_counts = [0; 7];
+        self.src_counts.clear();
+        self.src_follow.clear();
         self.splitter.clear();
         self.bytes_loaded = 0;
         self.dropped = 0;
@@ -202,6 +210,7 @@ impl LineStore {
             let line = annotate(text, engine, stamp.as_deref_mut(), at, src, &mut prev);
             self.counts[line.level as usize] += 1;
             self.follow_counts[line.inherit as usize] += 1;
+            self.bump_src(line.src, line.level, line.inherit);
             self.lines.push(line);
         }
         let added = self.lines.len() - start;
@@ -316,6 +325,69 @@ impl LineStore {
                 self.follow_counts[l.inherit as usize] += 1;
             }
         }
+        self.rebuild_src_counts();
+    }
+
+    /// 按来源重建级别计数(整体并入/删除来源/重判定后调用)
+    fn rebuild_src_counts(&mut self) {
+        self.src_counts.clear();
+        self.src_follow.clear();
+        // 先挪出来,避免同时借用行数组与计数表
+        let lines = std::mem::take(&mut self.lines);
+        for l in &lines {
+            if l.src == u8::MAX {
+                continue;
+            }
+            let src = l.src as usize;
+            if self.src_counts.len() <= src {
+                self.src_counts.resize(src + 1, [0; 7]);
+                self.src_follow.resize(src + 1, [0; 7]);
+            }
+            if (l.level as usize) < LEVEL_COUNT {
+                self.src_counts[src][l.level as usize] += 1;
+            }
+            if (l.inherit as usize) < LEVEL_COUNT {
+                self.src_follow[src][l.inherit as usize] += 1;
+            }
+        }
+        self.lines = lines;
+    }
+
+    /// 单行按来源计数 +1
+    fn bump_src(&mut self, src: u8, level: u8, inherit: u8) {
+        if src == u8::MAX {
+            return;
+        }
+        let i = src as usize;
+        if self.src_counts.len() <= i {
+            self.src_counts.resize(i + 1, [0; 7]);
+            self.src_follow.resize(i + 1, [0; 7]);
+        }
+        if (level as usize) < LEVEL_COUNT {
+            self.src_counts[i][level as usize] += 1;
+        }
+        if (inherit as usize) < LEVEL_COUNT {
+            self.src_follow[i][inherit as usize] += 1;
+        }
+    }
+
+    /// 只统计参与中的来源(`on[i] == false` 的来源不计,缺省视为参与)
+    pub fn counts_of(&self, on: &[bool], follow: bool) -> [u64; 7] {
+        let table = if follow {
+            &self.src_follow
+        } else {
+            &self.src_counts
+        };
+        let mut out = [0u64; 7];
+        for (i, c) in table.iter().enumerate() {
+            if !on.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            for (k, v) in c.iter().enumerate() {
+                out[k] += *v;
+            }
+        }
+        out
     }
 
     fn enforce_cap(&mut self) {
@@ -328,6 +400,17 @@ impl LineStore {
                 if (l.inherit as usize) < 7 {
                     self.follow_counts[l.inherit as usize] =
                         self.follow_counts[l.inherit as usize].saturating_sub(1);
+                }
+                let s = l.src as usize;
+                if s != u8::MAX as usize {
+                    if (l.level as usize) < LEVEL_COUNT && s < self.src_counts.len() {
+                        self.src_counts[s][l.level as usize] =
+                            self.src_counts[s][l.level as usize].saturating_sub(1);
+                    }
+                    if (l.inherit as usize) < LEVEL_COUNT && s < self.src_follow.len() {
+                        self.src_follow[s][l.inherit as usize] =
+                            self.src_follow[s][l.inherit as usize].saturating_sub(1);
+                    }
                 }
                 self.dropped += 1;
             }
@@ -406,6 +489,7 @@ impl LineStore {
                 l.inherit = inherit;
             }
         }
+        self.rebuild_src_counts();
         end
     }
 
@@ -470,6 +554,51 @@ mod tests {
         st.insert_separator(crate::i18n::t("banner.rotation_short"));
         assert_eq!(st.lines[0].at, None);
         assert_eq!(st.lines[1].at, None);
+    }
+
+    #[test]
+    fn counts_of_only_sums_enabled_sources() {
+        // 时间线来源开关:级别计数只汇总参与中的来源
+        let cfg = crate::level::builtin_configs();
+        let eng = crate::level::Engine::compile_ids(&cfg, &["builtin-words".to_string()]);
+        let mut st = LineStore::new(100);
+        st.push_bytes(b"ERROR a\nINFO b\n", &eng, None, None, 0);
+        st.push_bytes(b"ERROR c\n  stack\nWARN d\n", &eng, None, None, 1);
+
+        let all = st.counts_of(&[true, true], false);
+        assert_eq!(all[crate::level::ERROR as usize], 2);
+        assert_eq!(all[crate::level::INFO as usize], 1);
+        assert_eq!(all[crate::level::WARN as usize], 1);
+
+        let first = st.counts_of(&[true, false], false);
+        assert_eq!(first[crate::level::ERROR as usize], 1);
+        assert_eq!(first[crate::level::INFO as usize], 1);
+        assert_eq!(first[crate::level::WARN as usize], 0);
+
+        let second = st.counts_of(&[false, true], false);
+        assert_eq!(second[crate::level::ERROR as usize], 1);
+        assert_eq!(second[crate::level::WARN as usize], 1);
+        // 跟随口径下,无级别续行计入同一来源上一条已知级别
+        let follow = st.counts_of(&[false, true], true);
+        assert_eq!(follow[crate::level::ERROR as usize], 2);
+    }
+
+    #[test]
+    fn source_counts_survive_merge_and_retain() {
+        // 整体并入 / 删除来源后,按来源计数仍然正确
+        let cfg = crate::level::builtin_configs();
+        let eng = crate::level::Engine::compile_ids(&cfg, &["builtin-words".to_string()]);
+        let mut src = LineStore::new(100);
+        src.push_bytes(b"ERROR a\nINFO b\n", &eng, None, None, 0);
+        let block = std::mem::take(&mut src.lines);
+        let mut st = LineStore::new(100);
+        st.adopt_block(block, 1);
+        let only1 = st.counts_of(&[false, true], false);
+        assert_eq!(only1[crate::level::ERROR as usize], 1);
+        assert_eq!(only1[crate::level::INFO as usize], 1);
+
+        st.retain_src(1);
+        assert!(st.counts_of(&[true, true], false).iter().all(|c| *c == 0));
     }
 
     #[test]

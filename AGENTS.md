@@ -31,7 +31,7 @@
 ```bash
 cargo build                      # 调试构建(依赖按 opt-level=2 编译)
 cargo run -- sample/app.log      # 打开示例日志
-cargo test --locked              # 133 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
+cargo test --locked              # 135 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
 cargo fmt --all                  # CI 会检查
 cargo clippy --all-targets --locked
 

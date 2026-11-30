@@ -2,6 +2,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+### Changed
+
+- 时间线关闭某个来源后,级别 chips 的计数与检索命中(`▲`/`▼` 与命中数)也按参与中的来源统计,不再包含被关掉来源的行;`LineStore` 增量为每个来源维护级别计数,切换开关只做一次汇总,不扫描全表。
+
 ## [0.6.1] - 2026-11-30
 
 ### Added

@@ -617,7 +617,7 @@ impl Tab {
         self.matched.clear();
         let Some(m) = &self.matcher else { return };
         for (i, line) in self.store.lines.iter().enumerate() {
-            if m.matches(&line.text) {
+            if m.matches(&line.text) && self.member_on(line.src) {
                 self.matched.push(i as u32);
             }
         }
@@ -646,7 +646,9 @@ impl Tab {
             let (hit, visible) = {
                 let line = &self.store.lines[i];
                 (
-                    self.matcher.as_ref().is_some_and(|m| m.matches(&line.text)),
+                    // 关掉的来源既不出现在视图里,也不进入检索命中集
+                    self.matcher.as_ref().is_some_and(|m| m.matches(&line.text))
+                        && self.member_on(line.src),
                     self.passes(line),
                 )
             };
@@ -679,6 +681,13 @@ impl Tab {
 
     /// 级别 chips 的计数口径与显示一致
     fn counts(&self) -> [u64; 7] {
+        // 时间线里关掉的来源不参与计数
+        if let Some(members) = &self.timeline {
+            if members.iter().any(|m| !m.enabled) {
+                let on: Vec<bool> = members.iter().map(|m| m.enabled).collect();
+                return self.store.counts_of(&on, self.follow_level);
+            }
+        }
         if self.follow_level {
             self.store.follow_counts
         } else {
@@ -2272,7 +2281,11 @@ impl AppView {
             return;
         };
         m.enabled = !m.enabled;
+        tab.rebuild_matched();
         tab.rebuild_view();
+        if tab.match_cursor >= tab.matched.len() {
+            tab.match_cursor = 0;
+        }
         cx.notify();
     }
 
