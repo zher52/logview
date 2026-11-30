@@ -12076,6 +12076,7 @@ impl AppView {
                         }
                     }))
                     .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                    .occlude()
                     // 右键:关闭 / 关闭其他(egui 版同)
                     .context_menu({
                         let ent = ent_tab.clone();
@@ -12164,6 +12165,7 @@ impl AppView {
                                 .build(window, cx)
                             })
                             .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                            .occlude()
                             .on_click(cx.listener(move |v, _e, window, cx| {
                                 cx.stop_propagation();
                                 v.close_tab(idx, window, cx);
@@ -12213,6 +12215,7 @@ impl AppView {
                         .build(window, cx)
                     })
                     .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                    .occlude()
                     .on_click(cx.listener(|v, _e, window, cx| {
                         let picks = v.tab_pick.clone();
                         v.aggregate_tabs(&picks, window, cx);
@@ -12242,6 +12245,7 @@ impl AppView {
                     .build(window, cx)
                 })
                 .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                .occlude()
                 .on_click(cx.listener(|v, _e, window, cx| v.add_blank_tab(window, cx)))
                 // 右键:两种新建入口(当前行为仍是新建标签页)
                 .context_menu({
@@ -12294,6 +12298,7 @@ impl AppView {
                     .build(window, cx)
                 })
                 .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                .occlude()
                 .on_click(cx.listener(|v, _e, window, cx| v.add_timeline_tab(window, cx)))
                 .into_any_element(),
         );
@@ -12325,6 +12330,7 @@ impl AppView {
                     .build(window, cx)
                 })
                 .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                .occlude()
                 .on_click(cx.listener(|v, _e, window, cx| v.open_settings_tab(None, window, cx)))
                 .into_any_element(),
         );
@@ -14398,10 +14404,13 @@ enum ChipStyle {
 
 /// 标题栏内的可点控件在按下时阻止「拖动窗口」的默认行为
 ///
-/// gpui 的 TitleBar 把整条标签栏标成拖动区域;Windows 上按下后指针只要轻微移动
-/// 就进入系统移动窗口循环并吞掉 mouse up,`on_click` 便不会触发,表现为「点了没反应」。
-/// 控件按下时调用 `prevent_default()` 后,TitleBar 不再把这次按下当作拖动
-/// (与 gpui-component 的 Button 处理方式一致)。空白处仍可拖动窗口。
+/// gpui-component 的 TitleBar 把整条标签栏标成 `WindowControlArea::Drag`。Windows 上
+/// 这会让 `WM_NCHITTEST` 对整条区域返回 `HTCAPTION`,左键按下被系统当成标题栏拖动并
+/// 进入移动循环,按钮收不到完整的 down/up;`prevent_default()` 只影响 GPUI 内部的拖动
+/// 判定,改不了原生命中测试。因此控件还要调用 `occlude()`(BlockMouse),让命中测试在控件
+/// 处终止、不再把父级 Drag hitbox 计入,系统才会返回 `HTCLIENT`。
+/// `prevent_default()` 保留,用于非 Windows 平台阻止 GPUI 自身的标题栏拖动逻辑。
+/// 空白处未遮挡,仍可拖动窗口。
 fn keep_titlebar_click(window: &mut Window) {
     window.prevent_default();
 }
