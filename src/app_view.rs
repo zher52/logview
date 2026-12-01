@@ -13507,7 +13507,21 @@ fn fetch_latest_release() -> Result<Option<Release>, String> {
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
+        // 403/429 多半不是「仓库没权限」:匿名接口按出口 IP 计数(60 次/小时),公司/校园
+        // NAT、公共 VPN 或代理网关都会让额度被别人吃掉,也有的网关直接回 403。
+        // 先把响应头与正文取出来,再翻译成人话,避免用户只看到一句「HTTP 403」。
+        let remaining = header_u64(resp.headers(), "x-ratelimit-remaining");
+        let reset_at = header_u64(resp.headers(), "x-ratelimit-reset");
+        let retry_after = header_u64(resp.headers(), "retry-after");
+        let body = resp.text().unwrap_or_default();
+        return Err(update_failure_text(
+            status.as_u16(),
+            remaining,
+            reset_at,
+            retry_after,
+            &body,
+            now_unix(),
+        ));
     }
     let body = resp.text().map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
@@ -13524,6 +13538,56 @@ fn fetch_latest_release() -> Result<Option<Release>, String> {
         .map(str::to_string)
         .unwrap_or_else(|| format!("{REPO_URL}/releases"));
     Ok(Some(Release { tag, url }))
+}
+
+/// 读取响应头里的整数;缺失或不是数字都返回 `None`
+fn header_u64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// GitHub 是否在限流:主限流会把 `x-ratelimit-remaining` 打成 0,
+/// 次级限流(abuse 检测)没这个头,只能看正文措辞。
+/// 只有 403/429 才可能是限流:2xx 带 remaining=0 只说明最后一个额度刚用完。
+fn looks_rate_limited(status: u16, remaining: Option<u64>, body: &str) -> bool {
+    if status != 403 && status != 429 {
+        return false;
+    }
+    status == 429 || remaining == Some(0) || body.to_ascii_lowercase().contains("rate limit")
+}
+
+/// 还要等多久(分钟):优先 `Retry-After`,其次按配额重置时间估算;至少 1 分钟。
+fn retry_minutes(reset_at: Option<u64>, retry_after: Option<u64>, now: u64) -> Option<u64> {
+    let secs = retry_after.or_else(|| reset_at.map(|t| t.saturating_sub(now)))?;
+    Some(secs.div_ceil(60).max(1))
+}
+
+/// 把更新检查的失败响应翻成用户能据以行动的一句话
+fn update_failure_text(
+    status: u16,
+    remaining: Option<u64>,
+    reset_at: Option<u64>,
+    retry_after: Option<u64>,
+    body: &str,
+    now: u64,
+) -> String {
+    if looks_rate_limited(status, remaining, body) {
+        // 额度按网络出口计算,换网络(手机热点)通常立刻可用,所以把这条出路一并写出来
+        return match retry_minutes(reset_at, retry_after, now) {
+            Some(mins) => i18n::tf("about.update.rate_limit", &[("mins", mins.to_string())]),
+            None => i18n::t("about.update.rate_limit.plain").to_string(),
+        };
+    }
+    if status == 403 {
+        return i18n::t("about.update.forbidden").to_string();
+    }
+    format!("HTTP {status}")
 }
 
 /// 拆语义化版本:`v1.2.3-rc.1` → ([1, 2, 3], Some("rc.1"))
@@ -14593,8 +14657,9 @@ fn toolbar_icon_btn(
 mod tests {
     use super::{
         ansi_row_highlights, bottom_distance, build_rows, elide_path, http_auth_label,
-        is_auth_error, merge_row_highlights, pick_chip_style, validate_ssh, validate_url_addr,
-        version_newer, ChipStyle, FoldMark, Row,
+        is_auth_error, looks_rate_limited, merge_row_highlights, pick_chip_style, retry_minutes,
+        update_failure_text, validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark,
+        Row,
     };
     use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};
     use crate::i18n;
@@ -14863,5 +14928,72 @@ mod tests {
             .unwrap()
             .contains("http"));
         assert!(validate_url_addr("https://example.com/a.log").is_none());
+    }
+
+    // ---- 检查更新:失败文案 ----
+
+    #[test]
+    fn update_failure_explains_rate_limit_with_wait() {
+        // 主限流:remaining 归零,配额 5 分钟后重置
+        let msg = update_failure_text(403, Some(0), Some(1_000_300), None, "{}", 1_000_000);
+        assert!(msg.contains("5 分钟"), "{msg}");
+        assert!(!msg.contains("403"), "不该再把裸状态码抛给用户: {msg}");
+        assert!(!msg.contains("{mins}"), "占位符没替换: {msg}");
+    }
+
+    #[test]
+    fn update_failure_rate_limit_prefers_retry_after() {
+        // 次级限流:没有 remaining,只有 Retry-After 与正文措辞
+        let msg = update_failure_text(
+            403,
+            None,
+            None,
+            Some(90),
+            "You have exceeded a secondary rate limit.",
+            0,
+        );
+        assert!(msg.contains("2 分钟"), "{msg}");
+    }
+
+    #[test]
+    fn update_failure_rate_limit_without_hint_still_actionable() {
+        let msg = update_failure_text(429, None, None, None, "", 0);
+        assert!(msg.contains("稍后重试"), "{msg}");
+        assert!(msg.contains("热点"), "{msg}");
+    }
+
+    #[test]
+    fn update_failure_maps_blocked_403_and_other_status() {
+        // 额度还在却不给:更像网关/代理拦截,不能误报成限流
+        let msg = update_failure_text(403, Some(55), None, None, "<html>blocked</html>", 0);
+        assert!(!msg.contains("限流"), "{msg}");
+        assert!(msg.contains("403") && msg.contains("代理"), "{msg}");
+        assert_eq!(
+            update_failure_text(500, None, None, None, "", 0),
+            "HTTP 500"
+        );
+    }
+
+    #[test]
+    fn rate_limit_detection_covers_remaining_and_wording() {
+        assert!(looks_rate_limited(403, Some(0), ""));
+        assert!(looks_rate_limited(403, None, "API RATE LIMIT exceeded"));
+        assert!(looks_rate_limited(429, Some(9), ""));
+        assert!(!looks_rate_limited(
+            403,
+            Some(9),
+            "{\"message\":\"Forbidden\"}"
+        ));
+        assert!(!looks_rate_limited(200, Some(0), ""));
+    }
+
+    #[test]
+    fn retry_minutes_rounds_up_and_floors_at_one() {
+        assert_eq!(retry_minutes(Some(1_003), None, 1_000), Some(1));
+        // 重置时间已过也要给出一个可读的等待值,而不是 0
+        assert_eq!(retry_minutes(Some(1_000), None, 1_000), Some(1));
+        assert_eq!(retry_minutes(Some(1_301), None, 1_000), Some(6));
+        assert_eq!(retry_minutes(None, Some(600), 0), Some(10));
+        assert_eq!(retry_minutes(None, None, 1_000), None);
     }
 }
