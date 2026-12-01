@@ -27,6 +27,10 @@ jobs:
             arch: x86_64
     steps:
       - uses: actions/checkout@v7
+      - name: 读取版本号
+        id: version
+        shell: bash
+        run: echo "value=$(awk -F'\"' '/^version = /{print $2; exit}' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -45,7 +49,7 @@ jobs:
         run: ditto -c -k --keepParent "target/日志查看器.app" "logview-macos-${{ matrix.arch }}.zip"
       - uses: actions/upload-artifact@v7
         with:
-          name: logview-macos-${{ matrix.arch }}
+          name: logview-${{ steps.version.outputs.value }}-macos-${{ matrix.arch }}
           path: |
             logview-macos-${{ matrix.arch }}.dmg
             logview-macos-${{ matrix.arch }}.zip
@@ -61,17 +65,23 @@ jobs:
         include:
           - os: windows-latest
             name: logview-windows
+            suffix: windows
             # 裸 exe 直接分发,zip 保留给需要打包传输的场景
             outputs: |
               logview.exe
               logview-windows.zip
           - os: ubuntu-latest
             name: logview-linux-bin
+            suffix: linux-bin
             # 裸二进制;带 .desktop 的便携包与 AppImage 由下面的 linux 任务产出
             outputs: logview-linux-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - name: 读取版本号
+        id: version
+        shell: bash
+        run: echo "value=$(awk -F'\"' '/^version = /{print $2; exit}' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: 安装 Linux 构建依赖
@@ -96,7 +106,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.name }}
+          name: logview-${{ steps.version.outputs.value }}-${{ matrix.suffix }}
           path: ${{ matrix.outputs }}
           if-no-files-found: ignore
 
@@ -107,6 +117,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: 读取版本号
+        id: version
+        shell: bash
+        run: echo "value=$(awk -F'\"' '/^version = /{print $2; exit}' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: 安装构建与打包依赖
@@ -133,7 +147,7 @@ jobs:
       # 之前 AppImage 就是这样没进 Release 的
       - uses: actions/upload-artifact@v7
         with:
-          name: logview-linux-pkg
+          name: logview-${{ steps.version.outputs.value }}-linux-pkg
           path: |
             target/logview-linux-*.tar.gz
             target/logview-*.AppImage
@@ -146,6 +160,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: 读取版本号
+        id: version
+        shell: bash
+        run: echo "value=$(awk -F'\"' '/^version = /{print $2; exit}' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: 安装 WiX Toolset
@@ -158,7 +176,7 @@ jobs:
         run: ./scripts/test_msi.ps1
       - uses: actions/upload-artifact@v7
         with:
-          name: logview-windows-msi
+          name: logview-${{ steps.version.outputs.value }}-windows-msi
           path: target/logview-*-x64.msi
           if-no-files-found: error
 
