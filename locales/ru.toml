@@ -335,6 +335,16 @@
 
 # ---- command ----
 "command.will_run" = "Будет выполнено: {cmd}"
+"suggest.open" = "Выбрать"
+"suggest.filter" = "Фильтр или шаблон, например com.example.*"
+"suggest.loading" = "Чтение кандидатов…"
+"suggest.empty" = "Нет кандидатов"
+"suggest.match" = "Сопоставить"
+"suggest.apply" = "Применить"
+"suggest.picked" = "Выбрано: {n}"
+"suggest.need_match" = "В имени пакета есть шаблон; сначала нажмите «Сопоставить»"
+"suggest.too_many" = "Совпадений: {n}, больше лимита {max}; сузьте шаблон"
+"suggest.error" = "Не удалось прочитать кандидатов"
 
 # ---- error ----
 "error.port_invalid" = "Неверный порт: {e}"

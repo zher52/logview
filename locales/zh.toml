@@ -335,6 +335,16 @@
 
 # ---- command ----
 "command.will_run" = "将执行:{cmd}"
+"suggest.open" = "选择"
+"suggest.filter" = "过滤,或输入通配符如 com.example.*"
+"suggest.loading" = "正在读取候选…"
+"suggest.empty" = "没有候选项"
+"suggest.match" = "匹配"
+"suggest.apply" = "填入"
+"suggest.picked" = "已选 {n} 项"
+"suggest.need_match" = "包名含通配符,请先点「匹配」选择具体包名"
+"suggest.too_many" = "匹配到 {n} 个,超过上限 {max},请缩小范围"
+"suggest.error" = "读取候选值失败"
 
 # ---- error ----
 "error.port_invalid" = "端口无效: {e}"

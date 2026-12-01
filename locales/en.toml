@@ -335,6 +335,16 @@
 
 # ---- command ----
 "command.will_run" = "Will run: {cmd}"
+"suggest.open" = "Pick"
+"suggest.filter" = "Filter, or a wildcard like com.example.*"
+"suggest.loading" = "Loading candidates…"
+"suggest.empty" = "No candidates"
+"suggest.match" = "Match"
+"suggest.apply" = "Apply"
+"suggest.picked" = "{n} selected"
+"suggest.need_match" = "The package name contains a wildcard; click Match to pick packages first"
+"suggest.too_many" = "{n} matches exceed the limit of {max}; narrow the pattern"
+"suggest.error" = "Failed to read candidates"
 
 # ---- error ----
 "error.port_invalid" = "Invalid port: {e}"

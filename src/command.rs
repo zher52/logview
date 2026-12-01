@@ -24,7 +24,26 @@ pub struct PresetField {
     /// 可留空(如 adb 的设备序列号:留空 = 默认设备)
     #[serde(default)]
     pub optional: bool,
+    /// 候选值命令:非空时该字段旁出现「选择」按钮(仅本机命令)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggest: Option<SuggestSpec>,
 }
+
+/// 候选值:填写字段时由一条命令列出可选项(如 `adb shell pm list packages`)
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SuggestSpec {
+    /// 取候选的命令模板:与 argv 一样支持 `${key}` 字段替换
+    pub argv: Vec<String>,
+    /// 每行开头要剥掉的字面量(如 `package:`;空则不剥)
+    #[serde(default)]
+    pub strip_prefix: String,
+    /// 允许多选并按通配(`*` / `?`)展开:多个值各自成为独立来源
+    #[serde(default)]
+    pub multi: bool,
+}
+
+/// 多选结果回填到字段时的分隔符(提交时据此判断字段是否被手工改过)
+pub const MULTI_SEP: &str = ", ";
 
 /// 取值命令:执行 `argv`,取 stdout 第一个词替换 `${key}`
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -95,6 +114,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             default: String::new(),
             placeholder: "留空 = 默认设备(多设备时需填写)".into(),
             optional: true,
+            suggest: None,
         }],
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
@@ -120,8 +140,22 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
                 key: "package".into(),
                 label: "包名".into(),
                 default: String::new(),
-                placeholder: "例如 com.example.app".into(),
+                placeholder: "例如 com.example.app,可用 * 通配".into(),
                 optional: false,
+                // 候选来自设备上的已安装包:多选后每个包各自成为独立来源
+                suggest: Some(SuggestSpec {
+                    argv: vec![
+                        "adb".into(),
+                        "-s".into(),
+                        "${serial}".into(),
+                        "shell".into(),
+                        "pm".into(),
+                        "list".into(),
+                        "packages".into(),
+                    ],
+                    strip_prefix: "package:".into(),
+                    multi: true,
+                }),
             },
             PresetField {
                 key: "serial".into(),
@@ -129,6 +163,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
                 default: String::new(),
                 placeholder: "留空 = 默认设备".into(),
                 optional: true,
+                suggest: None,
             },
         ],
         resolve: vec![ResolveSpec {
@@ -168,6 +203,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
                 default: String::new(),
                 placeholder: "例如 ActivityManager".into(),
                 optional: false,
+                suggest: None,
             },
             PresetField {
                 key: "serial".into(),
@@ -175,6 +211,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
                 default: String::new(),
                 placeholder: "留空 = 默认设备".into(),
                 optional: true,
+                suggest: None,
             },
         ],
         resolve: Vec::new(),
@@ -195,6 +232,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             default: String::new(),
             placeholder: "/var/log/app.log".into(),
             optional: false,
+            suggest: None,
         }],
         resolve: Vec::new(),
         level_config_id: None,
@@ -221,6 +259,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             default: String::new(),
             placeholder: "例如 nginx.service".into(),
             optional: false,
+            suggest: None,
         }],
         resolve: Vec::new(),
         level_config_id: None,
@@ -245,6 +284,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             default: String::new(),
             placeholder: "容器名或 ID".into(),
             optional: false,
+            suggest: None,
         }],
         resolve: Vec::new(),
         level_config_id: None,
@@ -269,6 +309,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             default: String::new(),
             placeholder: "pod 名称,可带 -c 容器".into(),
             optional: false,
+            suggest: None,
         }],
         resolve: Vec::new(),
         level_config_id: None,
@@ -337,6 +378,95 @@ pub fn plan(
         resolve,
         raw: false,
     })
+}
+
+/// 展开候选值命令:与预设 argv 同样的字段替换与空值丢弃规则
+pub fn suggest_argv(
+    spec: &SuggestSpec,
+    values: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    let argv = expand_argv(&spec.argv, values);
+    if argv.is_empty() {
+        return Err(i18n::t("error.command.expanded_empty").into());
+    }
+    if let Some(a) = argv.iter().find(|a| a.contains("${")) {
+        return Err(i18n::tf(
+            "error.command.unresolved_placeholder",
+            &[("a", a.to_string())],
+        ));
+    }
+    Ok(argv)
+}
+
+/// 候选命令输出 → 候选列表:剥掉每行开头的固定前缀,去空白、去重、排序
+pub fn parse_candidates(out: &str, strip_prefix: &str) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    for line in out.lines() {
+        let mut s = line.trim();
+        if !strip_prefix.is_empty() {
+            if let Some(rest) = s.strip_prefix(strip_prefix) {
+                s = rest.trim();
+            }
+        }
+        if !s.is_empty() {
+            list.push(s.to_string());
+        }
+    }
+    list.sort();
+    list.dedup();
+    list
+}
+
+/// 是否含通配符(候选面板据此决定是普通过滤还是整批选中)
+pub fn has_glob(s: &str) -> bool {
+    s.contains('*') || s.contains('?')
+}
+
+/// 通配匹配:`*` 任意串、`?` 单个字符,全串匹配,不区分大小写(包名惯例小写)
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ni;
+        } else if let Some(sp) = star {
+            // 回溯到上一个 `*`,让它多喫一个字符
+            pi = sp + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 过滤候选:含 `*` / `?` 时按通配,否则按子串;都不区分大小写
+pub fn filter_candidates<'a>(items: &'a [String], query: &str) -> Vec<&'a String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    if has_glob(q) {
+        items.iter().filter(|s| glob_match(q, s)).collect()
+    } else {
+        let q = q.to_lowercase();
+        items
+            .iter()
+            .filter(|s| s.to_lowercase().contains(&q))
+            .collect()
+    }
 }
 
 /// 把模板里的 `${key}` 替换为字段值(未知占位符原样保留,交给 resolve)
@@ -657,5 +787,92 @@ mod tests {
             "${pid}".to_string(),
         ];
         assert_eq!(display(&argv), "adb logcat --pid …");
+    }
+
+    #[test]
+    fn suggest_expands_without_device_flag_when_empty() {
+        let presets = builtin_presets();
+        let p = find(&presets, "adb-logcat-package").unwrap();
+        let spec = p
+            .fields
+            .iter()
+            .find(|f| f.key == "package")
+            .and_then(|f| f.suggest.as_ref())
+            .expect("包名字段应带候选命令");
+        assert!(spec.multi);
+        assert_eq!(spec.strip_prefix, "package:");
+        assert_eq!(
+            suggest_argv(spec, &values(&[("serial", "")])).unwrap(),
+            vec!["adb", "shell", "pm", "list", "packages"]
+        );
+        assert_eq!(
+            suggest_argv(spec, &values(&[("serial", "emulator-5554")])).unwrap(),
+            vec![
+                "adb",
+                "-s",
+                "emulator-5554",
+                "shell",
+                "pm",
+                "list",
+                "packages"
+            ]
+        );
+    }
+
+    #[test]
+    fn suggest_rejects_unresolved_placeholder() {
+        let spec = SuggestSpec {
+            argv: vec!["echo".into(), "${nope}".into()],
+            strip_prefix: String::new(),
+            multi: false,
+        };
+        let err = suggest_argv(&spec, &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("${nope}"), "{err}");
+    }
+
+    #[test]
+    fn candidates_strip_prefix_and_dedup() {
+        let out = "package:com.b\npackage:com.a\npackage:com.a\n\n  package:com.c  \n";
+        assert_eq!(
+            parse_candidates(out, "package:"),
+            vec!["com.a", "com.b", "com.c"]
+        );
+        // 前缀不匹配时保持原样
+        assert_eq!(
+            parse_candidates("x\napackage:y\n", "package:"),
+            vec!["apackage:y", "x"]
+        );
+        // 不配前缀时只做去空白
+        assert_eq!(parse_candidates(" b \n a\n", ""), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn glob_matching() {
+        assert!(glob_match("com.example.*", "com.example.app"));
+        assert!(!glob_match("com.example.*", "org.example.app"));
+        assert!(glob_match("com.?.app", "com.a.app"));
+        assert!(!glob_match("com.?.app", "com.ab.app"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("com.*.app", "com.example.foo.app"));
+        assert!(glob_match("COM.Example.*", "com.example.app"));
+        // 全串匹配,不是前缀匹配
+        assert!(!glob_match("com.example.app", "com.example.app.extra"));
+        assert!(glob_match("com.example.app", "com.example.app"));
+        assert!(has_glob("a*") && has_glob("a?") && !has_glob("abc"));
+    }
+
+    #[test]
+    fn candidate_filter_uses_glob_when_present() {
+        let items: Vec<String> = ["com.a", "com.b", "org.c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let names = |q: &str| -> Vec<String> {
+            filter_candidates(&items, q).into_iter().cloned().collect()
+        };
+        assert_eq!(names(""), vec!["com.a", "com.b", "org.c"]);
+        assert_eq!(names("COM."), vec!["com.a", "com.b"]);
+        assert_eq!(names("com.*"), vec!["com.a", "com.b"]);
+        assert_eq!(names("org."), vec!["org.c"]);
     }
 }
