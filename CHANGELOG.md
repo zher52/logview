@@ -2,6 +2,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.7.5] - 2026-12-01
+
+### Fixed
+
+- 「检查更新」失败时不再只显示 `HTTP 403`：按响应头 `x-ratelimit-remaining` / `reset` / `retry-after` 与正文措辞区分「GitHub 限流」（提示约多少分钟后重试、可换用手机热点）和「网络或代理拦截」（提示换网络），仍未知的状态码保留原始状态码便于排查。
+
 ## [0.7.4] - 2026-12-01
 
 ### Changed
