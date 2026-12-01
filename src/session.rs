@@ -281,7 +281,59 @@ pub struct SshSession {
     inner: Arc<Shared>,
 }
 
+/// 远端目录项(远程路径浏览用)
+#[derive(Clone, Debug)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// 修改时间(Unix 秒),0 表示服务器未提供
+    pub mtime: i64,
+}
+
 impl SshSession {
+    /// 远端登录用户的家目录(绝对路径)
+    pub fn home_dir(&self) -> Result<String, String> {
+        self.inner.with_sftp(|sftp| {
+            let p = retry("error.sftp.realpath", || sftp.realpath(Path::new(".")))?;
+            Ok(p.to_string_lossy().into_owned())
+        })
+    }
+
+    /// 列出一层目录:目录在前、名称不区分大小写排序。
+    ///
+    /// 符号链接按目标类型判定(仅链接项多一次 `stat`),便于进入 `/var/log` 这类软链目录。
+    pub fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>, String> {
+        self.inner.with_sftp(|sftp| {
+            let items = retry("error.sftp.list", || sftp.readdir(Path::new(path)))?;
+            let mut out: Vec<RemoteEntry> = Vec::with_capacity(items.len());
+            for (p, st) in items {
+                let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                    continue;
+                };
+                let mut is_dir = st.is_dir();
+                if !is_dir && st.file_type().is_symlink() {
+                    // 链接自身不是目录:跟随目标再判定,失败时按普通文件处理
+                    if let Ok(t) = retry("error.sftp.stat", || sftp.stat(&p)) {
+                        is_dir = t.is_dir();
+                    }
+                }
+                out.push(RemoteEntry {
+                    name,
+                    is_dir,
+                    size: st.size.unwrap_or(0),
+                    mtime: st.mtime.map(|m| m as i64).unwrap_or(0),
+                });
+            }
+            out.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            Ok(out)
+        })
+    }
+
     /// 远端文件大小(与 `stat` 一致)
     pub fn stat(&self, path: &str) -> Result<u64, String> {
         self.inner.with_sftp(|sftp| {

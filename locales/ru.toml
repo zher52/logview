@@ -812,3 +812,16 @@
 "presets.level_cfg.desc" = "Включает эту конфигурацию уровней при открытии (например, Android logcat)."
 "presets.level_cfg.none" = "Не задана"
 "presets.err.dupkey" = "Ключ поля повторяется"
+
+# ---- ssh browse ----
+"ssh.browse" = "Обзор"
+"ssh.browse.title" = "Файлы на сервере"
+"ssh.browse.loading" = "Чтение каталога…"
+"ssh.browse.empty" = "Каталог пуст"
+"ssh.browse.parent" = "Родительский каталог"
+"ssh.browse.refresh" = "Обновить"
+"ssh.browse.hint" = "Нажмите каталог, чтобы войти; файл — чтобы взять его путь"
+"ssh.browse.unknown_host" = "Первое подключение к хосту: проверьте отпечаток ключа хоста"
+"error.sftp.realpath" = "Ошибка SFTP realpath: {e}"
+"error.sftp.list" = "Ошибка чтения каталога SFTP: {e}"
+"error.thread_spawn" = "Не удалось запустить фоновый поток"

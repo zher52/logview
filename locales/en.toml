@@ -812,3 +812,16 @@
 "presets.level_cfg.desc" = "Enable this level configuration when the command opens (for example Android logcat)."
 "presets.level_cfg.none" = "None"
 "presets.err.dupkey" = "Duplicate field key"
+
+# ---- ssh browse ----
+"ssh.browse" = "Browse"
+"ssh.browse.title" = "Browse server files"
+"ssh.browse.loading" = "Reading directory…"
+"ssh.browse.empty" = "Empty directory"
+"ssh.browse.parent" = "Parent folder"
+"ssh.browse.refresh" = "Refresh"
+"ssh.browse.hint" = "Click a folder to enter it, click a file to use its path"
+"ssh.browse.unknown_host" = "First connection to this host: verify the host key fingerprint before trusting it"
+"error.sftp.realpath" = "SFTP realpath failed: {e}"
+"error.sftp.list" = "SFTP list failed: {e}"
+"error.thread_spawn" = "Failed to start a background thread"
