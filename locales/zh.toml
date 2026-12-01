@@ -812,3 +812,16 @@
 "presets.level_cfg.desc" = "打开后自动启用该配置的级别规则(例如 Android logcat)。"
 "presets.level_cfg.none" = "不指定"
 "presets.err.dupkey" = "字段 key 重复"
+
+# ---- ssh 浏览 ----
+"ssh.browse" = "浏览"
+"ssh.browse.title" = "浏览服务器文件"
+"ssh.browse.loading" = "正在读取目录…"
+"ssh.browse.empty" = "目录为空"
+"ssh.browse.parent" = "上一级"
+"ssh.browse.refresh" = "刷新"
+"ssh.browse.hint" = "单击目录进入,单击文件选择远程路径"
+"ssh.browse.unknown_host" = "首次连接该主机,请核对主机密钥指纹后再信任"
+"error.sftp.realpath" = "SFTP realpath 失败: {e}"
+"error.sftp.list" = "SFTP 读取目录失败: {e}"
+"error.thread_spawn" = "无法启动后台线程"

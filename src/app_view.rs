@@ -45,6 +45,7 @@ use crate::lines::{LineSplitter, LineStore};
 use crate::links::{self, LinkKind};
 use crate::search::{self, Matcher, SearchState};
 use crate::secrets::{self, Secret};
+use crate::session::RemoteEntry;
 use crate::source::{ExecTarget, SourceParams, SshAuth};
 use crate::store::{self, Recent, Settings};
 use crate::tail;
@@ -1162,16 +1163,59 @@ struct SshForm {
     mode: usize,
     /// 命令模式的预设/字段
     cmd: CmdFields,
+    /// 远程路径浏览器(Some = 正在浏览服务器文件,表单内容保持不动)
+    browse: Option<SshBrowse>,
+}
+
+/// 远程路径浏览:后台线程列举目录,结果经通道回传 UI
+struct SshBrowse {
+    /// 连接目标:打开浏览器时从表单取值,之后不随表单变化
+    host: String,
+    port: u16,
+    user: String,
+    auth: SshAuth,
+    /// 当前目录(绝对路径)
+    dir: String,
+    entries: Vec<RemoteEntry>,
+    /// 在途请求(Some = 正在读取目录)
+    rx: Option<crossbeam_channel::Receiver<BrowseMsg>>,
+    /// 等待用户核对的主机密钥与回传通道
+    prompt: Option<(
+        crate::session::HostKeyInfo,
+        crossbeam_channel::Sender<crate::session::HostKeyDecision>,
+    )>,
+    err: Option<String>,
+}
+
+impl SshBrowse {
+    fn loading(&self) -> bool {
+        self.rx.is_some()
+    }
+}
+
+/// 浏览线程回传的消息
+enum BrowseMsg {
+    /// 未知主机:交给面板内确认(带回落决定的通道)
+    Prompt(
+        crate::session::HostKeyInfo,
+        crossbeam_channel::Sender<crate::session::HostKeyDecision>,
+    ),
+    /// 目录读取成功:解析后的绝对目录 + 条目
+    Listed(String, Vec<RemoteEntry>),
+    Failed(String),
 }
 
 impl SshForm {
     fn new(window: &mut Window, cx: &mut Context<AppView>) -> SshForm {
-        let mut mk = |ph: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-        let host = mk(i18n::t("ssh.host.placeholder"));
-        let port = mk("22");
-        let user = mk(i18n::t("ssh.username"));
-        let password = mk(i18n::t("ssh.password.agent_placeholder"));
-        let path = mk("/var/log/app.log");
+        // 密码默认掩码显示,由输入框右侧的眼睛按钮临时切换明文
+        let mut mk = |ph: &'static str, masked: bool| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(masked))
+        };
+        let host = mk(i18n::t("ssh.host.placeholder"), false);
+        let port = mk("22", false);
+        let user = mk(i18n::t("ssh.username"), false);
+        let password = mk(i18n::t("ssh.password.agent_placeholder"), true);
+        let path = mk("/var/log/app.log", false);
         port.update(cx, |s, cx| s.set_value("22", window, cx));
         SshForm {
             host,
@@ -1185,6 +1229,7 @@ impl SshForm {
             err: None,
             mode: 0,
             cmd: CmdFields::new(window, cx),
+            browse: None,
         }
     }
 }
@@ -1313,15 +1358,18 @@ struct UrlForm {
 
 impl UrlForm {
     fn new(window: &mut Window, cx: &mut Context<AppView>) -> UrlForm {
-        let mut mk = |ph: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        // 凭据类字段默认掩码显示(可点输入框右侧的眼睛按钮临时切换明文)
+        let mut mk = |ph: &'static str, masked: bool| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(masked))
+        };
         UrlForm {
-            url: mk("https://example.com/app.log"),
+            url: mk("https://example.com/app.log", false),
             auth: 0,
-            user: mk(i18n::t("ssh.username")),
-            password: mk(i18n::t("ssh.password")),
-            token: mk("Bearer token"),
-            header_name: mk("X-API-Key"),
-            header_value: mk(i18n::t("http.header.value")),
+            user: mk(i18n::t("ssh.username"), false),
+            password: mk(i18n::t("ssh.password"), true),
+            token: mk("Bearer token", true),
+            header_name: mk("X-API-Key", false),
+            header_value: mk(i18n::t("http.header.value"), true),
             remember: false,
             retry: None,
             err: None,
@@ -1669,6 +1717,20 @@ fn fmt_size(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / (1 << 20) as f64)
     }
+}
+
+/// 远端文件修改时间(Unix 秒 → 本地 `MM-DD HH:MM`,未知时返回空)
+fn fmt_mtime(secs: i64) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// 估算自动换行后的行高(按字符宽度比例折行)
@@ -5276,6 +5338,245 @@ impl AppView {
         }
     }
 
+    // ---- 远程路径浏览 ----
+
+    /// 「浏览」:用表单当前的主机、端口与凭据打开服务器目录面板
+    fn ssh_browse_open(&mut self, cx: &mut Context<Self>) {
+        let (host, port_txt, user, password, path, auth_password) = {
+            let Dialog::Ssh(f) = &self.dialog else {
+                return;
+            };
+            let get = |e: &Entity<InputState>| e.read(cx).value().to_string();
+            (
+                get(&f.host),
+                get(&f.port),
+                get(&f.user),
+                get(&f.password),
+                get(&f.path),
+                f.auth_password,
+            )
+        };
+        let host = host.trim().to_string();
+        let user = user.trim().to_string();
+        if let Some(e) = validate_ssh_conn(&host, &user, &port_txt) {
+            if let Dialog::Ssh(f) = &mut self.dialog {
+                f.err = Some(e);
+            }
+            return;
+        }
+        let port = port_txt.trim().parse().unwrap_or(22);
+        let auth = if auth_password {
+            SshAuth::Password(password)
+        } else {
+            SshAuth::Agent
+        };
+        let dir = browse_start_dir(&path);
+        let Dialog::Ssh(f) = &mut self.dialog else {
+            return;
+        };
+        f.err = None;
+        f.browse = Some(SshBrowse {
+            host,
+            port,
+            user,
+            auth,
+            dir,
+            entries: Vec::new(),
+            rx: None,
+            prompt: None,
+            err: None,
+        });
+        self.ssh_browse_load(cx);
+    }
+
+    /// 在后台线程列举当前目录:认证与主机密钥确认都在面板内部完成
+    fn ssh_browse_load(&mut self, _cx: &mut Context<Self>) {
+        let Dialog::Ssh(f) = &mut self.dialog else {
+            return;
+        };
+        let Some(b) = f.browse.as_mut() else {
+            return;
+        };
+        if b.rx.is_some() || b.prompt.is_some() {
+            return;
+        }
+        b.err = None;
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        b.rx = Some(rx);
+        let target =
+            crate::session::SshTarget::new(b.host.clone(), b.port, b.user.clone(), b.auth.clone());
+        let dir = b.dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ssh-browse".into())
+            .spawn(move || {
+                let mut ask = |info: &crate::session::HostKeyInfo| {
+                    let (dtx, drx) = crossbeam_channel::bounded(1);
+                    if tx.send(BrowseMsg::Prompt(info.clone(), dtx)).is_err() {
+                        return crate::session::HostKeyDecision::Reject;
+                    }
+                    // 面板已关闭或用户久不确认:放弃这次连接,避免线程永久阻塞
+                    match drx.recv_timeout(Duration::from_secs(300)) {
+                        Ok(d) => d,
+                        Err(_) => crate::session::HostKeyDecision::Reject,
+                    }
+                };
+                let res = (|| {
+                    let sess = crate::session::acquire(&target, &mut ask)?;
+                    // 空目录名表示从家目录开始
+                    let dir = if dir.is_empty() {
+                        sess.home_dir()?
+                    } else {
+                        dir
+                    };
+                    let entries = sess.list_dir(&dir)?;
+                    Ok::<_, String>((dir, entries))
+                })();
+                let msg = match res {
+                    Ok((dir, entries)) => BrowseMsg::Listed(dir, entries),
+                    Err(e) => BrowseMsg::Failed(e),
+                };
+                let _ = tx.send(msg);
+            });
+        if spawned.is_err() {
+            if let Dialog::Ssh(f) = &mut self.dialog {
+                if let Some(b) = f.browse.as_mut() {
+                    b.rx = None;
+                    b.err = Some(i18n::t("error.thread_spawn").to_string());
+                }
+            }
+        }
+    }
+
+    /// 切换到指定目录(面包屑点击)
+    fn ssh_browse_jump(&mut self, path: String, cx: &mut Context<Self>) {
+        let Dialog::Ssh(f) = &mut self.dialog else {
+            return;
+        };
+        let Some(b) = f.browse.as_mut() else {
+            return;
+        };
+        if b.rx.is_some() || b.prompt.is_some() {
+            return;
+        }
+        b.dir = path;
+        self.ssh_browse_load(cx);
+    }
+
+    /// 浏览列表点击:目录进入,文件回填远程路径并关闭面板
+    fn ssh_browse_click(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        enum Next {
+            Enter(String),
+            Pick(String),
+            None,
+        }
+        let next = {
+            let Dialog::Ssh(f) = &self.dialog else {
+                return;
+            };
+            let Some(b) = f.browse.as_ref() else {
+                return;
+            };
+            if b.rx.is_some() || b.prompt.is_some() {
+                return;
+            }
+            if idx == 0 {
+                remote_parent(&b.dir).map_or(Next::None, Next::Enter)
+            } else if let Some(e) = b.entries.get(idx - 1) {
+                let full = remote_join(&b.dir, &e.name);
+                if e.is_dir {
+                    Next::Enter(full)
+                } else {
+                    Next::Pick(full)
+                }
+            } else {
+                Next::None
+            }
+        };
+        match next {
+            Next::Enter(dir) => {
+                if let Dialog::Ssh(f) = &mut self.dialog {
+                    if let Some(b) = f.browse.as_mut() {
+                        b.dir = dir;
+                    }
+                }
+                self.ssh_browse_load(cx);
+            }
+            Next::Pick(full) => {
+                if let Dialog::Ssh(f) = &mut self.dialog {
+                    f.path.update(cx, |s, cx| s.set_value(full, window, cx));
+                    f.browse = None;
+                    f.err = None;
+                }
+            }
+            Next::None => {}
+        }
+    }
+
+    fn ssh_browse_refresh(&mut self, cx: &mut Context<Self>) {
+        self.ssh_browse_load(cx);
+    }
+
+    fn ssh_browse_close(&mut self) {
+        if let Dialog::Ssh(f) = &mut self.dialog {
+            f.browse = None;
+        }
+    }
+
+    /// 面板内确认未知主机密钥
+    fn ssh_browse_respond(&mut self, accept: bool, remember: bool) {
+        let decision = if accept {
+            crate::session::HostKeyDecision::Accept { remember }
+        } else {
+            crate::session::HostKeyDecision::Reject
+        };
+        let Dialog::Ssh(f) = &mut self.dialog else {
+            return;
+        };
+        let Some(b) = f.browse.as_mut() else {
+            return;
+        };
+        if let Some((_, tx)) = b.prompt.take() {
+            let _ = tx.send(decision);
+        }
+    }
+
+    /// 取回浏览线程结果(每帧调用,不阻塞 UI)
+    fn drain_ssh_browse(&mut self) {
+        let Dialog::Ssh(f) = &mut self.dialog else {
+            return;
+        };
+        let Some(b) = f.browse.as_mut() else {
+            return;
+        };
+        let Some(rx) = b.rx.take() else {
+            return;
+        };
+        let mut done = false;
+        loop {
+            match rx.try_recv() {
+                Ok(BrowseMsg::Prompt(info, dtx)) => b.prompt = Some((info, dtx)),
+                Ok(BrowseMsg::Listed(dir, entries)) => {
+                    b.dir = dir;
+                    b.entries = entries;
+                    b.err = None;
+                    done = true;
+                }
+                Ok(BrowseMsg::Failed(e)) => {
+                    b.err = Some(e);
+                    done = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done {
+            b.rx = Some(rx);
+        }
+    }
+
     /// 从服务器联想列表选中一项:回填主机/端口/用户名(远程路径保持用户当前输入)
     fn ssh_pick_server(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, host, port, user)) = self.saved_ssh_servers().get(idx).cloned() else {
@@ -6513,6 +6814,10 @@ impl AppView {
         let Dialog::Ssh(f) = &self.dialog else {
             return div().into_any_element();
         };
+        // 浏览服务器文件是 SSH 弹窗的子面板:表单状态保留,关闭后原样回到表单
+        if let Some(b) = &f.browse {
+            return self.render_ssh_browse(b, pal, ui_font, cx);
+        }
         let auth_password = f.auth_password;
         let remember = f.remember;
         let mode = f.mode;
@@ -6602,6 +6907,7 @@ impl AppView {
             .children(server_rows);
 
         let mut rows: Vec<AnyElement> = Vec::new();
+        // 第一行:服务器 + 端口(端口是服务器的属性,同一行更紧凑)
         rows.push(
             div()
                 .flex()
@@ -6609,43 +6915,90 @@ impl AppView {
                 .gap(px(8.0))
                 .child(label(i18n::t("source.server"), pal))
                 .child(div().flex_1().child(Input::new(&host_e).small()))
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .text_right()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(pal.text2))
+                        .child(i18n::t("ssh.port")),
+                )
+                .child(div().w(px(90.0)).child(Input::new(&port_e).small()))
                 .into_any_element(),
         );
         if show_servers {
             rows.push(server_list.into_any_element());
         }
+        // 用户名
         rows.push(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(label(i18n::t("ssh.port"), pal))
-                .child(div().w(px(90.0)).child(Input::new(&port_e).small()))
-                .child(div().w(px(10.0)))
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .text_right()
-                        .text_size(px(theme::scaled(12.0)))
-                        .text_color(theme::hex(pal.text2))
-                        .child(i18n::t("ssh.username")),
-                )
+                .child(label(i18n::t("ssh.username"), pal))
                 .child(div().flex_1().child(Input::new(&user_e).small()))
                 .into_any_element(),
         );
+        // 认证方式
         rows.push(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(label(i18n::t("ssh.password"), pal))
+                .child(label(i18n::t("http.auth"), pal))
+                .child(segmented(
+                    cx,
+                    "ssh-auth",
+                    &[i18n::t("ssh.password"), "Agent"],
+                    if auth_password { 0 } else { 1 },
+                    pal,
+                    |v, i| v.ssh_set_auth(i == 0),
+                ))
+                .into_any_element(),
+        );
+        // 密码:仅在密码认证时出现(Agent 认证不需要)
+        if auth_password {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(label(i18n::t("ssh.password"), pal))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&pass_e)
+                                .small()
+                                .content_type(InputContentType::Password)
+                                .mask_toggle(),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // 记住连接
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(88.0)).flex_shrink_0())
                 .child(
-                    div().flex_1().child(
-                        Input::new(&pass_e)
-                            .small()
-                            .content_type(InputContentType::Password)
-                            .mask_toggle(),
-                    ),
+                    switch_el("ssh-remember", remember, pal)
+                        .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_toggle_remember())),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(if secrets::available() {
+                            theme::hex(pal.text2)
+                        } else {
+                            theme::hex(pal.warning)
+                        })
+                        .child(if secrets::available() {
+                            i18n::t("ssh.remember.keychain")
+                        } else {
+                            i18n::t("ssh.remember.memory")
+                        }),
                 )
                 .into_any_element(),
         );
@@ -6673,6 +7026,15 @@ impl AppView {
                     .gap(px(8.0))
                     .child(label(i18n::t("ssh.remote_path"), pal))
                     .child(div().flex_1().child(Input::new(&path_e).small()))
+                    .child(
+                        host_btn(
+                            SharedString::from("ssh-browse"),
+                            i18n::t("ssh.browse"),
+                            false,
+                            pal,
+                        )
+                        .on_click(cx.listener(|v, _e, _w, cx| v.ssh_browse_open(cx))),
+                    )
                     .into_any_element(),
             );
         } else {
@@ -6687,48 +7049,6 @@ impl AppView {
                 |v| v.ssh_cmd_toggle_restart(),
             ));
         }
-        rows.push(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(label(i18n::t("http.auth"), pal))
-                .child(segmented(
-                    cx,
-                    "ssh-auth",
-                    &[i18n::t("ssh.password"), "Agent"],
-                    if auth_password { 0 } else { 1 },
-                    pal,
-                    |v, i| v.ssh_set_auth(i == 0),
-                ))
-                .into_any_element(),
-        );
-        rows.push(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().w(px(88.0)).flex_shrink_0())
-                .child(
-                    switch_el("ssh-remember", remember, pal)
-                        .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_toggle_remember())),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::scaled(12.0)))
-                        .text_color(if secrets::available() {
-                            theme::hex(pal.text2)
-                        } else {
-                            theme::hex(pal.warning)
-                        })
-                        .child(if secrets::available() {
-                            i18n::t("ssh.remember.keychain")
-                        } else {
-                            i18n::t("ssh.remember.memory")
-                        }),
-                )
-                .into_any_element(),
-        );
         if let Some(e) = err {
             rows.push(
                 div()
@@ -6778,6 +7098,359 @@ impl AppView {
                 .on_click(cx.listener(|v, _e, _w, cx| v.ssh_submit(cx))),
             );
         dlg_shell("dlg-ssh", header, body, footer, pal, ui_font)
+    }
+
+    /// 远程路径浏览面板:SSH 弹窗的子页(表单状态保留)
+    ///
+    /// 列表只展示一层目录,点击目录进入(面包屑可回退),点击文件回填远程路径;未知主机在面板内核对指纹。
+    fn render_ssh_browse(
+        &self,
+        b: &SshBrowse,
+        pal: &'static Palette,
+        ui_font: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Dialog::Ssh(f) = &self.dialog else {
+            return div().into_any_element();
+        };
+        let cur_path = f.path.read(cx).value().to_string();
+        let loading = b.loading();
+        let err = b.err.clone().map(|e| i18n::td(&e));
+        let header = dlg_header(
+            i18n::t("ssh.browse.title"),
+            pal,
+            cx.listener(|v, _e, _w, _cx| v.ssh_browse_close()),
+        );
+
+        // 首次连接:在面板内核对主机密钥,不挡住已填好的表单
+        if let Some((info, _)) = &b.prompt {
+            let addr = format!("{}:{}", info.host, info.port);
+            let algo = info.algo.clone();
+            let fp = info.fingerprint.clone();
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .px(px(16.0))
+                .py(px(14.0))
+                .child(
+                    div()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(pal.text2))
+                        .child(i18n::t("ssh.browse.unknown_host")),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::scaled(12.5)))
+                        .text_color(theme::hex(pal.text1))
+                        .child(addr),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(algo),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono_family())
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(pal.text1))
+                        .child(fp),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::t("ssh.host_key.warning")),
+                );
+            let footer = div()
+                .flex()
+                .justify_end()
+                .gap(px(8.0))
+                .px(px(16.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(theme::hex(pal.split))
+                .child(
+                    dlg_btn("ssh-browse-reject", i18n::t("common.cancel"), false, pal)
+                        .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_browse_respond(false, false))),
+                )
+                .child(
+                    dlg_btn("ssh-browse-once", i18n::t("ssh.trust.once"), false, pal)
+                        .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_browse_respond(true, false))),
+                )
+                .child(
+                    dlg_btn(
+                        "ssh-browse-remember",
+                        i18n::t("ssh.trust.remember"),
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_browse_respond(true, true))),
+                );
+            return dlg_shell_w(
+                "dlg-ssh-browse-key",
+                600.0,
+                header,
+                body,
+                footer,
+                pal,
+                ui_font,
+            );
+        }
+
+        let conn = format!("{}@{}:{}", b.user, b.host, b.port);
+        // 面包屑:每一段都是可点击的绝对路径
+        let mut segs: Vec<(String, String)> = Vec::new();
+        let mut acc = String::new();
+        for part in b.dir.split('/').filter(|s| !s.is_empty()) {
+            acc.push('/');
+            acc.push_str(part);
+            segs.push((part.to_string(), acc.clone()));
+        }
+        let mut crumbs = div()
+            .id("ssh-browse-crumbs")
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("ssh-browse-root")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .font_family(theme::mono_family())
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text2))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child("/")
+                    .on_click(cx.listener(|v, _e, _w, cx| v.ssh_browse_jump("/".to_string(), cx))),
+            );
+        let n_segs = segs.len();
+        for (i, (name, full)) in segs.into_iter().enumerate() {
+            let last = i + 1 == n_segs;
+            let target = full.clone();
+            crumbs = crumbs.child(
+                div()
+                    .id(SharedString::from(format!("ssh-browse-crumb-{i}")))
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .font_family(theme::mono_family())
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(if last { pal.text1 } else { pal.text2 }))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child(name)
+                    .on_click(
+                        cx.listener(move |v, _e, _w, cx| v.ssh_browse_jump(target.clone(), cx)),
+                    ),
+            );
+            if !last {
+                crumbs = crumbs.child(
+                    div()
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(pal.text3))
+                        .child("/"),
+                );
+            }
+        }
+
+        // 目录条目:第 0 项恒为「..」,便于逐层回退
+        let mut items: Vec<AnyElement> = Vec::new();
+        if remote_parent(&b.dir).is_some() {
+            items.push(
+                div()
+                    .id("ssh-browse-up")
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child(
+                        svg()
+                            .path("icons/folder.svg")
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .text_color(theme::hex(pal.text3)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text2))
+                            .child(i18n::t("ssh.browse.parent")),
+                    )
+                    .on_click(cx.listener(|v, _e, w, cx| v.ssh_browse_click(0, w, cx)))
+                    .into_any_element(),
+            );
+        }
+        for (i, e) in b.entries.iter().enumerate() {
+            let full = remote_join(&b.dir, &e.name);
+            let selected = !e.is_dir && full == cur_path;
+            let is_dir = e.is_dir;
+            let size = if is_dir {
+                String::new()
+            } else {
+                fmt_size(e.size)
+            };
+            let when = if is_dir {
+                String::new()
+            } else {
+                fmt_mtime(e.mtime)
+            };
+            let mut row = div()
+                .id(SharedString::from(format!("ssh-browse-e{i}")))
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(4.0));
+            if selected {
+                row = row.bg(theme::hex(pal.bg_selected));
+            }
+            items.push(
+                row.hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child(
+                        svg()
+                            .path(if is_dir {
+                                "icons/folder.svg"
+                            } else {
+                                "icons/file-doc.svg"
+                            })
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .text_color(theme::hex(if is_dir { pal.primary } else { pal.text3 })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text1))
+                            .child(e.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(84.0))
+                            .text_right()
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(when),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(64.0))
+                            .text_right()
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(size),
+                    )
+                    .on_click(cx.listener(move |v, _e, w, cx| v.ssh_browse_click(i + 1, w, cx)))
+                    .into_any_element(),
+            );
+        }
+        if items.is_empty() && !loading {
+            items.push(
+                div()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("ssh.browse.empty"))
+                    .into_any_element(),
+            );
+        }
+        let list = div()
+            .id("ssh-browse-list")
+            .h(px(300.0))
+            .overflow_y_scroll()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme::hex(pal.border))
+            .p(px(4.0))
+            .children(items);
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font_family(theme::mono_family())
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(conn),
+                    )
+                    .child(
+                        host_btn(
+                            SharedString::from("ssh-browse-refresh"),
+                            i18n::t("ssh.browse.refresh"),
+                            false,
+                            pal,
+                        )
+                        .on_click(cx.listener(|v, _e, _w, cx| v.ssh_browse_refresh(cx))),
+                    ),
+            )
+            .child(crumbs)
+            .child(list);
+        if loading {
+            body = body.child(
+                div()
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("ssh.browse.loading")),
+            );
+        }
+        if let Some(e) = err {
+            body = body.child(
+                div()
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.error))
+                    .child(e),
+            );
+        }
+        body = body.child(
+            div()
+                .text_size(px(theme::scaled(11.5)))
+                .text_color(theme::hex(pal.text3))
+                .child(i18n::t("ssh.browse.hint")),
+        );
+
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("ssh-browse-cancel", i18n::t("common.cancel"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_browse_close())),
+            );
+        dlg_shell_w("dlg-ssh-browse", 720.0, header, body, footer, pal, ui_font)
     }
 
     /// 本机命令弹窗
@@ -10706,6 +11379,8 @@ impl AppView {
     fn poll(&mut self) {
         // 版本检查结果:由独立线程取回,这里只做无阻塞读取
         self.drain_update();
+        // 远程路径浏览:取回后台列举结果
+        self.drain_ssh_browse();
         // 短提示到期即清除(渲染侧用同一截止时间判断是否展示)
         if self
             .toast
@@ -13753,6 +14428,47 @@ fn http_auth_label(k: crate::source::HttpAuthKind) -> &'static str {
 }
 
 /// SSH 表单校验:主机/用户名、远程路径、端口依次校验,返回第一条错误
+/// 远程路径浏览的起点:输入以 `/` 结尾视为目录本身,否则取其所在目录
+fn browse_start_dir(path: &str) -> String {
+    let p = path.trim();
+    if p.is_empty() {
+        // 空路径:从家目录开始
+        return String::new();
+    }
+    if p.ends_with('/') {
+        return p.to_string();
+    }
+    match p.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => p[..i].to_string(),
+        None => String::new(),
+    }
+}
+
+/// 拼接远端路径:空目录名返回相对名,根目录不出现 `//`
+fn remote_join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_string();
+    }
+    if dir == "/" {
+        return format!("/{name}");
+    }
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+/// 远端路径的上一级;根目录与空路径没有上一级
+fn remote_parent(dir: &str) -> Option<String> {
+    let d = dir.trim_end_matches('/');
+    if d.is_empty() {
+        return None;
+    }
+    match d.rfind('/') {
+        Some(0) => Some("/".to_string()),
+        Some(i) => Some(d[..i].to_string()),
+        None => None,
+    }
+}
+
 fn validate_ssh(host: &str, user: &str, path: &str, port_txt: &str) -> Option<String> {
     if host.trim().is_empty() || user.trim().is_empty() {
         return Some(i18n::t("validation.host_user_required").to_string());
@@ -14404,6 +15120,19 @@ fn dlg_shell(
     pal: &'static Palette,
     font: SharedString,
 ) -> AnyElement {
+    dlg_shell_w(id, 640.0, header, body, footer, pal, font)
+}
+
+/// 同 [`dlg_shell`],可指定面板宽度(内容较宽的列表/浏览面板用)
+fn dlg_shell_w(
+    id: &'static str,
+    width: f32,
+    header: impl IntoElement,
+    body: impl IntoElement,
+    footer: impl IntoElement,
+    pal: &'static Palette,
+    font: SharedString,
+) -> AnyElement {
     div()
         .id("dlg-overlay")
         .absolute()
@@ -14418,7 +15147,7 @@ fn dlg_shell(
         .child(
             div()
                 .id(id)
-                .w(px(640.0))
+                .w(px(width))
                 .flex()
                 .flex_col()
                 .bg(theme::hex(pal.bg_elevated))
@@ -14656,10 +15385,10 @@ fn toolbar_icon_btn(
 #[cfg(test)]
 mod tests {
     use super::{
-        ansi_row_highlights, bottom_distance, build_rows, elide_path, http_auth_label,
-        is_auth_error, looks_rate_limited, merge_row_highlights, pick_chip_style, retry_minutes,
-        update_failure_text, validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark,
-        Row,
+        ansi_row_highlights, bottom_distance, browse_start_dir, build_rows, elide_path,
+        http_auth_label, is_auth_error, looks_rate_limited, merge_row_highlights, pick_chip_style,
+        remote_join, remote_parent, retry_minutes, update_failure_text, validate_ssh,
+        validate_url_addr, version_newer, ChipStyle, FoldMark, Row,
     };
     use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};
     use crate::i18n;
@@ -14693,6 +15422,29 @@ mod tests {
             std::sync::Arc::ptr_eq(&a.engine, &b.engine),
             "级别引擎应共享"
         );
+    }
+
+    #[test]
+    fn browse_start_dir_uses_parent_for_files() {
+        // 目录(以 / 结尾)直接进入;文件路径取所在目录;空路径从家目录开始
+        assert_eq!(browse_start_dir("/var/log/"), "/var/log/");
+        assert_eq!(browse_start_dir(" /var/log/app.log "), "/var/log");
+        assert_eq!(browse_start_dir("/app.log"), "/");
+        assert_eq!(browse_start_dir(""), "");
+        assert_eq!(browse_start_dir("app.log"), "");
+    }
+
+    #[test]
+    fn remote_path_join_and_parent() {
+        assert_eq!(remote_join("", "app.log"), "app.log");
+        assert_eq!(remote_join("/", "var"), "/var");
+        assert_eq!(remote_join("/var/log/", "syslog"), "/var/log/syslog");
+        assert_eq!(remote_parent("/var/log"), Some("/var".to_string()));
+        assert_eq!(remote_parent("/var/"), Some("/".to_string()));
+        assert_eq!(remote_parent("/"), None);
+        assert_eq!(remote_parent(""), None);
+        // 浮层列表里的每一行都能拼出绝对路径
+        assert_eq!(remote_join("/", "etc"), "/etc");
     }
 
     #[test]

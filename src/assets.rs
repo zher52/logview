@@ -126,6 +126,15 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/github.svg",
         include_bytes!("../assets/icons/github.svg"),
     ),
+    // SSH 远程路径浏览器:目录 / 文件
+    (
+        "icons/folder.svg",
+        include_bytes!("../assets/icons/folder.svg"),
+    ),
+    (
+        "icons/file-doc.svg",
+        include_bytes!("../assets/icons/file-doc.svg"),
+    ),
 ];
 
 pub struct AppAssets;
