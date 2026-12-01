@@ -819,7 +819,9 @@ fn spawn_local(argv: Vec<String>) -> Result<Opened, String> {
 }
 
 /// 执行一条短命令并返回 stdout(用于 adb pidof 之类的取值)
-fn capture_local(argv: &[String]) -> Result<String, String> {
+///
+/// 也供命令表单的候选值面板复用(如 `pm list packages`)。
+pub(crate) fn capture_local(argv: &[String]) -> Result<String, String> {
     let prog = argv
         .first()
         .filter(|s| !s.trim().is_empty())

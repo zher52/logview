@@ -1234,6 +1234,27 @@ impl SshForm {
     }
 }
 
+/// 候选值面板最多一次选多少个来源(再多就要求用户缩小通配范围)
+const SUGGEST_MAX: usize = 8;
+
+/// 候选值面板:字段旁就地展开的列表(不叠第二层弹窗)
+#[derive(Clone)]
+struct SuggestPanel {
+    /// 归属字段的 key
+    key: String,
+    /// 过滤/通配输入,变化即过滤
+    query: Entity<InputState>,
+    /// 已取回的候选(剥前缀、去重、排序)
+    options: Vec<String>,
+    /// 已勾选的候选(多选)
+    picked: Vec<String>,
+    /// 是否允许多选并按通配展开
+    multi: bool,
+    loading: bool,
+    err: Option<String>,
+    rx: Option<crossbeam_channel::Receiver<Result<Vec<String>, String>>>,
+}
+
 /// 命令表单的字段部分(本机命令弹窗与 SSH 命令模式共用)
 #[derive(Clone)]
 struct CmdFields {
@@ -1245,6 +1266,10 @@ struct CmdFields {
     text: Entity<InputState>,
     /// 退出后自动重试
     restart: bool,
+    /// 候选值面板(临时 UI)
+    suggest: Option<SuggestPanel>,
+    /// 已应用的多选:(字段 key, 值);提交时展开为多个来源
+    picked: (String, Vec<String>),
 }
 
 impl CmdFields {
@@ -1254,7 +1279,15 @@ impl CmdFields {
             inputs: Vec::new(),
             text: cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("command.example"))),
             restart: false,
+            suggest: None,
+            picked: (String::new(), Vec::new()),
         }
+    }
+
+    /// 切换预设/关闭面板时清掉候选状态
+    fn reset_suggest(&mut self) {
+        self.suggest = None;
+        self.picked = (String::new(), Vec::new());
     }
 }
 
@@ -1499,6 +1532,12 @@ struct PresetFieldEdit {
     default: Entity<InputState>,
     placeholder: Entity<InputState>,
     optional: bool,
+    /// 候选值命令(一行一个参数;空 = 不提供候选列表)
+    suggest_argv: Entity<TextareaState>,
+    /// 候选值的每行前缀(如 `package:`)
+    strip_prefix: Entity<InputState>,
+    /// 是否允许多选并按通配展开
+    multi: bool,
 }
 
 /// 预设「取值命令」的一行编辑控件
@@ -2253,7 +2292,7 @@ impl AppView {
                 if let Some(msg) = self.fill_from_keyring(&mut params) {
                     self.cred_notice = Some(msg);
                 }
-                self.add_timeline_member(ti, params.clone());
+                self.add_timeline_member(ti, params.clone(), None);
                 self.record_recent_opt(params, remember);
                 self.dialog = Dialog::None;
             }
@@ -2310,7 +2349,9 @@ impl AppView {
     }
 
     /// 给时间线标签追加一个来源(同一来源可以加多次:例如两台机器上的同名日志)
-    fn add_timeline_member(&mut self, ti: usize, params: SourceParams) {
+    ///
+    /// `label` 覆盖来源条上的名称(多包 logcat 用「预设名 · 包名」区分,其余为 `None`)。
+    fn add_timeline_member(&mut self, ti: usize, params: SourceParams, label: Option<String>) {
         let Some(tab) = self.tabs.get_mut(ti) else {
             return;
         };
@@ -2329,7 +2370,7 @@ impl AppView {
         let offset = crate::timestamps::local_offset_secs();
         let member = TlSrc {
             id: self.next_tab_id,
-            label: params.label(),
+            label: label.unwrap_or_else(|| params.label()),
             params: params.clone(),
             enabled: true,
             cmd_tx,
@@ -2660,7 +2701,7 @@ impl AppView {
                                     .iter()
                                     .position(|t| t.id == id && t.timeline.is_some())
                             }) {
-                                Some(ti) => v.add_timeline_member(ti, params),
+                                Some(ti) => v.add_timeline_member(ti, params, None),
                                 None => v.open_source(params, false),
                             }
                         }
@@ -2814,7 +2855,7 @@ impl AppView {
             };
             match tl.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
                 Some(ti) if crate::code::lang_for_path(&s).is_none() => {
-                    self.add_timeline_member(ti, SourceParams::Local { path: s });
+                    self.add_timeline_member(ti, SourceParams::Local { path: s }, None);
                 }
                 _ => self.open_local(s),
             }
@@ -4620,6 +4661,7 @@ impl AppView {
         if let Dialog::Cmd(f) = &mut self.dialog {
             f.fields.preset = i;
             f.fields.inputs = build_preset_inputs(&presets, true, i, window, cx);
+            f.fields.reset_suggest();
             f.err = None;
         }
     }
@@ -4630,30 +4672,331 @@ impl AppView {
         }
     }
 
-    /// 提交本机命令:与打开文件一致,优先占用当前空白标签页
-    fn cmd_submit(&mut self, cx: &mut Context<Self>) {
-        let res = {
-            let Dialog::Cmd(f) = &self.dialog else {
-                return;
-            };
-            command_params(
-                &f.fields,
-                &self.settings.command_presets,
-                true,
-                ExecTarget::Local,
-                cx,
-            )
+    /// 当前命令表单(本机弹窗或 SSH 命令模式)的字段状态
+    fn cmd_fields_state(&self) -> Option<&CmdFields> {
+        match &self.dialog {
+            Dialog::Cmd(f) => Some(&f.fields),
+            Dialog::Ssh(f) => Some(&f.cmd),
+            _ => None,
+        }
+    }
+
+    fn cmd_fields_state_mut(&mut self) -> Option<&mut CmdFields> {
+        match &mut self.dialog {
+            Dialog::Cmd(f) => Some(&mut f.fields),
+            Dialog::Ssh(f) => Some(&mut f.cmd),
+            _ => None,
+        }
+    }
+
+    fn cmd_set_err(&mut self, e: String) {
+        match &mut self.dialog {
+            Dialog::Cmd(f) => f.err = Some(e),
+            Dialog::Ssh(f) => f.err = Some(e),
+            _ => {}
+        }
+    }
+
+    /// 打开候选值面板:候选命令在后台执行,结果经 channel 回到 `drain_suggest`
+    fn suggest_open(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        // 候选命令固定在本机执行(如 adb),SSH 命令模式不提供入口
+        if !matches!(self.dialog, Dialog::Cmd(_)) {
+            return;
+        }
+        let presets = self.settings.command_presets.clone();
+        let Some(fields) = self.cmd_fields_state() else {
+            return;
         };
-        let params = match res {
-            Ok(p) => p,
+        let mut values = BTreeMap::new();
+        for (f, e) in &fields.inputs {
+            values.insert(f.key.clone(), e.read(cx).value().to_string());
+        }
+        let list = command::presets_for(&presets, true);
+        let Some(p) = fields.preset.checked_sub(1).and_then(|i| list.get(i)) else {
+            return;
+        };
+        let Some(spec) = p
+            .fields
+            .iter()
+            .find(|f| f.key == key)
+            .and_then(|f| f.suggest.clone())
+        else {
+            return;
+        };
+        let argv = match command::suggest_argv(&spec, &values) {
+            Ok(a) => a,
             Err(e) => {
-                if let Dialog::Cmd(f) = &mut self.dialog {
-                    f.err = Some(e);
-                }
+                self.cmd_set_err(e);
                 return;
             }
         };
-        self.open_or_append(params, false);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let strip = spec.strip_prefix.clone();
+        let spawned = std::thread::Builder::new()
+            .name("logview-suggest".into())
+            .spawn(move || {
+                let out = crate::source::capture_local(&argv);
+                let _ = tx.send(out.map(|s| command::parse_candidates(&s, &strip)));
+            });
+        let (rx, err) = match spawned {
+            Ok(_) => (Some(rx), None),
+            Err(_) => (None, Some(i18n::t("error.thread_spawn").to_string())),
+        };
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("suggest.filter")));
+        query.update(cx, |s, cx| s.focus(window, cx));
+        let panel = SuggestPanel {
+            key,
+            query,
+            options: Vec::new(),
+            picked: Vec::new(),
+            multi: spec.multi,
+            loading: err.is_none(),
+            err,
+            rx,
+        };
+        if let Some(fields) = self.cmd_fields_state_mut() {
+            fields.suggest = Some(panel);
+        }
+        cx.notify();
+    }
+
+    /// 取回候选命令结果(poll 里无阻塞读取)
+    fn drain_suggest(&mut self) {
+        let Some(fields) = self.cmd_fields_state_mut() else {
+            return;
+        };
+        let Some(panel) = fields.suggest.as_mut() else {
+            return;
+        };
+        let Some(rx) = panel.rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(options)) => {
+                panel.options = options;
+                panel.err = None;
+                panel.loading = false;
+            }
+            Ok(Err(e)) => {
+                panel.err = Some(e);
+                panel.loading = false;
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                panel.rx = Some(rx);
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                panel.err = Some(i18n::t("suggest.error").to_string());
+                panel.loading = false;
+            }
+        }
+    }
+
+    /// 点选候选:多选切换勾选,单选直接回填并收起面板
+    fn suggest_pick(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = self.cmd_fields_state_mut() else {
+            return;
+        };
+        let (multi, key) = match fields.suggest.as_ref() {
+            Some(p) => (p.multi, p.key.clone()),
+            None => return,
+        };
+        if multi {
+            if let Some(panel) = fields.suggest.as_mut() {
+                if let Some(i) = panel.picked.iter().position(|s| s == &name) {
+                    panel.picked.remove(i);
+                } else {
+                    panel.picked.push(name);
+                }
+            }
+            return;
+        }
+        if let Some((_, e)) = fields.inputs.iter().find(|(f, _)| f.key == key) {
+            e.update(cx, |s, cx| s.set_value(name, window, cx));
+        }
+        fields.picked = (String::new(), Vec::new());
+        fields.suggest = None;
+    }
+
+    /// 用过滤框里的通配一次性选中所有匹配(超过上限则要求缩小范围)
+    fn suggest_match(&mut self, cx: &mut Context<Self>) {
+        let Some(fields) = self.cmd_fields_state_mut() else {
+            return;
+        };
+        let Some(panel) = fields.suggest.as_mut() else {
+            return;
+        };
+        let q = panel.query.read(cx).value().to_string();
+        if !command::has_glob(&q) {
+            return;
+        }
+        let hits: Vec<String> = command::filter_candidates(&panel.options, &q)
+            .into_iter()
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            panel.err = Some(i18n::t("suggest.empty").to_string());
+            return;
+        }
+        if hits.len() > SUGGEST_MAX {
+            panel.err = Some(i18n::tf(
+                "suggest.too_many",
+                &[
+                    ("n", hits.len().to_string()),
+                    ("max", SUGGEST_MAX.to_string()),
+                ],
+            ));
+            return;
+        }
+        panel.err = None;
+        panel.picked = hits;
+        cx.notify();
+    }
+
+    /// 应用多选:回填字段文本,并记下提交时展开用的值
+    fn suggest_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = self.cmd_fields_state_mut() else {
+            return;
+        };
+        let Some(panel) = fields.suggest.as_ref() else {
+            return;
+        };
+        if panel.picked.is_empty() {
+            return;
+        }
+        let key = panel.key.clone();
+        let picked = panel.picked.clone();
+        let text = if picked.len() == 1 {
+            picked[0].clone()
+        } else {
+            picked.join(command::MULTI_SEP)
+        };
+        if let Some((_, e)) = fields.inputs.iter().find(|(f, _)| f.key == key) {
+            e.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+        fields.picked = (key, picked);
+        fields.suggest = None;
+        cx.notify();
+    }
+
+    fn suggest_close(&mut self) {
+        if let Some(fields) = self.cmd_fields_state_mut() {
+            fields.suggest = None;
+        }
+    }
+
+    /// 命令表单 → 一个或多个来源:多选候选(每个值一个来源)时展开
+    fn cmd_items(
+        &self,
+        fields: &CmdFields,
+        local: bool,
+        target: ExecTarget,
+        cx: &Context<Self>,
+    ) -> Result<Vec<(SourceParams, String)>, String> {
+        let presets = &self.settings.command_presets;
+        // 已应用的多选:字段文本仍是当时的拼接结果才认(用户改过就按单值处理)
+        let (key, names) = &fields.picked;
+        if names.len() >= 2 && !key.is_empty() {
+            if let Some((_, e)) = fields.inputs.iter().find(|(f, _)| f.key == *key) {
+                let text = e.read(cx).value().to_string();
+                if text.trim() == names.join(command::MULTI_SEP) {
+                    let list = command::presets_for(presets, local);
+                    let p = fields
+                        .preset
+                        .checked_sub(1)
+                        .and_then(|i| list.get(i))
+                        .ok_or_else(|| i18n::t("error.command.preset_missing").to_string())?;
+                    let mut out = Vec::with_capacity(names.len());
+                    for name in names {
+                        let mut values = BTreeMap::new();
+                        for (f, e) in &fields.inputs {
+                            values.insert(f.key.clone(), e.read(cx).value().to_string());
+                        }
+                        values.insert(key.clone(), name.clone());
+                        let plan = command::plan(p, &values)?;
+                        out.push((
+                            SourceParams::Command {
+                                target: target.clone(),
+                                argv: plan.argv,
+                                preset: Some(p.id.clone()),
+                                values,
+                                restart: fields.restart,
+                                raw: false,
+                            },
+                            format!("{} · {}", i18n::td(&p.name), name),
+                        ));
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        // 含通配但还没在面板里「匹配」过:不猜,让用户先选
+        if let Some((_, e)) = fields
+            .inputs
+            .iter()
+            .find(|(f, _)| f.suggest.as_ref().is_some_and(|s| s.multi))
+        {
+            if command::has_glob(&e.read(cx).value()) {
+                return Err(i18n::t("suggest.need_match").to_string());
+            }
+        }
+        Ok(vec![(
+            command_params(fields, presets, local, target, cx)?,
+            String::new(),
+        )])
+    }
+
+    /// 打开一组来源:单个走原有路径;多个(如多包 logcat)合并到一个时间线
+    fn open_sources(
+        &mut self,
+        mut items: Vec<(SourceParams, String)>,
+        remember: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if items.len() == 1 {
+            let (params, _) = items.remove(0);
+            self.open_or_append(params, remember);
+            return;
+        }
+        let ti = if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.timeline.is_some())
+        {
+            self.active
+        } else {
+            self.add_timeline_tab(window, cx);
+            self.active
+        };
+        for (params, label) in items {
+            self.add_timeline_member(ti, params, Some(label));
+        }
+        self.dialog = Dialog::None;
+        cx.notify();
+    }
+
+    /// 提交本机命令:与打开文件一致,优先占用当前空白标签页
+    ///
+    /// 包名多选(每个值一个来源)时合并成一个时间线,而不是各自新开标签。
+    fn cmd_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = {
+            let Dialog::Cmd(f) = &self.dialog else {
+                return;
+            };
+            match self.cmd_items(&f.fields, true, ExecTarget::Local, cx) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Dialog::Cmd(f) = &mut self.dialog {
+                        f.err = Some(e);
+                    }
+                    return;
+                }
+            }
+        };
+        self.open_sources(items, false, window, cx);
     }
 
     /// 打开一个源:欢迎页与时间线页把源放到当前标签里,其余情况新开标签
@@ -4683,6 +5026,7 @@ impl AppView {
         if let Dialog::Ssh(f) = &mut self.dialog {
             f.cmd.preset = i;
             f.cmd.inputs = build_preset_inputs(&presets, false, i, window, cx);
+            f.cmd.reset_suggest();
             f.err = None;
         }
     }
@@ -5000,12 +5344,26 @@ impl AppView {
         let fields: Vec<PresetFieldEdit> = p
             .fields
             .iter()
-            .map(|f| PresetFieldEdit {
-                key: new_input(&f.key, window, cx),
-                label: new_input(&f.label, window, cx),
-                default: new_input(&f.default, window, cx),
-                placeholder: new_input(&f.placeholder, window, cx),
-                optional: f.optional,
+            .map(|f| {
+                let sug = f.suggest.as_ref();
+                PresetFieldEdit {
+                    key: new_input(&f.key, window, cx),
+                    label: new_input(&f.label, window, cx),
+                    default: new_input(&f.default, window, cx),
+                    placeholder: new_input(&f.placeholder, window, cx),
+                    optional: f.optional,
+                    suggest_argv: new_argv(
+                        sug.map(|s| s.argv.as_slice()).unwrap_or(&[]),
+                        window,
+                        cx,
+                    ),
+                    strip_prefix: new_input(
+                        sug.map(|s| s.strip_prefix.as_str()).unwrap_or(""),
+                        window,
+                        cx,
+                    ),
+                    multi: sug.is_some_and(|s| s.multi),
+                }
             })
             .collect();
         let resolve: Vec<PresetResolveEdit> = p
@@ -5041,6 +5399,9 @@ impl AppView {
             default: new_input("", window, cx),
             placeholder: new_input("", window, cx),
             optional: false,
+            suggest_argv: new_argv(&[], window, cx),
+            strip_prefix: new_input("", window, cx),
+            multi: false,
         };
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_fields.push(row);
@@ -5062,6 +5423,15 @@ impl AppView {
         if let Some(d) = self.settings_panel.as_mut() {
             if let Some(f) = d.p_fields.get_mut(i) {
                 f.optional = !f.optional;
+            }
+        }
+        cx.notify();
+    }
+
+    fn preset_field_toggle_multi(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            if let Some(f) = d.p_fields.get_mut(i) {
+                f.multi = !f.multi;
             }
         }
         cx.notify();
@@ -5114,6 +5484,24 @@ impl AppView {
                         default: f.default.read(cx).value().trim().to_string(),
                         placeholder: f.placeholder.read(cx).value().trim().to_string(),
                         optional: f.optional,
+                        suggest: {
+                            let argv =
+                                crate::command::argv_from_text(&f.suggest_argv.read(cx).value());
+                            if argv.is_empty() {
+                                None
+                            } else {
+                                Some(crate::command::SuggestSpec {
+                                    argv,
+                                    strip_prefix: f
+                                        .strip_prefix
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string(),
+                                    multi: f.multi,
+                                })
+                            }
+                        },
                     });
                 }
                 let mut resolve: Vec<crate::command::ResolveSpec> = Vec::new();
@@ -5604,7 +5992,7 @@ impl AppView {
     }
 
     /// 提交 SSH 表单:在当前空白页打开,否则新开标签页
-    fn ssh_submit(&mut self, cx: &mut Context<Self>) {
+    fn ssh_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (
             host,
             port_txt,
@@ -5651,14 +6039,17 @@ impl AppView {
         } else {
             SshAuth::Agent
         };
-        let params = if mode == 0 {
-            SourceParams::Ssh {
-                host: host.trim().to_string(),
-                port,
-                user: user.trim().to_string(),
-                auth,
-                path,
-            }
+        let items = if mode == 0 {
+            vec![(
+                SourceParams::Ssh {
+                    host: host.trim().to_string(),
+                    port,
+                    user: user.trim().to_string(),
+                    auth,
+                    path,
+                },
+                String::new(),
+            )]
         } else {
             let target = ExecTarget::Ssh {
                 host: host.trim().to_string(),
@@ -5666,14 +6057,8 @@ impl AppView {
                 user: user.trim().to_string(),
                 auth,
             };
-            match command_params(
-                &cmd_fields,
-                &self.settings.command_presets,
-                false,
-                target,
-                cx,
-            ) {
-                Ok(p) => p,
+            match self.cmd_items(&cmd_fields, false, target, cx) {
+                Ok(v) => v,
                 Err(e) => {
                     if let Dialog::Ssh(f) = &mut self.dialog {
                         f.err = Some(e);
@@ -5685,12 +6070,14 @@ impl AppView {
         // 认证失败重试:在原标签页重新打开,不再新开标签
         if let Some(id) = retry {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
-                self.open_in_tab(i, params, remember);
-                self.dialog = Dialog::None;
+                if let Some((params, _)) = items.into_iter().next() {
+                    self.open_in_tab(i, params, remember);
+                    self.dialog = Dialog::None;
+                }
                 return;
             }
         }
-        self.open_or_append(params, remember);
+        self.open_sources(items, remember, window, cx);
     }
 
     fn url_set_auth(&mut self, i: usize) {
@@ -7095,7 +7482,7 @@ impl AppView {
                     true,
                     pal,
                 )
-                .on_click(cx.listener(|v, _e, _w, cx| v.ssh_submit(cx))),
+                .on_click(cx.listener(|v, _e, w, cx| v.ssh_submit(w, cx))),
             );
         dlg_shell("dlg-ssh", header, body, footer, pal, ui_font)
     }
@@ -7509,7 +7896,7 @@ impl AppView {
             )
             .child(
                 dlg_btn("cmd-ok", i18n::t("common.run"), true, pal)
-                    .on_click(cx.listener(|v, _e, _w, cx| v.cmd_submit(cx))),
+                    .on_click(cx.listener(|v, _e, w, cx| v.cmd_submit(w, cx))),
             );
         dlg_shell("dlg-cmd", header, body, footer, pal, ui_font)
     }
@@ -10441,32 +10828,89 @@ impl AppView {
                     field_rows.push(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(text_input(&f.key, 72.0))
-                            .child(text_input(&f.label, 100.0))
-                            .child(text_input(&f.default, 100.0))
-                            .child(text_input(&f.placeholder, 100.0))
+                            .flex_col()
+                            .gap(px(3.0))
                             .child(
-                                switch_el(
-                                    SharedString::from(format!("pf-opt-{fi}")),
-                                    f.optional,
-                                    pal,
-                                )
-                                .on_click(cx.listener(
-                                    move |v, _e, _w, cx| v.preset_field_toggle_optional(fi, cx),
-                                )),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(text_input(&f.key, 72.0))
+                                    .child(text_input(&f.label, 100.0))
+                                    .child(text_input(&f.default, 100.0))
+                                    .child(text_input(&f.placeholder, 100.0))
+                                    .child(
+                                        switch_el(
+                                            SharedString::from(format!("pf-opt-{fi}")),
+                                            f.optional,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |v, _e, _w, cx| {
+                                                v.preset_field_toggle_optional(fi, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        panel_icon_btn(
+                                            SharedString::from(format!("pf-del-{fi}")),
+                                            "icons/delete.svg",
+                                            SharedString::from(i18n::t("common.delete")),
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |v, _e, _w, cx| {
+                                                v.preset_field_remove(fi, cx)
+                                            }),
+                                        ),
+                                    ),
                             )
+                            // 候选命令:打开字段时执行它列出可选值(一行一个参数);前缀用来剥掉工具自带的行首标记
                             .child(
-                                panel_icon_btn(
-                                    SharedString::from(format!("pf-del-{fi}")),
-                                    "icons/delete.svg",
-                                    SharedString::from(i18n::t("common.delete")),
-                                    pal,
-                                )
-                                .on_click(
-                                    cx.listener(move |v, _e, _w, cx| v.preset_field_remove(fi, cx)),
-                                ),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(52.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(theme::scaled(11.0)))
+                                            .text_color(theme::hex(pal.text3))
+                                            .child(i18n::t("presets.fields.suggest")),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(220.0))
+                                            .child(Textarea::new(&f.suggest_argv).small().w_full()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(28.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(theme::scaled(11.0)))
+                                            .text_color(theme::hex(pal.text3))
+                                            .child(i18n::t("presets.fields.prefix")),
+                                    )
+                                    .child(text_input(&f.strip_prefix, 56.0))
+                                    .child(
+                                        switch_el(
+                                            SharedString::from(format!("pf-multi-{fi}")),
+                                            f.multi,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |v, _e, _w, cx| {
+                                                v.preset_field_toggle_multi(fi, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::scaled(11.0)))
+                                            .text_color(theme::hex(pal.text3))
+                                            .child(i18n::t("presets.fields.multi")),
+                                    ),
                             )
                             .into_any_element(),
                     );
@@ -11381,6 +11825,8 @@ impl AppView {
         self.drain_update();
         // 远程路径浏览:取回后台列举结果
         self.drain_ssh_browse();
+        // 命令字段候选值:取回后台读取结果
+        self.drain_suggest();
         // 短提示到期即清除(渲染侧用同一截止时间判断是否展示)
         if self
             .toast
@@ -14695,15 +15141,38 @@ fn command_rows(
         );
     } else if let Some(p) = list.get(sel - 1) {
         for (f, e) in &fields.inputs {
-            rows.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(label(&i18n::td(&f.label), pal))
-                    .child(div().flex_1().child(Input::new(e).small()))
-                    .into_any_element(),
-            );
+            let key = f.key.clone();
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(label(&i18n::td(&f.label), pal))
+                .child(div().flex_1().child(Input::new(e).small()));
+            if local && f.suggest.is_some() {
+                let k = key.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("cmd-suggest-{local}-{key}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(theme::hex(pal.border))
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(pal.text2))
+                        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                        .child(i18n::t("suggest.open"))
+                        .on_click(
+                            cx.listener(move |v, _e, w, cx| v.suggest_open(k.clone(), w, cx)),
+                        ),
+                );
+            }
+            rows.push(row.into_any_element());
+            // 候选面板贴在所属字段下方
+            if let Some(panel) = fields.suggest.as_ref().filter(|p| p.key == key) {
+                rows.push(suggest_panel(cx, panel, pal));
+            }
         }
         let mut values = BTreeMap::new();
         for (f, e) in &fields.inputs {
@@ -14759,6 +15228,151 @@ fn command_rows(
             .into_any_element(),
     );
     rows
+}
+
+/// 候选值面板:过滤框 + 通配匹配/应用 + 候选列表(多选时逐项勾选)
+fn suggest_panel(cx: &Context<AppView>, panel: &SuggestPanel, pal: &'static Palette) -> AnyElement {
+    let q = panel.query.read(cx).value().to_string();
+    let hits = command::filter_candidates(&panel.options, &q);
+    let picked_n = panel.picked.len();
+
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(div().flex_1().child(Input::new(&panel.query).small()))
+        .child(
+            div()
+                .id("suggest-match")
+                .cursor(CursorStyle::PointingHand)
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .text_size(px(theme::scaled(11.5)))
+                .text_color(theme::hex(pal.text2))
+                .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                .child(i18n::t("suggest.match"))
+                .on_click(cx.listener(|v, _e, _w, cx| v.suggest_match(cx))),
+        )
+        .child(
+            div()
+                .id("suggest-apply")
+                .cursor(CursorStyle::PointingHand)
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(theme::hex(pal.primary))
+                .text_size(px(theme::scaled(11.5)))
+                .text_color(theme::hex(pal.primary))
+                .child(i18n::t("suggest.apply"))
+                .on_click(cx.listener(|v, _e, w, cx| v.suggest_apply(w, cx))),
+        )
+        .child(
+            div()
+                .id("suggest-close")
+                .cursor(CursorStyle::PointingHand)
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .text_size(px(theme::scaled(12.0)))
+                .text_color(theme::hex(pal.text3))
+                .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                .child("×")
+                .on_click(cx.listener(|v, _e, _w, _cx| v.suggest_close())),
+        );
+
+    let status = if panel.loading {
+        Some((i18n::t("suggest.loading").to_string(), pal.text3))
+    } else if let Some(e) = &panel.err {
+        Some((i18n::td(e), pal.error))
+    } else if picked_n > 0 {
+        Some((
+            i18n::tf("suggest.picked", &[("n", picked_n.to_string())]),
+            pal.text2,
+        ))
+    } else {
+        None
+    };
+
+    let mut items: Vec<AnyElement> = Vec::new();
+    if !panel.loading {
+        for name in hits.iter().take(200) {
+            let picked = panel.picked.iter().any(|s| s == name.as_str());
+            let n = (*name).clone();
+            items.push(
+                div()
+                    .id(SharedString::from(format!("suggest-{name}")))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .flex_shrink_0()
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.primary))
+                            .child(if picked { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text1))
+                            .child((**name).clone()),
+                    )
+                    .on_click(cx.listener(move |v, _e, w, cx| v.suggest_pick(n.clone(), w, cx)))
+                    .into_any_element(),
+            );
+        }
+        if items.is_empty() {
+            items.push(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("suggest.empty"))
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let mut box_ = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .pl(px(96.0))
+        .child(head);
+    if let Some((text, color)) = status {
+        box_ = box_.child(
+            div()
+                .text_size(px(theme::scaled(11.0)))
+                .text_color(theme::hex(color))
+                .child(text),
+        );
+    }
+    box_.child(
+        div()
+            .id("suggest-list")
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme::hex(pal.border))
+            .p(px(4.0))
+            .children(items),
+    )
+    .into_any_element()
 }
 
 /// 日志地址校验:不能为空,且必须是 http/https

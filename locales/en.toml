@@ -335,6 +335,16 @@
 
 # ---- command ----
 "command.will_run" = "Will run: {cmd}"
+"suggest.open" = "Pick"
+"suggest.filter" = "Filter, or a wildcard like com.example.*"
+"suggest.loading" = "Loading candidates…"
+"suggest.empty" = "No candidates"
+"suggest.match" = "Match"
+"suggest.apply" = "Apply"
+"suggest.picked" = "{n} selected"
+"suggest.need_match" = "The package name contains a wildcard; click Match to pick packages first"
+"suggest.too_many" = "{n} matches exceed the limit of {max}; narrow the pattern"
+"suggest.error" = "Failed to read candidates"
 
 # ---- error ----
 "error.port_invalid" = "Invalid port: {e}"
@@ -805,6 +815,9 @@
 "presets.fields" = "Fields"
 "presets.fields.desc" = "Inputs shown before the command runs; reference them as ${key} in argv. Required fields cannot be empty."
 "presets.fields.add" = "Add field"
+"presets.fields.suggest" = "Candidate cmd"
+"presets.fields.prefix" = "Prefix"
+"presets.fields.multi" = "Multi"
 "presets.resolve" = "Resolve command"
 "presets.resolve.desc" = "Runs before opening and its first stdout word replaces ${key} (local only). One argument per line."
 "presets.resolve.add" = "Add resolve"

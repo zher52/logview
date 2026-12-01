@@ -69,6 +69,16 @@ opt-level = 2
 [profile.dev.package.gpui-pre]
 opt-level = 3
 
+# 发布构建以体积优先(Windows 用户反馈 exe 偏大)。渲染走 GPU,CPU 侧压缩优化级别
+# 对交互影响有限;若觉得滚动/换行变慢,把 opt-level 改回 3 再对比。
 [profile.release]
-lto = "thin"
-strip = false
+opt-level = "z"
+# fat LTO + 单 codegen unit:跨 crate 内联与死代码消除,通常再省 5–10%
+lto = "fat"
+codegen-units = 1
+# 保留栈展开:worker panic 只死一个标签页。改成 "abort" 还能再省约 2MB,
+# 代价是任意一处 panic 会直接终止整个进程。
+panic = "unwind"
+# 剥符号表:macOS 的 __LINKEDIT 约 11MB(实测 41.4MB → 30.8MB);
+# Windows 的符号本来就在独立 PDB 里,这一项对 exe 无影响。
+strip = "symbols"
