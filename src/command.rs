@@ -779,6 +779,31 @@ mod tests {
     }
 
     #[test]
+    fn preset_field_suggest_is_optional_in_json() {
+        // 旧配置没有 suggest:反序列化不能报错,回写也不能凭空多出字段
+        let old: PresetField = serde_json::from_str(
+            r#"{"key":"package","label":"包名","default":"","placeholder":"","optional":false}"#,
+        )
+        .unwrap();
+        assert!(old.suggest.is_none());
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("suggest"), "{json}");
+
+        // 只写 argv 时,前缀与多选取默认值
+        let minimal: SuggestSpec = serde_json::from_str(r#"{"argv":["echo"]}"#).unwrap();
+        assert!(minimal.strip_prefix.is_empty() && !minimal.multi);
+
+        let full: PresetField = serde_json::from_str(
+            r#"{"key":"package","label":"包名","suggest":{"argv":["adb","shell","pm","list","packages"],"strip_prefix":"package:","multi":true}}"#,
+        )
+        .unwrap();
+        let s = full.suggest.expect("应能读回候选命令");
+        assert_eq!(s.strip_prefix, "package:");
+        assert!(s.multi);
+        assert_eq!(s.argv.len(), 5);
+    }
+
+    #[test]
     fn display_hides_unresolved_placeholders() {
         let argv = vec![
             "adb".to_string(),

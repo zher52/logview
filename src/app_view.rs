@@ -1532,6 +1532,12 @@ struct PresetFieldEdit {
     default: Entity<InputState>,
     placeholder: Entity<InputState>,
     optional: bool,
+    /// 候选值命令(一行一个参数;空 = 不提供候选列表)
+    suggest_argv: Entity<TextareaState>,
+    /// 候选值的每行前缀(如 `package:`)
+    strip_prefix: Entity<InputState>,
+    /// 是否允许多选并按通配展开
+    multi: bool,
 }
 
 /// 预设「取值命令」的一行编辑控件
@@ -5338,12 +5344,26 @@ impl AppView {
         let fields: Vec<PresetFieldEdit> = p
             .fields
             .iter()
-            .map(|f| PresetFieldEdit {
-                key: new_input(&f.key, window, cx),
-                label: new_input(&f.label, window, cx),
-                default: new_input(&f.default, window, cx),
-                placeholder: new_input(&f.placeholder, window, cx),
-                optional: f.optional,
+            .map(|f| {
+                let sug = f.suggest.as_ref();
+                PresetFieldEdit {
+                    key: new_input(&f.key, window, cx),
+                    label: new_input(&f.label, window, cx),
+                    default: new_input(&f.default, window, cx),
+                    placeholder: new_input(&f.placeholder, window, cx),
+                    optional: f.optional,
+                    suggest_argv: new_argv(
+                        sug.map(|s| s.argv.as_slice()).unwrap_or(&[]),
+                        window,
+                        cx,
+                    ),
+                    strip_prefix: new_input(
+                        sug.map(|s| s.strip_prefix.as_str()).unwrap_or(""),
+                        window,
+                        cx,
+                    ),
+                    multi: sug.is_some_and(|s| s.multi),
+                }
             })
             .collect();
         let resolve: Vec<PresetResolveEdit> = p
@@ -5379,6 +5399,9 @@ impl AppView {
             default: new_input("", window, cx),
             placeholder: new_input("", window, cx),
             optional: false,
+            suggest_argv: new_argv(&[], window, cx),
+            strip_prefix: new_input("", window, cx),
+            multi: false,
         };
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_fields.push(row);
@@ -5400,6 +5423,15 @@ impl AppView {
         if let Some(d) = self.settings_panel.as_mut() {
             if let Some(f) = d.p_fields.get_mut(i) {
                 f.optional = !f.optional;
+            }
+        }
+        cx.notify();
+    }
+
+    fn preset_field_toggle_multi(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            if let Some(f) = d.p_fields.get_mut(i) {
+                f.multi = !f.multi;
             }
         }
         cx.notify();
@@ -5452,8 +5484,24 @@ impl AppView {
                         default: f.default.read(cx).value().trim().to_string(),
                         placeholder: f.placeholder.read(cx).value().trim().to_string(),
                         optional: f.optional,
-                        // 候选命令不在编辑器里维护:下面按 key 从旧预设继承
-                        suggest: None,
+                        suggest: {
+                            let argv =
+                                crate::command::argv_from_text(&f.suggest_argv.read(cx).value());
+                            if argv.is_empty() {
+                                None
+                            } else {
+                                Some(crate::command::SuggestSpec {
+                                    argv,
+                                    strip_prefix: f
+                                        .strip_prefix
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string(),
+                                    multi: f.multi,
+                                })
+                            }
+                        },
                     });
                 }
                 let mut resolve: Vec<crate::command::ResolveSpec> = Vec::new();
@@ -5485,32 +5533,22 @@ impl AppView {
             }
             _ => None,
         };
-        let mut preset = existing
-            .clone()
-            .unwrap_or_else(|| crate::command::CommandPreset {
-                id: crate::command::next_custom_id(&self.settings.command_presets),
-                name: String::new(),
-                local: true,
-                ssh: false,
-                argv: Vec::new(),
-                fields: Vec::new(),
-                resolve: Vec::new(),
-                level_config_id: None,
-                builtin: false,
-            });
+        let mut preset = existing.unwrap_or_else(|| crate::command::CommandPreset {
+            id: crate::command::next_custom_id(&self.settings.command_presets),
+            name: String::new(),
+            local: true,
+            ssh: false,
+            argv: Vec::new(),
+            fields: Vec::new(),
+            resolve: Vec::new(),
+            level_config_id: None,
+            builtin: false,
+        });
         preset.name = name;
         preset.argv = argv;
         preset.local = local;
         preset.ssh = ssh;
         preset.fields = fields;
-        // 候选命令不在编辑器里维护:按 key 从旧预设继承,避免改一处字段就丢掉整个候选配置
-        if let Some(old) = &existing {
-            for f in &mut preset.fields {
-                if let Some(o) = old.fields.iter().find(|o| o.key == f.key) {
-                    f.suggest = o.suggest.clone();
-                }
-            }
-        }
         preset.resolve = resolve;
         preset.level_config_id = level_cfg;
         // 字段 key 必须唯一,否则展开 ${key} 会有歧义
@@ -10790,32 +10828,89 @@ impl AppView {
                     field_rows.push(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(text_input(&f.key, 72.0))
-                            .child(text_input(&f.label, 100.0))
-                            .child(text_input(&f.default, 100.0))
-                            .child(text_input(&f.placeholder, 100.0))
+                            .flex_col()
+                            .gap(px(3.0))
                             .child(
-                                switch_el(
-                                    SharedString::from(format!("pf-opt-{fi}")),
-                                    f.optional,
-                                    pal,
-                                )
-                                .on_click(cx.listener(
-                                    move |v, _e, _w, cx| v.preset_field_toggle_optional(fi, cx),
-                                )),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(text_input(&f.key, 72.0))
+                                    .child(text_input(&f.label, 100.0))
+                                    .child(text_input(&f.default, 100.0))
+                                    .child(text_input(&f.placeholder, 100.0))
+                                    .child(
+                                        switch_el(
+                                            SharedString::from(format!("pf-opt-{fi}")),
+                                            f.optional,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |v, _e, _w, cx| {
+                                                v.preset_field_toggle_optional(fi, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        panel_icon_btn(
+                                            SharedString::from(format!("pf-del-{fi}")),
+                                            "icons/delete.svg",
+                                            SharedString::from(i18n::t("common.delete")),
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |v, _e, _w, cx| {
+                                                v.preset_field_remove(fi, cx)
+                                            }),
+                                        ),
+                                    ),
                             )
+                            // 候选命令:打开字段时执行它列出可选值(一行一个参数);前缀用来剥掉工具自带的行首标记
                             .child(
-                                panel_icon_btn(
-                                    SharedString::from(format!("pf-del-{fi}")),
-                                    "icons/delete.svg",
-                                    SharedString::from(i18n::t("common.delete")),
-                                    pal,
-                                )
-                                .on_click(
-                                    cx.listener(move |v, _e, _w, cx| v.preset_field_remove(fi, cx)),
-                                ),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(52.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(theme::scaled(11.0)))
+                                            .text_color(theme::hex(pal.text3))
+                                            .child(i18n::t("presets.fields.suggest")),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(220.0))
+                                            .child(Textarea::new(&f.suggest_argv).small().w_full()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(28.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(theme::scaled(11.0)))
+                                            .text_color(theme::hex(pal.text3))
+                                            .child(i18n::t("presets.fields.prefix")),
+                                    )
+                                    .child(text_input(&f.strip_prefix, 56.0))
+                                    .child(
+                                        switch_el(
+                                            SharedString::from(format!("pf-multi-{fi}")),
+                                            f.multi,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |v, _e, _w, cx| {
+                                                v.preset_field_toggle_multi(fi, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::scaled(11.0)))
+                                            .text_color(theme::hex(pal.text3))
+                                            .child(i18n::t("presets.fields.multi")),
+                                    ),
                             )
                             .into_any_element(),
                     );
