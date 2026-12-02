@@ -26,6 +26,8 @@ mod store;
 mod tail;
 mod theme;
 mod timestamps;
+#[cfg(target_os = "windows")]
+mod win_resize;
 
 use app_view::AppView;
 use gpui_kit::{px, size, AppContext as _, WindowOptions};
@@ -84,6 +86,10 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {
+                // Windows 自绘标题栏下 gpui 只补了上边的缩放命中带，
+                // 左右/下边需要在这里补回（见 win_resize.rs）。
+                #[cfg(target_os = "windows")]
+                win_resize::install(window);
                 cx.new(|cx| AppView::new(window, cx, paths, settings))
             })
             .expect("打开主窗口失败");
