@@ -14358,9 +14358,9 @@ impl AppView {
             .border_color(theme::hex(pal.split))
             .children(if is_md { None } else { Some(search_group) });
 
-        // 代码标签页:仅保留「搜索 + 语言信息 + 编辑/只读 + 保存」
+        // 代码标签页:保留「搜索 + 语言信息 + 编辑/只读 + 保存 + 编码切换」
         let toolbar = if is_code {
-            base.children(code_bar)
+            base.children(code_bar).children(enc_btn)
         } else {
             base
                 // 模式:高亮 / 过滤
