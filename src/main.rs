@@ -52,8 +52,12 @@ fn main() {
         .map(std::path::PathBuf::from)
         .collect();
 
-    gpui_kit::application()
-        .with_assets(assets::AppAssets)
+    let app = gpui_kit::application();
+    // macOS「打开方式」/双击关联文件:openURLs 事件必须在 .run() 前接管,
+    // 否则送达的文件会被静默丢弃(回调在事件循环期才触发,晚于窗口创建)
+    #[cfg(target_os = "macos")]
+    app_view::install_open_file_handler(&app);
+    app.with_assets(assets::AppAssets)
         .run(move |cx: &mut gpui_kit::App| {
             gpui_kit::init(cx);
             // 围栏代码块着色:给 base 的 Text View 注入全局 highlighter

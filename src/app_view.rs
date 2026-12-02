@@ -165,6 +165,58 @@ enum MenuCmd {
 /// 主视图句柄:菜单在应用层派发,通过它把命令转交给窗口
 static VIEW: std::sync::OnceLock<gpui_kit::WeakEntity<AppView>> = std::sync::OnceLock::new();
 
+/// 系统送达的待打开文件(macOS openURLs 事件先入队,渲染帧取出打开)
+///
+/// gpui 的 `on_open_urls` 回调不带 App 句柄,不能直接更新视图;
+/// 冷启动时事件可能先于窗口创建到达,排队等首帧消费正好兜住这个时序。
+#[cfg(target_os = "macos")]
+static PENDING_OPENS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// 注册系统级「打开文件」处理:macOS Finder「打开方式」/双击关联文件时,
+/// LaunchServices 以 `application:openURLs:` 事件送达 `file://` URL;裸路径也兼容
+///
+/// 回调挂在 `Application` 构建器上(gpui 把它从 `App` 挪到了构建器),
+/// 必须在 `.run()` 前注册,否则送达的文件被静默丢弃。
+#[cfg(target_os = "macos")]
+pub fn install_open_file_handler(app: &gpui_kit::Application) {
+    app.on_open_urls(|urls| {
+        let paths: Vec<std::path::PathBuf> =
+            urls.iter().filter_map(|s| file_url_to_path(s)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = PENDING_OPENS.lock() {
+            q.extend(paths);
+        }
+        // 渲染帧 drain 时会打开;这里无法拿 App 句柄通知,靠每帧轮询兜底
+    });
+}
+
+/// `file://` URL(或裸路径)→ 本地文件路径;非 file 协议/目录/不存在返回 None
+#[cfg(target_os = "macos")]
+fn file_url_to_path(s: &str) -> Option<std::path::PathBuf> {
+    let rest = match s.strip_prefix("file://") {
+        // 去掉主机段(file://localhost/...);其他主机名指向远端,不处理
+        Some(rest) => rest.strip_prefix("localhost/").unwrap_or(rest),
+        None => s, // 裸路径:平台差异兜底
+    };
+    if rest.is_empty() || !rest.starts_with('/') {
+        return None;
+    }
+    let decoded = crate::code::percent_decode(rest);
+    let p = std::path::PathBuf::from(decoded);
+    p.is_file().then_some(p)
+}
+
+/// 取走排队的系统打开文件(渲染帧调用)
+#[cfg(target_os = "macos")]
+fn take_pending_opens() -> Vec<std::path::PathBuf> {
+    PENDING_OPENS
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
 /// 安装应用菜单栏(macOS 的「关于 / 设置 / 退出 / 帮助」入口)
 pub fn install_menus(cx: &mut gpui_kit::App) {
     use gpui_kit::{Menu, MenuItem};
@@ -2903,13 +2955,19 @@ impl AppView {
 
     /// 从系统拖入本地文件:每个文件单独在新标签页打开(目录与非法路径忽略)
     fn handle_file_drop(&mut self, paths: &ExternalPaths) {
+        self.open_system_paths(paths.paths().to_vec());
+    }
+
+    /// 打开一批本地文件(拖入与系统「打开方式」共用):时间线标签里的
+    /// 非代码文件追加为来源,其余每份日志新开一页
+    fn open_system_paths(&mut self, paths: Vec<std::path::PathBuf>) {
         // 拖到时间线标签里 = 追加来源;拖到普通标签照旧每份日志新开一页
         let tl = self
             .tabs
             .get(self.active)
             .filter(|t| t.timeline.is_some())
             .map(|t| t.id);
-        for p in paths.paths() {
+        for p in paths {
             if p.is_dir() {
                 continue;
             }
@@ -14848,6 +14906,15 @@ impl Drop for AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 系统「打开方式」送达的文件:渲染帧取出打开(冷启动首帧即消费)
+        #[cfg(target_os = "macos")]
+        {
+            let pending = take_pending_opens();
+            if !pending.is_empty() {
+                self.open_system_paths(pending);
+                cx.notify();
+            }
+        }
         if let Some(cmd) = self.pending_menu.take() {
             match cmd {
                 MenuCmd::About => {
