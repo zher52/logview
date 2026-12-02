@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::command::CommandPlan;
+use crate::encoding::StreamDecoder;
 use crate::session::{HostKeyDecision, HostKeyInfo};
 use crate::source::{self, Opened, SourceParams};
 
@@ -62,6 +63,10 @@ pub enum Msg {
     },
     /// 首次连接未知主机:等用户核对指纹后回 `Cmd::HostKeyDecision`
     HostKeyPrompt(HostKeyInfo),
+    /// 来源编码已判定(自动识别或显式指定);None = 尚未判定
+    EncodingDetected {
+        name: Option<String>,
+    },
 }
 
 /// 询问 UI 是否信任未知主机;等待期间仍响应 Stop
@@ -126,29 +131,75 @@ pub fn spawn(
     poll_ms: u64,
     initial_cap: u64,
     tail_cap: u64,
+    encoding: Option<String>,
 ) -> (Sender<Cmd>, Receiver<Msg>) {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let (msg_tx, msg_rx) = crossbeam_channel::unbounded();
     let _ = std::thread::Builder::new()
         .name("tail-worker".into())
-        .spawn(move || worker(params, plan, poll_ms, initial_cap, tail_cap, cmd_rx, msg_tx));
+        .spawn(move || {
+            worker(
+                params,
+                plan,
+                poll_ms,
+                initial_cap,
+                tail_cap,
+                encoding,
+                cmd_rx,
+                msg_tx,
+            )
+        });
     (cmd_tx, msg_rx)
 }
 
+/// 解码一批原始字节并保证编码判定上报一次(UI 用于显示当前编码)
+fn push_decoded(
+    dec: &mut StreamDecoder,
+    reported: &mut bool,
+    tx: &Sender<Msg>,
+    raw: &[u8],
+    eof: bool,
+) -> Vec<u8> {
+    let out = dec.push(raw, eof);
+    if !*reported && dec.encoding_name().is_some() {
+        *reported = true;
+        let _ = tx.send(Msg::EncodingDetected {
+            name: dec.encoding_name().map(|s| s.to_string()),
+        });
+    }
+    out
+}
+
+/// 收口采样(首载/跳尾完成、缓冲不足 16KiB 的小文件)并触发编码上报
+fn finish_decoded(dec: &mut StreamDecoder, reported: &mut bool, tx: &Sender<Msg>) -> Vec<u8> {
+    let out = dec.finish_sampling();
+    if !*reported && dec.encoding_name().is_some() {
+        *reported = true;
+        let _ = tx.send(Msg::EncodingDetected {
+            name: dec.encoding_name().map(|s| s.to_string()),
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker(
     params: SourceParams,
     plan: Option<CommandPlan>,
     poll_ms: u64,
     initial_cap: u64,
     tail_cap: u64,
+    encoding: Option<String>,
     cmd_rx: Receiver<Cmd>,
     tx: Sender<Msg>,
 ) {
     // 命令源是单向流,走独立循环(无 size/seek 概念)
     if matches!(params, SourceParams::Command { .. }) {
-        worker_stream(params, plan, tail_cap, cmd_rx, tx);
+        worker_stream(params, plan, tail_cap, encoding, cmd_rx, tx);
         return;
     }
+    let mut dec = StreamDecoder::new(encoding.as_deref());
+    let mut reported = false;
     let mut o = match source::open(&params, &mut |info| ask_host_key(info, &cmd_rx, &tx)) {
         Ok(o) => o,
         Err(e) => {
@@ -225,9 +276,10 @@ fn worker(
                     size = tot;
                     offset += d.len() as u64;
                     // 启动时的头部预读属于历史内容,时间不可知
+                    let payload = push_decoded(&mut dec, &mut reported, &tx, &d, false);
                     if tx
                         .send(Msg::Append {
-                            data: d,
+                            data: payload,
                             offset,
                             size,
                             at: None,
@@ -249,6 +301,18 @@ fn worker(
         }
         if stopped {
             return;
+        }
+        // 首载完成且文件较小(采样不足 16KiB):收口判定并补发缓冲内容
+        if offset >= size {
+            let flushed = finish_decoded(&mut dec, &mut reported, &tx);
+            if !flushed.is_empty() {
+                let _ = tx.send(Msg::Append {
+                    data: flushed,
+                    offset,
+                    size,
+                    at: None,
+                });
+            }
         }
         if offset < size {
             let _ = tx.send(Msg::Partial {
@@ -288,9 +352,10 @@ fn worker(
                         }
                         size = tot;
                         offset += d.len() as u64;
+                        let payload = push_decoded(&mut dec, &mut reported, &tx, &d, false);
                         if tx
                             .send(Msg::Append {
-                                data: d,
+                                data: payload,
                                 offset,
                                 size,
                                 at: None,
@@ -301,6 +366,17 @@ fn worker(
                         }
                     } else {
                         break;
+                    }
+                }
+                if offset >= size {
+                    let flushed = finish_decoded(&mut dec, &mut reported, &tx);
+                    if !flushed.is_empty() {
+                        let _ = tx.send(Msg::Append {
+                            data: flushed,
+                            offset,
+                            size,
+                            at: None,
+                        });
                     }
                 }
                 let _ = tx.send(Msg::Complete);
@@ -331,10 +407,15 @@ fn worker(
                             }
                             size = tot;
                             offset += d.len() as u64;
-                            data.extend(d);
+                            let payload = push_decoded(&mut dec, &mut reported, &tx, &d, false);
+                            data.extend(payload);
                         }
                         Err(_) => break,
                     }
+                }
+                // 跳尾后小文件可能仍有采样缓冲:收口并并入本次返回内容
+                if offset >= size {
+                    data.extend(finish_decoded(&mut dec, &mut reported, &tx));
                 }
                 if debug_on() {
                     eprintln!(
@@ -386,10 +467,12 @@ fn worker(
             Ok(m) => {
                 err_streak = 0;
                 if m.size < offset {
-                    // 截断/轮换:回到 0 重新跟随
+                    // 截断/轮换:回到 0 重新跟随;新流重新做编码判定
                     let _ = tx.send(Msg::Truncated { size: m.size });
                     offset = 0;
                     size = m.size;
+                    dec = StreamDecoder::new(encoding.as_deref());
+                    reported = false;
                 } else {
                     size = m.size;
                 }
@@ -405,9 +488,10 @@ fn worker(
                             budget = budget.saturating_sub(d.len() as u64);
                             // 跟随读取:这就是该批日志"输出"(写入文件)后我们观测到的时刻
                             let at = Some(now_ms());
+                            let payload = push_decoded(&mut dec, &mut reported, &tx, &d, false);
                             if tx
                                 .send(Msg::Append {
-                                    data: d,
+                                    data: payload,
                                     offset,
                                     size,
                                     at,
@@ -721,6 +805,7 @@ fn worker_stream(
     params: SourceParams,
     plan: Option<CommandPlan>,
     tail_cap: u64,
+    encoding: Option<String>,
     cmd_rx: Receiver<Cmd>,
     tx: Sender<Msg>,
 ) {
@@ -752,6 +837,9 @@ fn worker_stream(
             return;
         };
         let started = std::time::Instant::now();
+        // 每次命令(重)启动都是新流:编码重新判定
+        let mut dec = StreamDecoder::new(encoding.as_deref());
+        let mut reported = false;
         let mut handle = match source::open_command(&params, &plan, &mut |info| {
             ask_host_key(info, &cmd_rx, &tx)
         }) {
@@ -880,9 +968,12 @@ fn worker_stream(
                 },
                 recv(rrx) -> m => match m {
                     Ok(ReaderMsg::Chunk(d)) => {
+                        // 解码为 UTF-8 后落盘:缓存里自此都是 UTF-8,补发时无需二次解码
+                        let d = push_decoded(&mut dec, &mut reported, &tx, &d, false);
                         let mut fallback: Option<Vec<u8>> = None;
-                        if let Some(sp) = spool.as_mut() {
-                            match sp.append(&d) {
+                        if !d.is_empty() {
+                            if let Some(sp) = spool.as_mut() {
+                                match sp.append(&d) {
                                 Ok(()) => match sp.compact_if_needed() {
                                     Ok(0) => {}
                                     Ok(dropped) => {
@@ -923,6 +1014,7 @@ fn worker_stream(
                         } else {
                             fallback = Some(d);
                         }
+                        }
                         // 缓存不可用:退回直通模式(暂停仍会丢弃,但预览继续)
                         if let Some(d) = fallback {
                             spool = None;
@@ -947,7 +1039,29 @@ fn worker_stream(
                             }
                         }
                     }
-                    Ok(ReaderMsg::Eof) => eof = true,
+                    Ok(ReaderMsg::Eof) => {
+                        // 冲刷解码器:残余多字节序列与未判定完的采样缓冲
+                        let tail = push_decoded(&mut dec, &mut reported, &tx, &[], true);
+                        if !tail.is_empty() {
+                            match spool.as_mut() {
+                                Some(sp) => {
+                                    let _ = sp.append(&tail);
+                                }
+                                None => {
+                                    if !paused {
+                                        sent += tail.len() as u64;
+                                        let _ = tx.send(Msg::Append {
+                                            data: tail,
+                                            offset: sent,
+                                            size: sent,
+                                            at: Some(now_ms()),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        eof = true;
+                    }
                     Ok(ReaderMsg::Fail(e)) => {
                         let _ = tx.send(Msg::Error { msg: e, fatal: false });
                         eof = true;
@@ -1107,6 +1221,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn file_worker_decodes_non_utf8() {
+        // GBK 编码的小文件:worker 应自动识别为 GB18030 并解码为 UTF-8
+        let dir = std::env::temp_dir().join(format!(
+            "logview-enc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gbk.log");
+        let (cow, _, _) = encoding_rs::GB18030.encode("第一行中文日志\n第二行\n");
+        std::fs::write(&path, cow).unwrap();
+        let params = crate::source::SourceParams::Local {
+            path: path.display().to_string(),
+        };
+        let (cmd_tx, msg_rx) = spawn(params, None, 500, 1 << 20, 1 << 20, None);
+        let mut text = String::new();
+        let mut detected = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match msg_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Msg::Append { data, .. }) => text.push_str(&String::from_utf8_lossy(&data)),
+                Ok(Msg::EncodingDetected { name }) => detected = name,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            if text.contains("第二行") {
+                break;
+            }
+        }
+        let _ = cmd_tx.send(Cmd::Stop);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(detected.as_deref(), Some("GB18030"), "应识别编码");
+        assert!(text.contains("第一行中文日志"), "应解码中文: {text:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn stream_pause_seek_clear_keeps_history() {
         use crate::source::{ExecTarget, SourceParams};
         let argv = vec![
@@ -1127,7 +1281,7 @@ mod tests {
             resolve: Vec::new(),
             raw: true,
         });
-        let (cmd_tx, msg_rx) = spawn(params, plan, 1000, 1 << 20, 1 << 20);
+        let (cmd_tx, msg_rx) = spawn(params, plan, 1000, 1 << 20, 1 << 20, None);
 
         // 先暂停:此后的输出只落盘不补发,恢复后必须全部拿回来
         let _ = cmd_tx.send(Cmd::Pause(true));

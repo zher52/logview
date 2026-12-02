@@ -60,6 +60,9 @@
 "code.save" = "Сохранить изменения (⌘S)"
 "code.too_large" = "Документ слишком велик; показан исходник"
 
+# ---- encoding ----
+"encoding.auto" = "Автоопределение"
+
 # ---- tab ----
 "tab.close_others" = "Закрыть остальные"
 "tab.close.tip" = "Закрыть вкладку"
@@ -349,6 +352,7 @@
 # ---- error ----
 "error.port_invalid" = "Неверный порт: {e}"
 "error.save_failed" = "Ошибка сохранения: {e}"
+"error.file_read" = "Не удалось прочитать файл: {e}"
 
 # ---- ssh ----
 "ssh.host.user" = "{host}:{port} · пользователь {user}"

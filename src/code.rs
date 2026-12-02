@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 zher52
 
-//! 代码/配置文件识别与逐行语法高亮(轻量实现,不引入额外解析依赖)
+//! 代码/配置文件识别与语法高亮(syntect 引擎,不引入 WebView/异步栈)
 //!
-//! 只做「一眼可读」级别的着色:注释、字符串、数字、关键字、键名。
-//! 不处理跨行字符串/块注释、模板字符串插值等复杂语法。
+//! 文法包来自 two-face(Sublime 默认集 + 扩展集),覆盖 16 种语言;
+//! 逐行解析但用 ParseState 跨行推进,块注释/多行字符串等跨行结构正确着色。
+//! 着色按 scope 归入五类(注释/字符串/数字/关键字/键名),映射到主题令牌。
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::i18n;
@@ -16,6 +18,8 @@ use gpui_kit::base::input::{
 use gpui_kit::base::text::CodeBlock;
 use gpui_kit::{Context, HighlightStyle, Hsla, SharedString, Window};
 use ropey::Rope;
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::util::LinesWithEndings;
 
 /// 代码视图的文件大小上限:超过此值按日志文件打开
 ///
@@ -42,6 +46,9 @@ pub enum Lang {
     Toml,
     Yaml,
     Markdown,
+    Sql,
+    Bat,
+    Ps1,
 }
 
 impl Lang {
@@ -61,11 +68,36 @@ impl Lang {
             Lang::Toml => "TOML",
             Lang::Yaml => "YAML",
             Lang::Markdown => "Markdown",
+            Lang::Sql => "SQL",
+            Lang::Bat => "Batch",
+            Lang::Ps1 => "PowerShell",
+        }
+    }
+
+    /// 交给 syntect 按扩展名/名称查找文法的 token
+    fn token(self) -> &'static str {
+        match self {
+            Lang::Json => "json",
+            Lang::Rust => "rs",
+            Lang::Python => "py",
+            Lang::Js => "js",
+            Lang::Ts => "ts",
+            Lang::Go => "go",
+            Lang::C => "c",
+            Lang::Cpp => "cpp",
+            Lang::Java => "java",
+            Lang::Sh => "sh",
+            Lang::Toml => "toml",
+            Lang::Yaml => "yaml",
+            Lang::Markdown => "md",
+            Lang::Sql => "sql",
+            Lang::Bat => "bat",
+            Lang::Ps1 => "ps1",
         }
     }
 }
 
-/// 高亮类别(渲染时映射为具体颜色)
+/// 高亮类别(渲染时映射为主题色板里的五种颜色)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
     Comment,
@@ -94,272 +126,11 @@ pub fn lang_for_path(path: &str) -> Option<Lang> {
         "toml" => Lang::Toml,
         "yml" | "yaml" => Lang::Yaml,
         "md" | "markdown" => Lang::Markdown,
+        "sql" => Lang::Sql,
+        "bat" | "cmd" => Lang::Bat,
+        "ps1" | "psm1" | "psd1" => Lang::Ps1,
         _ => return None,
     })
-}
-
-fn keywords(lang: Lang) -> &'static [&'static str] {
-    match lang {
-        Lang::Rust => &[
-            "fn", "let", "mut", "pub", "use", "mod", "struct", "enum", "impl", "trait", "for",
-            "while", "loop", "if", "else", "match", "return", "self", "Self", "crate", "super",
-            "const", "static", "async", "await", "move", "ref", "type", "where", "dyn", "unsafe",
-            "extern", "as", "in", "break", "continue", "true", "false",
-        ],
-        Lang::Python => &[
-            "def", "class", "return", "if", "elif", "else", "for", "while", "import", "from", "as",
-            "with", "try", "except", "finally", "raise", "pass", "lambda", "None", "True", "False",
-            "and", "or", "not", "in", "is", "async", "await", "yield", "global", "nonlocal",
-        ],
-        Lang::Js | Lang::Ts => &[
-            "function",
-            "const",
-            "let",
-            "var",
-            "return",
-            "if",
-            "else",
-            "for",
-            "while",
-            "do",
-            "switch",
-            "case",
-            "break",
-            "continue",
-            "class",
-            "extends",
-            "new",
-            "this",
-            "import",
-            "export",
-            "from",
-            "default",
-            "async",
-            "await",
-            "try",
-            "catch",
-            "finally",
-            "throw",
-            "typeof",
-            "instanceof",
-            "interface",
-            "type",
-            "enum",
-            "implements",
-            "public",
-            "private",
-            "readonly",
-            "null",
-            "undefined",
-            "true",
-            "false",
-        ],
-        Lang::Go => &[
-            "func",
-            "package",
-            "import",
-            "return",
-            "if",
-            "else",
-            "for",
-            "range",
-            "switch",
-            "case",
-            "default",
-            "break",
-            "continue",
-            "type",
-            "struct",
-            "interface",
-            "map",
-            "chan",
-            "go",
-            "defer",
-            "select",
-            "var",
-            "const",
-            "nil",
-            "true",
-            "false",
-        ],
-        Lang::C | Lang::Cpp | Lang::Java => &[
-            "int",
-            "char",
-            "float",
-            "double",
-            "void",
-            "long",
-            "short",
-            "unsigned",
-            "signed",
-            "struct",
-            "union",
-            "enum",
-            "typedef",
-            "const",
-            "static",
-            "extern",
-            "return",
-            "if",
-            "else",
-            "for",
-            "while",
-            "do",
-            "switch",
-            "case",
-            "break",
-            "continue",
-            "class",
-            "public",
-            "private",
-            "protected",
-            "virtual",
-            "override",
-            "new",
-            "delete",
-            "namespace",
-            "using",
-            "template",
-            "typename",
-            "static_cast",
-            "nullptr",
-            "true",
-            "false",
-            "import",
-            "package",
-            "final",
-            "throws",
-        ],
-        Lang::Sh => &[
-            "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until",
-            "case", "esac", "function", "return", "export", "local", "readonly", "local", "echo",
-            "cd", "set", "shift", "exit", "trap",
-        ],
-        Lang::Toml | Lang::Yaml => &["true", "false", "null", "yes", "no", "on", "off"],
-        Lang::Json => &["true", "false", "null"],
-        Lang::Markdown => &[],
-    }
-}
-
-/// 行注释标记(None = 该语言不用行注释)
-fn line_comment(lang: Lang) -> Option<&'static str> {
-    Some(match lang {
-        Lang::Rust | Lang::Js | Lang::Ts | Lang::Go | Lang::C | Lang::Cpp | Lang::Java => "//",
-        Lang::Python | Lang::Sh | Lang::Toml | Lang::Yaml => "#",
-        Lang::Json => return None,
-        Lang::Markdown => return None,
-    })
-}
-
-fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_' || c == b'$'
-}
-
-fn is_ident(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
-}
-
-/// 字符串字面量的结束位置(含引号);未闭合时到行尾
-fn scan_string(bytes: &[u8], start: usize) -> usize {
-    let quote = bytes[start];
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn next_non_space(bytes: &[u8], mut i: usize) -> Option<u8> {
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' => i += 1,
-            c => return Some(c),
-        }
-    }
-    None
-}
-
-/// 单行高亮:返回按起点升序、互不重叠的 (start, end, 类别);偏移为字节偏移
-pub fn line_spans(lang: Lang, line: &str) -> Vec<(usize, usize, Class)> {
-    let bytes = line.as_bytes();
-    let mut out: Vec<(usize, usize, Class)> = Vec::new();
-    let kw = keywords(lang);
-    let comment = line_comment(lang);
-    let markdown_heading = lang == Lang::Markdown && line.trim_start().starts_with('#');
-
-    // Markdown:标题整行按关键字处理,行内 `code` 按字符串
-    if markdown_heading {
-        out.push((0, line.len(), Class::Keyword));
-        return out;
-    }
-
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if let Some(m) = comment {
-            if line[i..].starts_with(m) {
-                out.push((i, bytes.len(), Class::Comment));
-                break;
-            }
-        }
-        if c == b'"'
-            || c == b'\''
-            || (matches!(lang, Lang::Js | Lang::Ts | Lang::Markdown) && c == b'`')
-        {
-            let end = scan_string(bytes, i);
-            let is_key = matches!(lang, Lang::Json | Lang::Toml | Lang::Yaml)
-                && matches!(next_non_space(bytes, end), Some(b':') | Some(b'='));
-            out.push((i, end, if is_key { Class::Key } else { Class::Str }));
-            i = end;
-            continue;
-        }
-        if c.is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric()
-                    || matches!(bytes[j], b'.' | b'_' | b'x' | b'X'))
-            {
-                j += 1;
-            }
-            out.push((i, j, Class::Number));
-            i = j;
-            continue;
-        }
-        if is_ident_start(c) {
-            let mut j = i + 1;
-            while j < bytes.len() && is_ident(bytes[j]) {
-                j += 1;
-            }
-            let word = &line[i..j];
-            if kw.contains(&word) {
-                out.push((i, j, Class::Keyword));
-            } else if matches!(lang, Lang::Toml | Lang::Yaml)
-                && matches!(next_non_space(bytes, j), Some(b':') | Some(b'='))
-                && bytes.get(j) != Some(&b' ')
-            {
-                // TOML/YAML 的键名(如 `name: x` / `name = x`)
-                out.push((i, j, Class::Key));
-            }
-            i = j;
-            continue;
-        }
-        // Markdown 行内代码
-        if lang == Lang::Markdown && c == b'`' {
-            let end = scan_string(bytes, i);
-            out.push((i, end, Class::Str));
-            i = end;
-            continue;
-        }
-        i += 1;
-    }
-    out
 }
 
 /// 围栏代码块上的语言标签 → 内置语言(不认识的返回 None,按纯文本处理)
@@ -379,23 +150,325 @@ pub fn lang_for_tag(tag: &str) -> Option<Lang> {
         "toml" => Lang::Toml,
         "yaml" | "yml" => Lang::Yaml,
         "markdown" | "md" => Lang::Markdown,
+        "sql" => Lang::Sql,
+        "bat" | "batch" | "cmd" | "dosbatch" => Lang::Bat,
+        "powershell" | "ps1" | "pwsh" | "posh" => Lang::Ps1,
         _ => return None,
     })
 }
 
-/// 整段文本(多行)的高亮区间:供 Markdown 代码块着色使用
+// ---------- syntect 解析引擎 ----------
+
+/// 文法集:反序列化需要几十毫秒,首次使用时加载一次,全局共享
+static SYNTAXES: std::sync::LazyLock<SyntaxSet> =
+    std::sync::LazyLock::new(two_face::syntax::extra_newlines);
+
+fn syntax_for(lang: Lang) -> Option<&'static SyntaxReference> {
+    // find_syntax_by_token 同时匹配名称与扩展名;过滤 "Plain Text" 兜底项
+    SYNTAXES
+        .find_syntax_by_token(lang.token())
+        .filter(|s| s.name != "Plain Text")
+}
+
+// ---------- JSON/YAML/TOML 键名识别(syntect 文法不区分键值,轻量前瞻补齐) ----------
+
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || c == b'$'
+}
+
+fn is_ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+
+fn next_non_space(bytes: &[u8], mut i: usize) -> Option<u8> {
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' => i += 1,
+            c => return Some(c),
+        }
+    }
+    None
+}
+
+/// 字符串字面量的结束位置(含引号);未闭合时到行尾
+fn scan_string(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// 键名语言:JSON/YAML 用 `:`,TOML 用 `=`/`:`
+fn key_lang(lang: Lang) -> bool {
+    matches!(lang, Lang::Json | Lang::Yaml | Lang::Toml)
+}
+
+/// 一次整份解析的产出:每行着色区间 + 每行结束时的解析状态
+type ParseDoc = (Vec<Vec<(u32, u32, Class)>>, Vec<Option<ParseState>>);
+
+/// scope → 类别/键名 的查找缓存(Scope 名全局不变,可安全复用)
+type ScopeCache = HashMap<Scope, Option<(Class, bool)>>;
+
+/// 对一行的 syntect 着色做键名修正:引号字符串/裸字后跟 `:`/`=` 的判为键名,
+/// 覆盖同区间的字符串着色(区间保持升序不重叠)
+fn refine_keys(lang: Lang, line: &str, spans: &mut Vec<(u32, u32, Class)>) {
+    if !key_lang(lang) {
+        return;
+    }
+    let bytes = line.as_bytes();
+    let sep_ok = |c: Option<u8>| c == Some(b':') || (lang == Lang::Toml && c == Some(b'='));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let key_end = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            scan_string(bytes, i)
+        } else if is_ident_start(bytes[i]) {
+            let mut j = i + 1;
+            while j < bytes.len() && is_ident(bytes[j]) {
+                j += 1;
+            }
+            j
+        } else {
+            i += 1;
+            continue;
+        };
+        if key_end > i && sep_ok(next_non_space(bytes, key_end)) {
+            let (ks, ke) = (i as u32, key_end as u32);
+            spans.retain(|(a, b, _)| *b <= ks || *a >= ke);
+            let pos = spans.partition_point(|(a, _, _)| *a < ks);
+            spans.insert(pos, (ks, ke, Class::Key));
+            i = key_end;
+            continue;
+        }
+        i = key_end.max(i + 1);
+    }
+}
+
+// ---------- PowerShell 兜底着色(fancy-regex 后端不含该文法) ----------
+
+fn ps1_patterns() -> &'static [regex::Regex; 5] {
+    static PATTERNS: std::sync::OnceLock<[regex::Regex; 5]> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            // 注释:# 到行尾
+            regex::Regex::new(r"(?:^|[\s])#.*$").expect("ps1 comment"),
+            // 字符串:'…' 与 "…"(含反引号转义的简化处理)
+            regex::Regex::new(r#""[^"]*"|'[^']*'"#).expect("ps1 string"),
+            // 数字
+            regex::Regex::new(r"\b\d[\d_]*(\.\d+)?([kKmMgGtTbB]?)\b").expect("ps1 number"),
+            // 关键字
+            regex::Regex::new(
+                r"(?i)\b(if|else|elseif|foreach|for|while|do|switch|function|filter|param|begin|process|end|try|catch|finally|return|throw|break|continue|in|trap|true|false|null)\b",
+            )
+            .expect("ps1 keyword"),
+            // 常见 Cmdlet(动-名 结构)与内置变量
+            regex::Regex::new(r"\b[A-Z][a-z]+-[A-Z][A-Za-z]+|\$\w+").expect("ps1 cmdlet"),
+        ]
+    })
+}
+
+/// PowerShell 行级着色(无跨行状态;here-string 等复杂结构不处理)
+fn ps1_line_spans(line: &str) -> Vec<(u32, u32, Class)> {
+    let classes = [
+        Class::Comment,
+        Class::Str,
+        Class::Number,
+        Class::Keyword,
+        Class::Keyword,
+    ];
+    let mut out: Vec<(u32, u32, Class)> = Vec::new();
+    for (re, class) in ps1_patterns().iter().zip(classes) {
+        for m in re.find_iter(line) {
+            let (a, b) = (m.start() as u32, m.end() as u32);
+            // 注释优先:行内出现注释后,其后的字符串/数字不再单独着色
+            if class == Class::Comment {
+                out.retain(|(sa, _, _)| *sa < a);
+            }
+            if out.iter().any(|(sa, sb, _)| a < *sb && *sa < b) {
+                continue;
+            }
+            out.push((a, b, class));
+        }
+    }
+    out.sort_by_key(|(a, _, _)| *a);
+    out
+}
+
+/// 按语言解析整份文本:syntect 文法优先,PS1 走行级兜底;返回行区间与每行结束状态
+fn parse_doc_lang(lang: Lang, text: &str) -> ParseDoc {
+    match syntax_for(lang) {
+        Some(syntax) => {
+            let (mut lines, states) = parse_doc(syntax, text);
+            if key_lang(lang) {
+                for (spans, line) in lines.iter_mut().zip(LinesWithEndings::from(text)) {
+                    let content = line.strip_suffix('\n').unwrap_or(line);
+                    refine_keys(lang, content, spans);
+                }
+            }
+            (lines, states)
+        }
+        None if lang == Lang::Ps1 => {
+            let mut lines = Vec::new();
+            let mut states = Vec::new();
+            for line in text.split_inclusive('\n') {
+                let content = line.strip_suffix('\n').unwrap_or(line);
+                lines.push(ps1_line_spans(content));
+                states.push(None); // 无跨行状态;增量重解析按全行重算
+            }
+            (lines, states)
+        }
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// scope 名 → 类别与是否键名;按包含关系匹配(Sublime scope 命名约定)
+///
+/// 键名单独标记:键名的 property-name scope 常在栈的外层(内层是
+/// string.quoted),分类时键名要跨全栈优先,不能让内层字符串抢先。
+fn classify(scope: &str) -> Option<(Class, bool)> {
+    if scope.contains("comment") {
+        return Some((Class::Comment, false));
+    }
+    // 引号是 punctuation.definition.string,同样落进字符串类
+    if scope.contains("string") {
+        return Some((Class::Str, false));
+    }
+    if scope.contains("constant.numeric") {
+        return Some((Class::Number, false));
+    }
+    if scope.contains("property-name")
+        || scope.contains("variable.other.key")
+        || scope.contains("entity.name.tag")
+    {
+        return Some((Class::Key, true));
+    }
+    if scope.contains("keyword")
+        || scope.contains("storage")
+        || scope.contains("variable.language")
+        || scope.contains("constant.language")
+        || scope.contains("support.function")
+        || scope.contains("support.type")
+        || scope.contains("entity.name.function")
+        || scope.contains("meta.preprocessor")
+    {
+        return Some((Class::Keyword, false));
+    }
+    None
+}
+
+/// 栈分类:键名 scope 跨全栈优先,其余内层 scope 优先(带缓存,Scope 名全局不变)
+fn span_class(scopes: &ScopeStack, cache: &mut ScopeCache) -> Option<Class> {
+    let mut general: Option<Class> = None;
+    let mut key: Option<Class> = None;
+    for s in scopes.as_slice().iter().rev() {
+        match cache.entry(*s).or_insert_with(|| classify(&s.to_string())) {
+            Some((Class::Key, true)) if key.is_none() => key = Some(Class::Key),
+            Some((class, false)) if general.is_none() => general = Some(*class),
+            _ => {}
+        }
+    }
+    key.or(general)
+}
+
+/// 一行的区间发射:相邻同类合并,偏移为行内字节偏移(含换行符位置)
+fn emit_spans(
+    range: Range<usize>,
+    scopes: &ScopeStack,
+    cache: &mut ScopeCache,
+    out: &mut Vec<(u32, u32, Class)>,
+) {
+    if range.is_empty() {
+        return;
+    }
+    let Some(class) = span_class(scopes, cache) else {
+        return;
+    };
+    if let Some((_, last_end, last_class)) = out.last_mut() {
+        if *last_end == range.start as u32 && *last_class == class {
+            *last_end = range.end as u32;
+            return;
+        }
+    }
+    out.push((range.start as u32, range.end as u32, class));
+}
+
+/// 整份文本逐行解析:返回每行的 (start, end, Class) 区间与每行结束时的解析状态
+///
+/// ParseState 跨行推进,块注释/多行字符串能正确延续;某行解析失败时该行不着色、
+/// 状态重置(None),后续行从头开始。
+fn parse_doc(syntax: &'static SyntaxReference, text: &str) -> ParseDoc {
+    let mut lines: Vec<Vec<(u32, u32, Class)>> = Vec::new();
+    let mut states: Vec<Option<ParseState>> = Vec::new();
+    let mut state = ParseState::new(syntax);
+    let mut scopes = ScopeStack::new();
+    let mut cache: ScopeCache = HashMap::new();
+    for line in LinesWithEndings::from(text) {
+        let mut spans: Vec<(u32, u32, Class)> = Vec::new();
+        match state.parse_line(line, &SYNTAXES) {
+            Ok(ops) => {
+                let mut cursor = 0usize;
+                for (index, op) in ops {
+                    emit_spans(cursor..index, &scopes, &mut cache, &mut spans);
+                    let _ = scopes.apply(&op);
+                    cursor = index;
+                }
+                emit_spans(cursor..line.len(), &scopes, &mut cache, &mut spans);
+                states.push(Some(state.clone()));
+            }
+            Err(_) => {
+                states.push(None);
+                state = ParseState::new(syntax);
+            }
+        }
+        lines.push(spans);
+    }
+    (lines, states)
+}
+
+/// 整份代码文件的行级高亮缓存:只读视图按行取用,区间为行内字节偏移
+#[derive(Debug, Default)]
+pub struct DocSpans {
+    lines: Vec<Vec<(u32, u32, Class)>>,
+}
+
+/// 预计算整份文本的行级着色(跨行状态正确)
+pub fn doc_spans(lang: Lang, text: &str) -> DocSpans {
+    DocSpans {
+        lines: parse_doc_lang(lang, text).0,
+    }
+}
+
+impl DocSpans {
+    /// 第 `line` 行(0 起)的着色区间;越界返回空
+    pub fn row(&self, line: usize) -> &[(u32, u32, Class)] {
+        self.lines.get(line).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+}
+
+/// 整段文本(多行)的高亮区间:供 Markdown 代码块着色使用(全文偏移)
 pub fn highlight_text(
     lang: Lang,
     text: &str,
     palette: CodePalette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    let (lines, _) = parse_doc_lang(lang, text);
     let mut out = Vec::new();
     let mut base = 0usize;
-    for line in text.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        for (a, b, class) in line_spans(lang, content) {
+    for (spans, line) in lines.iter().zip(text.split_inclusive('\n')) {
+        for (a, b, class) in spans {
             if b > a {
-                out.push((base + a..base + b, palette.style(class)));
+                out.push((
+                    base + *a as usize..base + *b as usize,
+                    palette.style(*class),
+                ));
             }
         }
         base += line.len();
@@ -569,39 +642,127 @@ impl CodePalette {
     }
 }
 
-/// 编辑器着色适配:把 [`line_spans`] 的逐行结果翻译成编辑器要求的样式区间
+/// 编辑器着色适配:syntect 逐行缓存 + 编辑后增量重解析
 ///
 /// 编辑器(base 的 code editor 模式)只管编辑与排版,语言着色通过本适配注入。
-/// 文本在每次编辑后由 [`InputHighlighter::update`] 缓存,渲染时按可见区间取用。
+/// 每行缓存区间与解析状态;编辑只从受影响行起重解析,连续两行状态与旧值一致
+/// 时复用旧行缓存(行数不变的前提下),大文件的击键开销为常数级。
 pub struct CodeHighlighter {
     lang: Lang,
+    syntax: Option<&'static SyntaxReference>,
+    /// PS1 兜底:无跨行状态,逐行独立着色
+    ps1_fallback: bool,
     palette: CodePalette,
     text: String,
     /// 每行起始字节偏移;行尾 = 下一个偏移减 1(跳掉 `\n`)
     line_starts: Vec<usize>,
+    /// 每行的着色区间(行内字节偏移)
+    spans: Vec<Vec<(u32, u32, Class)>>,
+    /// 每行解析结束时的状态;None = 该行出错(状态不可知,增量时跳过收敛复用)
+    states: Vec<Option<ParseState>>,
 }
 
 impl CodeHighlighter {
     pub fn new(lang: Lang, palette: CodePalette) -> Self {
         Self {
             lang,
+            syntax: syntax_for(lang),
+            ps1_fallback: lang == Lang::Ps1,
             palette,
             text: String::new(),
             line_starts: vec![0],
+            spans: Vec::new(),
+            states: Vec::new(),
         }
     }
 
-    /// 替换全文并重建行索引
+    /// 替换全文并全量重解析(打开/保存时调用,≤2MiB 一次性成本)
     pub fn set_text(&mut self, text: &str) {
         self.text.clear();
         self.text.push_str(text);
-        self.line_starts.clear();
-        self.line_starts.push(0);
-        for (i, b) in self.text.bytes().enumerate() {
-            if b == b'\n' {
-                self.line_starts.push(i + 1);
+        self.rebuild_line_starts();
+        let (spans, states) = parse_doc_lang(self.lang, &self.text);
+        self.spans = spans;
+        self.states = states;
+    }
+
+    /// 编辑后的增量重解析:受影响行起重扫,状态收敛后复用旧缓存
+    fn apply_edit(&mut self, text: &str, edit: InputEdit) {
+        if self.ps1_fallback {
+            self.set_text(text);
+            return;
+        }
+        let old_starts = std::mem::take(&mut self.line_starts);
+        let old_spans = std::mem::take(&mut self.spans);
+        let old_states = std::mem::take(&mut self.states);
+        self.text.clear();
+        self.text.push_str(text);
+        self.rebuild_line_starts();
+        let Some(syntax) = self.syntax else {
+            return;
+        };
+        // 受影响行 = 旧表里包含编辑起点的行;其后旧数据留作收敛比较与尾部复用
+        let first_line = old_starts
+            .partition_point(|&s| s <= edit.start_byte)
+            .saturating_sub(1)
+            .min(old_states.len());
+        let counts_match = old_starts.len() == self.line_starts.len();
+        let mut old_spans = old_spans;
+        let mut old_states = old_states;
+        let tail_spans = old_spans.split_off(first_line);
+        let tail_states = old_states.split_off(first_line);
+        let (mut spans, mut states) = (old_spans, old_states);
+
+        // 起始行的初始状态 = 上一行的结束状态(不可知则从头)
+        let mut state = match first_line
+            .checked_sub(1)
+            .and_then(|k| states.get(k))
+            .and_then(|s| s.as_ref())
+        {
+            Some(s) => s.clone(),
+            _ => ParseState::new(syntax),
+        };
+        let mut scopes = ScopeStack::new();
+        let mut cache: ScopeCache = HashMap::new();
+        let mut stable = 0usize;
+        for (li, line) in LinesWithEndings::from(&self.text).enumerate() {
+            if li < first_line {
+                continue;
+            }
+            let mut line_out: Vec<(u32, u32, Class)> = Vec::new();
+            match state.parse_line(line, &SYNTAXES) {
+                Ok(ops) => {
+                    let mut cursor = 0usize;
+                    for (index, op) in ops {
+                        emit_spans(cursor..index, &scopes, &mut cache, &mut line_out);
+                        let _ = scopes.apply(&op);
+                        cursor = index;
+                    }
+                    emit_spans(cursor..line.len(), &scopes, &mut cache, &mut line_out);
+                    states.push(Some(state.clone()));
+                }
+                Err(_) => {
+                    states.push(None);
+                    state = ParseState::new(syntax);
+                }
+            }
+            spans.push(line_out);
+            // 收敛:与旧表中同行(编辑点之后对齐)的结束状态一致
+            let old_idx = li - first_line;
+            if states.last() == tail_states.get(old_idx) {
+                stable += 1;
+            } else {
+                stable = 0;
+            }
+            if stable >= 2 && counts_match {
+                // 连续两行状态一致 ⇒ 后续解析结果不变,整段复用旧缓存
+                spans.extend_from_slice(&tail_spans[(old_idx + 1).min(tail_spans.len())..]);
+                states.extend_from_slice(&tail_states[(old_idx + 1).min(tail_states.len())..]);
+                break;
             }
         }
+        self.spans = spans;
+        self.states = states;
     }
 
     /// 当前全文长度(字节);仅测试用于校验样式区间覆盖
@@ -614,6 +775,16 @@ impl CodeHighlighter {
     #[cfg(test)]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    fn rebuild_line_starts(&mut self) {
+        self.line_starts.clear();
+        self.line_starts.push(0);
+        for (i, b) in self.text.bytes().enumerate() {
+            if b == b'\n' {
+                self.line_starts.push(i + 1);
+            }
+        }
     }
 
     /// 计算 `range` 内完整覆盖的样式区间(未着色的缺口用默认样式补齐)
@@ -651,10 +822,9 @@ impl CodeHighlighter {
                 .unwrap_or(len)
                 .min(len);
             if ls < le && le > start {
-                let line = &self.text[ls..le];
-                for (a, b, class) in line_spans(self.lang, line) {
-                    let a = (ls + a).max(start);
-                    let b = (ls + b).min(le).min(end);
+                for (a, b, class) in self.spans.get(li).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    let a = (ls + *a as usize).max(start);
+                    let b = (ls + *b as usize).min(le).min(end);
                     if a >= b {
                         continue;
                     }
@@ -663,7 +833,7 @@ impl CodeHighlighter {
                         out.push((cursor..a, HighlightStyle::default()));
                     }
                     if b > a {
-                        out.push((a..b, self.palette.style(class)));
+                        out.push((a..b, self.palette.style(*class)));
                         cursor = b;
                     }
                 }
@@ -684,13 +854,16 @@ impl InputHighlighter for CodeHighlighter {
 
     fn update(
         &mut self,
-        _edit: Option<InputEdit>,
+        edit: Option<InputEdit>,
         text: &Rope,
         _folding: bool,
         _window: &mut Window,
         _cx: &mut Context<EditorState>,
     ) {
-        self.set_text(&text.to_string());
+        match edit {
+            Some(e) => self.apply_edit(&text.to_string(), e),
+            None => self.set_text(&text.to_string()),
+        }
     }
 
     fn styles(
@@ -709,6 +882,20 @@ impl InputHighlighter for CodeHighlighter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::base::input::Point;
+
+    fn test_palette() -> CodePalette {
+        CodePalette::from_theme(crate::theme::palette(true))
+    }
+
+    /// 行内区间是否覆盖了指定类别(按范围重叠判定,容忍精确边界差异)
+    fn classes_overlapping(spans: &[(u32, u32, Class)], range: (usize, usize)) -> Vec<Class> {
+        spans
+            .iter()
+            .filter(|(a, b, _)| (*a as usize) < range.1 && (*b as usize) > range.0)
+            .map(|(_, _, c)| *c)
+            .collect()
+    }
 
     #[test]
     fn detects_language_by_extension() {
@@ -717,97 +904,208 @@ mod tests {
         assert_eq!(lang_for_path("x.yaml"), Some(Lang::Yaml));
         assert_eq!(lang_for_path("app.log"), None);
         assert_eq!(lang_for_path("Makefile"), None);
+        assert_eq!(lang_for_path("query.sql"), Some(Lang::Sql));
+        assert_eq!(lang_for_path("setup.bat"), Some(Lang::Bat));
+        assert_eq!(lang_for_path("run.cmd"), Some(Lang::Bat));
+        assert_eq!(lang_for_path("deploy.ps1"), Some(Lang::Ps1));
+        assert_eq!(lang_for_path("mod.psm1"), Some(Lang::Ps1));
     }
 
     #[test]
     fn json_line_highlights_key_string_number() {
-        let spans = line_spans(Lang::Json, r#"  "name": "logview", "n": 42, "ok": true"#);
-        assert!(spans.contains(&(2, 8, Class::Key)), "{spans:?}");
-        assert!(spans.contains(&(10, 19, Class::Str)), "{spans:?}");
-        assert!(spans.contains(&(26, 28, Class::Number)), "{spans:?}");
-        assert!(spans.iter().any(|s| s.2 == Class::Keyword), "{spans:?}");
+        let spans = doc_spans(Lang::Json, r#"  "name": "logview", "n": 42, "ok": true"#);
+        let row = spans.row(0);
+        assert!(
+            classes_overlapping(row, (2, 8)).contains(&Class::Key),
+            "{row:?}"
+        );
+        assert!(
+            classes_overlapping(row, (10, 19)).contains(&Class::Str),
+            "{row:?}"
+        );
+        assert!(
+            classes_overlapping(row, (26, 28)).contains(&Class::Number),
+            "{row:?}"
+        );
+        assert!(row.iter().any(|s| s.2 == Class::Keyword), "{row:?}");
     }
 
     #[test]
     fn rust_line_highlights_keyword_fn_and_comment() {
-        let spans = line_spans(Lang::Rust, "pub fn main() { // 入口");
-        assert!(spans.contains(&(0, 3, Class::Keyword)), "{spans:?}");
-        assert!(spans.contains(&(4, 6, Class::Keyword)), "{spans:?}");
-        assert_eq!(spans.last().map(|s| s.2), Some(Class::Comment));
+        let spans = doc_spans(Lang::Rust, "pub fn main() { // 入口");
+        let row = spans.row(0);
+        assert!(
+            classes_overlapping(row, (0, 3)).contains(&Class::Keyword),
+            "{row:?}"
+        );
+        assert!(
+            classes_overlapping(row, (4, 6)).contains(&Class::Keyword),
+            "{row:?}"
+        );
+        assert!(
+            classes_overlapping(row, (16, 18)).contains(&Class::Comment),
+            "{row:?}"
+        );
     }
 
     #[test]
     fn python_comment_and_string() {
-        let spans = line_spans(Lang::Python, "def f(x):  # 注释\n");
-        assert_eq!(spans.first().map(|s| s.2), Some(Class::Keyword));
-        assert!(spans.iter().any(|s| s.2 == Class::Comment), "{spans:?}");
+        let spans = doc_spans(Lang::Python, "def f(x):  # 注释");
+        let row = spans.row(0);
+        assert_eq!(
+            classes_overlapping(row, (0, 3)).first(),
+            Some(&Class::Keyword)
+        );
+        assert!(
+            classes_overlapping(row, (11, 13)).contains(&Class::Comment),
+            "{row:?}"
+        );
     }
 
     #[test]
-    fn spans_are_ordered_and_within_line() {
-        for (lang, line) in [
-            (Lang::Rust, r#"let s = "a\"b"; // x"#),
-            (Lang::Json, r#"{"k": [1, 2, true]}"#),
-            (Lang::Yaml, "key: value # c"),
-        ] {
-            let spans = line_spans(lang, line);
-            let mut last = 0;
-            for (s, e, _) in spans {
-                assert!(s >= last && e > s && e <= line.len(), "{lang:?} {line:?}");
-                last = e;
-            }
+    fn sql_keywords_and_strings() {
+        let spans = doc_spans(
+            Lang::Sql,
+            "SELECT name, age FROM users WHERE id = 1; -- 备注",
+        );
+        let row = spans.row(0);
+        assert!(
+            classes_overlapping(row, (0, 6)).contains(&Class::Keyword),
+            "{row:?}"
+        );
+        assert!(
+            classes_overlapping(row, (39, 40)).contains(&Class::Number),
+            "{row:?}"
+        );
+        assert!(
+            classes_overlapping(row, (42, 44)).contains(&Class::Comment),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn bat_and_powershell_have_comments() {
+        // Batch 文法把 REM 词本身标为关键字,注释从其后开始
+        let bat = doc_spans(Lang::Bat, "REM 初始化\n@echo off");
+        assert!(
+            classes_overlapping(bat.row(0), (4, 8)).contains(&Class::Comment),
+            "{:?}",
+            bat.row(0)
+        );
+        let ps1 = doc_spans(Lang::Ps1, "# 注释\nGet-Process");
+        assert!(
+            classes_overlapping(ps1.row(0), (0, 2)).contains(&Class::Comment),
+            "{:?}",
+            ps1.row(0)
+        );
+        assert!(!ps1.row(1).is_empty(), "PowerShell 函数应有任意着色");
+    }
+
+    /// syntect 升级的核心收益:块注释跨行延续(旧逐行实现做不到)
+    #[test]
+    fn block_comment_spans_lines() {
+        let text = "let a = 1; /* 多行\n注释继续 */\nlet b = 2;\n";
+        let spans = doc_spans(Lang::Rust, text);
+        assert!(
+            classes_overlapping(spans.row(1), (0, 5)).contains(&Class::Comment),
+            "第二行应整体在注释内:{:?}",
+            spans.row(1)
+        );
+        assert!(
+            classes_overlapping(spans.row(2), (0, 3)).contains(&Class::Keyword),
+            "注释结束后的行应恢复正常着色:{:?}",
+            spans.row(2)
+        );
+    }
+
+    fn test_edit(start: usize, old_end: usize, new_end: usize) -> InputEdit {
+        InputEdit {
+            start_byte: start,
+            old_end_byte: old_end,
+            new_end_byte: new_end,
+            start_position: Point { row: 0, column: 0 },
+            old_end_position: Point { row: 0, column: 0 },
+            new_end_position: Point { row: 0, column: 0 },
         }
     }
 
-    fn test_palette() -> CodePalette {
-        CodePalette::from_theme(crate::theme::palette(true))
+    /// 样式区间必须升序、不重叠且铺满请求区间
+    fn assert_cover(hl: &CodeHighlighter, range: Range<usize>) {
+        let seg = hl.styles_in(range.clone());
+        assert_eq!(seg.first().map(|(r, _)| r.start), Some(range.start));
+        assert_eq!(seg.last().map(|(r, _)| r.end), Some(range.end));
+        let mut pos = range.start;
+        for (r, _) in &seg {
+            assert_eq!(r.start, pos, "{seg:?}");
+            assert!(r.end > r.start, "{seg:?}");
+            pos = r.end;
+        }
     }
 
     #[test]
     fn highlighter_styles_cover_the_whole_range() {
         let mut hl = CodeHighlighter::new(Lang::Rust, test_palette());
-        hl.set_text("fn main() {\n    let x = 1; // c\n}\n");
-        let all = hl.styles_in(0..hl.len());
-        let mut pos = 0usize;
-        for (r, _) in &all {
-            assert_eq!(r.start, pos, "{all:?}");
-            assert!(r.end > r.start, "{all:?}");
-            pos = r.end;
-        }
-        assert_eq!(pos, hl.len());
-        // 行首 `fn` 是关键字色
-        assert_eq!(
-            all.first().and_then(|(_, s)| s.color),
-            Some(hl.palette.keyword)
+        hl.set_text("fn main() { // 中文注释 🚀\nlet x = 1;\n}\n");
+        assert_cover(&hl, 0..hl.len());
+    }
+
+    #[test]
+    fn highlighter_incremental_edit_keeps_coverage() {
+        let mut hl = CodeHighlighter::new(Lang::Rust, test_palette());
+        hl.set_text("aaa\nbbb\nccc\n");
+        // 把 "bbb" 改成 "bxx /* c" 并在下一行延续注释:跨行状态必须随之更新
+        let new_text = "aaa\nbxx /* c\nd */\nccc\n";
+        hl.apply_edit(new_text, test_edit(4, 7, 14));
+        assert_eq!(hl.text(), new_text);
+        assert_cover(&hl, 0..hl.len());
+        let spans = &hl.spans;
+        assert!(
+            spans
+                .get(1)
+                .map(|s| s.iter().any(|(_, _, c)| *c == Class::Comment))
+                == Some(true),
+            "编辑行应有注释:{:?}",
+            spans.get(1)
         );
     }
 
     #[test]
-    fn highlighter_clips_to_requested_range() {
-        let mut hl = CodeHighlighter::new(Lang::Json, test_palette());
-        hl.set_text("{\n  \"name\": \"logview\",\n  \"n\": 42\n}\n");
-        let seg = hl.styles_in(4..18);
-        assert_eq!(seg.first().map(|(r, _)| r.start), Some(4), "{seg:?}");
-        assert_eq!(seg.last().map(|(r, _)| r.end), Some(18), "{seg:?}");
-        let mut pos = 4usize;
-        for (r, _) in &seg {
-            assert_eq!(r.start, pos, "{seg:?}");
-            pos = r.end;
+    fn highlighter_multibyte_ranges_never_panic() {
+        let mut hl = CodeHighlighter::new(Lang::Rust, test_palette());
+        hl.set_text("fn main() { let 变量 = \"值\"; // 🚀\n}\n");
+        // 任意区间(含字符中间)都不 panic 且落在字符边界
+        for start in 0..hl.len() {
+            let seg = hl.styles_in(start..hl.len());
+            if let Some((r, _)) = seg.first() {
+                assert!(hl.text().is_char_boundary(r.start), "start={start}");
+            }
         }
     }
 
+    /// 回归:注释/字符串之外的裸多字节字符不得 panic
     #[test]
-    fn highlighter_handles_multibyte_text() {
-        let mut hl = CodeHighlighter::new(Lang::Rust, test_palette());
-        hl.set_text("fn main() { // 中文注释 🚀\n}\n");
-        let all = hl.styles_in(0..hl.len());
-        assert_eq!(all.last().map(|(r, _)| r.end), Some(hl.len()));
-        // 任意区间不 panic 且落在字符边界
-        for start in 0..hl.len() {
-            let seg = hl.styles_in(start..hl.len());
-            assert!(hl
-                .text()
-                .is_char_boundary(seg.first().map(|(r, _)| r.start).unwrap_or(hl.len())));
+    fn bare_multibyte_outside_strings_and_comments_is_safe() {
+        let cases = [
+            (Lang::Python, "日志 = get_logger()"),
+            (Lang::Yaml, "title: 中文值"),
+            (Lang::Rust, "let 变量 = 1; // 注释 🚀"),
+            (Lang::Toml, "name = 张三"),
+            (Lang::Sh, "echo 你好"),
+            (Lang::Js, "const x = 变量; // λ"),
+            (Lang::Markdown, "这是**普通**文本段落"),
+            (Lang::Sql, "SELECT 备注 FROM 日志表;"),
+            (Lang::Bat, "echo 你好 > log.txt"),
+            (Lang::Ps1, "Write-Host 中文消息"),
+        ];
+        for (lang, line) in cases {
+            let spans = doc_spans(lang, line);
+            for (a, b, _) in spans.row(0) {
+                assert!(
+                    line.is_char_boundary(*a as usize) && line.is_char_boundary(*b as usize),
+                    "{lang:?} {line:?} 区间 {a}..{b} 切进字符中间"
+                );
+            }
+            let _ = highlight_text(lang, line, test_palette());
         }
     }
 
@@ -824,6 +1122,9 @@ mod tests {
         assert_eq!(lang_for_tag("rust"), Some(Lang::Rust));
         assert_eq!(lang_for_tag("JS"), Some(Lang::Js));
         assert_eq!(lang_for_tag("bash"), Some(Lang::Sh));
+        assert_eq!(lang_for_tag("sql"), Some(Lang::Sql));
+        assert_eq!(lang_for_tag("bat"), Some(Lang::Bat));
+        assert_eq!(lang_for_tag("powershell"), Some(Lang::Ps1));
         assert_eq!(lang_for_tag("no-such-lang"), None);
     }
 

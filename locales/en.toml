@@ -60,6 +60,9 @@
 "code.save" = "Save changes (⌘S)"
 "code.too_large" = "Document too large; showing source"
 
+# ---- encoding ----
+"encoding.auto" = "Auto detect"
+
 # ---- tab ----
 "tab.close_others" = "Close others"
 "tab.close.tip" = "Close tab"
@@ -349,6 +352,7 @@
 # ---- error ----
 "error.port_invalid" = "Invalid port: {e}"
 "error.save_failed" = "Save failed: {e}"
+"error.file_read" = "Failed to read file: {e}"
 
 # ---- ssh ----
 "ssh.host.user" = "{host}:{port} · user {user}"

@@ -60,6 +60,9 @@
 "code.save" = "保存修改(⌘S)"
 "code.too_large" = "文档较大,已显示源码"
 
+# ---- encoding ----
+"encoding.auto" = "自动检测"
+
 # ---- tab ----
 "tab.close_others" = "关闭其他"
 "tab.close.tip" = "关闭标签页"
@@ -349,6 +352,7 @@
 # ---- error ----
 "error.port_invalid" = "端口无效: {e}"
 "error.save_failed" = "保存失败:{e}"
+"error.file_read" = "读取文件失败:{e}"
 
 # ---- ssh ----
 "ssh.host.user" = "{host}:{port} · 用户 {user}"

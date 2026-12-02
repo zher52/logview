@@ -39,7 +39,8 @@ Rust + GPUI 原生桌面日志查看器（无 WebView），交互参考 Chrome D
 - [x] **链接识别**:行内 URL、POSIX/Windows 绝对路径、相对日志路径(`xxx/yyy.log`)可点击 → 新标签页打开;SSH 标签内点击路径继承当前主机/凭据;URL 右键可「在浏览器打开」;整行 JSON 带 `{}` 徽标 → pretty 新标签打开
 - [x] **拖入打开**:把文件从 Finder/资源管理器拖进窗口即打开(支持一次拖入多个,拖入时窗口有覆盖提示)
 - [x] **系统级打开集成**:macOS 打包为 .app 后,可在 Finder 右键 `.log/.out/.err/.txt` →「打开方式 → 日志查看器」,或双击关联文件;Windows msi 安装后写入「打开方式」注册(ProgID + `OpenWithProgids`,不静默抢占默认关联);Linux `install.sh` 安装 `.desktop` 后同样可在「打开方式」中选择。也支持 `open -a 日志查看器.app 文件` 与 CLI `logview 文件...`。
-- [x] **代码/配置文件视图**:打开 `.json/.rs/.py/.js/.ts/.go/.c/.cpp/.java/.sh/.toml/.yaml/.md` 等文件时按代码格式逐行高亮(只读),工具栏可切换「编辑」并用 `⌘S` 保存(行号 + 语法着色,不做补全/LSP);超过 2 MiB 的文件按日志文件打开,不进代码视图。**Markdown**:只读态直接渲染预览(标题/列表/表格/引用/代码块/链接,围栏代码块按语言着色),点「编辑」显示源码;本地图片按文档所在目录解析并解码 `%20` 等转义,指向不存在文件的图片改写为 `⚠ 图片缺失:路径`;预览上限 512 KiB,超出回落源码着色
+- [x] **代码/配置文件视图**:打开代码/配置文件时按语法高亮(只读),工具栏可切换「编辑」并用 `⌘S` 保存(行号 + 语法着色,不做补全/LSP);超过 2 MiB 的文件按日志文件打开,不进代码视图。**支持的语言(16 种,按扩展名识别)**:JSON(`.json`)、Rust(`.rs`)、Python(`.py/.pyi`)、JavaScript(`.js/.jsx/.mjs/.cjs`)、TypeScript(`.ts/.tsx`)、Go(`.go`)、C(`.c/.h`)、C++(`.cc/.cpp/.cxx/.hpp/.hh/.hxx`)、Java(`.java`)、Shell(`.sh/.bash/.zsh`)、TOML(`.toml`)、YAML(`.yml/.yaml`)、Markdown(`.md/.markdown`)、SQL(`.sql`)、Batch(`.bat/.cmd`)、PowerShell(`.ps1/.psm1/.psd1`)。着色引擎为 syntect(Sublime TextMate 文法,五类着色:注释/字符串/数字/关键字/键名),块注释、多行字符串等跨行结构正确延续;JSON/YAML/TOML 的键名用轻量前瞻识别;PowerShell 文法被纯 Rust regex 后端排除,以正则做行级兜底(here-string 等复杂结构不识别);未知扩展名按日志打开,二进制文件(NUL 或控制字符占比过高)不进代码视图。**Markdown**:只读态直接渲染预览(标题/列表/表格/引用/代码块/链接,围栏代码块按语言着色),点「编辑」显示源码;本地图片按文档所在目录解析并解码 `%20` 等转义,指向不存在文件的图片改写为 `⚠ 图片缺失:路径`;预览上限 512 KiB,超出回落源码着色
+- [x] **字符编码**:日志源(本地/SSH/HTTP/命令)在 worker 侧流式解码为 UTF-8,时间线聚合时每个来源独立判定互不影响。自动识别顺序:BOM(UTF-8/UTF-16LE/UTF-16BE)→ 严格 UTF-8(直通,零转换)→ chardetng 猜测(小样本辅以零替换结构校验,中文优先 GB18030),猜测不出时兜底 Windows-1252;状态栏显示当前编码。识别失效时手动切换:单源标签与代码标签用工具栏「编码」下拉(自动检测 / UTF-8 / UTF-16LE/BE / GB18030 / Big5 / Shift_JIS / EUC-JP / EUC-KR / Windows-1252/1251 / KOI8-R),时间线在来源条逐源切换;切换后重建该源从头加载,时间线会先抽掉该源旧行再并入新数据。代码标签保存时按文件原编码回写(UTF-8 BOM 保留);命令流缓存(spool)自解码后均为 UTF-8,暂停/回放语义不变
 - [x] **大文件友好**:虚拟滚动只渲染可见行;初始加载头部(默认 4MB),banner 提供「加载全部 / 跳到末尾(取尾部 2MB,行对齐)」。命令源通过本机临时缓存获得同样的历史、暂停与跳转语义
 - [x] **界面主题**:自动跟随系统亮暗模式并实时切换;整体视觉基于 antd v5 设计令牌(主色/中性色阶/语义色/圆角/间距体系)构建
 - [x] **主题色可自定义**:设置 → 外观与显示 → 主题色(默认 antd 蓝;暗色主题自动切换深色变体,所有主色元素跟随)
@@ -233,7 +234,9 @@ Tail Worker 线程 × 每标签(轮询 size → 分块增量读,1MB/块,每周�
 | `app_view.rs` | 主视图:标签栏、工具栏(检索/级别 chips/配置选择器)、日志区虚拟滚动与着色、打开源/设置对话框、消息轮询、最近打开、快捷键 |
 | `theme.rs` | antd v5 风格暗/亮双配色令牌、字号与行高系统 |
 | `assets.rs` | 内置图标 SVG 表(ionicons 子集,含 GitHub 标志,工具栏/设置用它),其余路径回退到 gpui-kit 图标库 |
+| `code.rs` | 代码/配置文件识别与语法高亮(syntect + two-face 文法,16 种语言;PS1 正则兜底)、Markdown 渲染辅助、大小限制 |
 | `code_input.rs` | 正则代码框的词法着色 |
+| `encoding.rs` | 字符编码清单与流式解码(encoding_rs + chardetng,BOM/UTF-8 直通/自动猜测),worker 侧每来源独立解码 |
 | `level.rs` | Level 常量与别名映射、LevelConfig/Rule、Engine(正则编译与逐行判定) |
 | `lines.rs` | LineStore:字节流→行(按 `\n` 切分,天然 UTF-8 断字安全)、计数、行数上限 |
 | `search.rs` | 检索状态机与匹配器(文本/正则,高亮区间) |
@@ -302,7 +305,8 @@ Linux:打包产物内含 `.desktop`(`Exec=logview %f`),`./install.sh` 安装后�
 - [x] Windows 安装包(`logview-windows-x64.msi`):每用户安装到 `%LOCALAPPDATA%\LogViewer`,开始菜单快捷方式、卸载入口与「打开方式」注册;便携 zip 保留
 - [x] 命令源(本地 / SSH 执行命令,内置 adb / journalctl / docker / kubectl / tail 预设;输出落本机 spool,暂停与「跳到末尾」不丢日志)
 - [x] 「关于」页与检查更新(版本 + 构建提交 + 许可证 + 开源组件清单;检查更新只跳下载页,不上传本地数据)
-- [x] 代码 / 配置逐行高亮与 Markdown 预览(工具栏「编辑」+ `⌘S` 保存;本地图片按文档目录解析)
+- [x] 代码 / 配置语法高亮(16 种语言)与 Markdown 预览(工具栏「编辑」+ `⌘S` 保存;本地图片按文档目录解析)
+- [x] 字符编码自动识别与手动切换(BOM/UTF-8/chardetng;单源与时间线逐源独立;状态栏显示)
 - [x] 中文 / English / Русский 三语界面(语义 ID + `locales/*.toml`,编译期校验三语键一致)
 - [x] 长行折行模式(默认开启,工具栏可切换;关闭时按单行渲染)
 - [x] SSH 主机密钥校验与未知主机 TOFU 确认(密钥不一致直接拒绝)

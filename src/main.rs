@@ -11,6 +11,7 @@ mod assets;
 mod code;
 mod code_input;
 mod command;
+mod encoding;
 mod i18n;
 mod level;
 mod lines;

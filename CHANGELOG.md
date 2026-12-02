@@ -2,6 +2,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+## [0.7.6] - 2026-12-02
+
+### Added
+
+- 字符编码支持：日志源与文件自动识别编码（BOM → 严格 UTF-8 → chardetng 猜测，中文优先 GB18030，兜底 Windows-1252），worker 侧流式解码，状态栏显示当前编码；识别失效时可在工具栏「编码」下拉手动切换（UTF-8 / UTF-16LE/BE / GB18030 / Big5 / Shift_JIS / EUC-JP / EUC-KR / Windows-1252/1251 / KOI8-R），切换后从头重新加载；时间线聚合的每个来源独立判定与切换，来源条逐源操作，切换后抽掉该源旧行再并入新数据；代码标签保存时按原编码回写（UTF-8 BOM 保留）。
+- 代码视图新增 SQL（`.sql`）、Batch（`.bat/.cmd`）、PowerShell（`.ps1/.psm1/.psd1`）三种语法支持。
+
+### Changed
+
+- 代码视图语法着色从手写逐行词法器迁移到 syntect 引擎（two-face 文法包）：块注释、多行字符串等跨行结构正确延续着色；JSON/YAML/TOML 键名以轻量前瞻识别保持原有五类配色；PowerShell 文法被纯 Rust regex 后端排除，改用正则行级兜底；编辑器着色带增量重解析（受影响行起重扫、状态收敛后复用缓存），大文件击键开销为常数级。
+
+### Fixed
+
+- 代码视图：文件里出现注释/字符串之外的裸多字节字符（如中文标识符 `let 变量 = 1`、YAML 未加引号的 `title: 中文值`）时，语法着色在字符中间切分导致应用崩溃；随 syntect 迁移该手写扫描逻辑已整体移除，不再 panic，并保留多字节回归测试。
+
 ## [0.7.5] - 2026-12-01
 
 ### Added

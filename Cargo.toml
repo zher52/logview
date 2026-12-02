@@ -1,6 +1,6 @@
 [package]
 name = "logview"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 rust-version = "1.92"
 description = "日志查看器(GPUI 版):本地/SSH/HTTP 日志源,正则级别分析、检索过滤、自动追加、链接识别"
@@ -42,6 +42,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Linux 窗口图标:把 assets/linux/logview.png 解码成 RgbaImage 交给 GPUI(X11 的 _NET_WM_ICON)。
 # png feature 已由 gpui 依赖开启,这里只显式声明本 crate 直接使用的解码入口。
 image = { version = "0.25", default-features = false, features = ["png"] }
+# 代码视图语法高亮引擎(Sublime TextMate 文法,纯 Rust regex 后端,无 C 依赖)。
+# 与 gpui-component 内置 syntect 后端同版本同 feature,共享同一份编译产物;
+# 文法包用 two-face(default + 扩展集),覆盖 SQL/Batch/PowerShell/TOML 等。
+syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
+# 字符编码:Mozilla 的编码实现(Firefox 同款)与配套探测器,worker 流式解码为 UTF-8
+encoding_rs = "0.8"
+chardetng = "0.1"
 
 # ssh2 → libssh2 在 macOS 上默认链接系统/Homebrew 的 OpenSSL,产物会依赖
 # /usr/local/opt/openssl@X 这类绝对路径(用户机器上没有就打不开);跨架构构建也找不到对应

@@ -16,11 +16,12 @@ use std::collections::{BTreeMap, HashMap};
 use gpui_kit::base::input::{Editor, EditorState, InputHighlighter, InputHighlighterFactory};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::SelectableText;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{
     Input, InputContentType, InputEvent, InputState, NumberInput, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::Colorize;
@@ -130,6 +131,10 @@ struct TlSrc {
     no_follow: bool,
     /// 历史加载已完成(有 Follow 能力的源保持 false)
     done: bool,
+    /// 该源已判定的编码名("UTF-8"/"GB18030"/…);None = 尚未判定
+    encoding: Option<String>,
+    /// 用户显式选择的编码(None = 自动识别;切换后重建 worker)
+    encoding_choice: Option<String>,
 }
 
 /// 菜单栏动作(macOS):关于 / 设置 / 帮助 / 退出
@@ -338,6 +343,10 @@ pub struct Tab {
     pending_scroll_top: bool,
     /// 命令退出提示(文案, 是否异常);有新输出时清除
     exit_note: Option<(String, bool)>,
+    /// 日志源已判定的编码名("UTF-8"/"GB18030"/…);None = 尚未判定
+    encoding: Option<String>,
+    /// 用户显式选择的编码(None = 自动识别;切换后重建 worker)
+    encoding_choice: Option<String>,
     /// 时间线合并:多个来源共用一个行存储(Some = 时间线标签,空表示还没有来源)
     timeline: Option<Vec<TlSrc>>,
     /// 由聚合生成的时间线所保留的原标签快照(非空才提供「取消聚合」)
@@ -361,6 +370,14 @@ pub struct CodeDoc {
     lang: Option<crate::code::Lang>,
     /// 当前文本(进入编辑的初始值,保存后同步)
     text: String,
+    /// 整份文本的行级着色缓存(syntect 跨行状态;与 store 行一一对应)
+    spans: crate::code::DocSpans,
+    /// 打开/切换时解析出的编码名("UTF-8"/"GB18030"/…;保存按此回写)
+    encoding: &'static str,
+    /// 原文件带 UTF-8 BOM(保存时保留)
+    bom: bool,
+    /// 用户显式选择的编码(None = 自动识别)
+    encoding_choice: Option<String>,
     /// 代码编辑器(首次进入编辑时创建,带行号与语法着色)
     editor: Option<Entity<EditorState>>,
     /// 当前是否处于编辑态
@@ -430,6 +447,7 @@ impl Tab {
             settings.poll_ms,
             settings.initial_mb << 20,
             settings.tail_mb << 20,
+            None, // 编码自动识别
         );
         let title = params.label();
         let mut enabled_ids = Self::default_enabled(settings);
@@ -502,6 +520,8 @@ impl Tab {
             stream,
             pending_scroll_top: false,
             exit_note: None,
+            encoding: None,
+            encoding_choice: None,
             timeline: None,
             agg_src: Vec::new(),
             stamp,
@@ -570,6 +590,8 @@ impl Tab {
             stream: false,
             pending_scroll_top: false,
             exit_note: None,
+            encoding: None,
+            encoding_choice: None,
             timeline: None,
             agg_src: Vec::new(),
             stamp: Stamper::new(ts.clone(), None, crate::timestamps::local_offset_secs()),
@@ -622,11 +644,14 @@ impl Tab {
     }
 
     /// 代码/文本文件标签页:不启动 worker,按语言逐行高亮(只读;可按需切换编辑)
+    #[allow(clippy::too_many_arguments)]
     fn code_file(
         settings: &Settings,
         path: &str,
         lang: crate::code::Lang,
         text: &str,
+        encoding: &'static str,
+        bom: bool,
         rev: u64,
         shared: &mut SharedEngines,
     ) -> Tab {
@@ -653,13 +678,30 @@ impl Tab {
             path: std::path::PathBuf::from(path),
             lang: Some(lang),
             text: text.to_string(),
+            spans: crate::code::doc_spans(lang, text),
+            encoding,
+            bom,
+            encoding_choice: None,
             editor: None,
             editing: false,
         });
         t
     }
 
-    /// 可识别为代码/配置文件时构造代码标签;读不到文本(二进制/无权限)返回 None
+    /// 解码后的文本是否像二进制(控制字符占比过高),是则按日志文件打开
+    fn looks_binary(s: &str) -> bool {
+        let mut ctrl = 0usize;
+        for &b in s.as_bytes() {
+            if b == 0 || (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r') {
+                ctrl += 1;
+            }
+        }
+        ctrl * 20 > s.len().max(1)
+    }
+
+    /// 可识别为代码/配置文件时构造代码标签;二进制/无权限返回 None
+    ///
+    /// 编码自动识别:BOM → 严格 UTF-8 → chardetng;失效后可在工具栏手动切换。
     fn try_code_tab(
         settings: &Settings,
         path: &str,
@@ -667,14 +709,22 @@ impl Tab {
         shared: &mut SharedEngines,
     ) -> Option<Tab> {
         let lang = crate::code::lang_for_path(path)?;
+        let bytes = std::fs::read(path).ok()?;
         // 大文件按日志文件加载:编辑器和整份文本着色不适合超大文件
-        if let Ok(meta) = std::fs::metadata(path) {
-            if meta.len() > crate::code::MAX_CODE_BYTES {
-                return None;
-            }
+        if bytes.len() as u64 > crate::code::MAX_CODE_BYTES {
+            return None;
         }
-        let text = std::fs::read_to_string(path).ok()?;
-        Some(Tab::code_file(settings, path, lang, &text, rev, shared))
+        let mut dec = crate::encoding::StreamDecoder::new(None);
+        let decoded = dec.push(&bytes, true);
+        let encoding = dec.encoding_name().unwrap_or("UTF-8");
+        let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        let text = String::from_utf8(decoded).ok()?;
+        if Self::looks_binary(&text) {
+            return None;
+        }
+        Some(Tab::code_file(
+            settings, path, lang, &text, encoding, bom, rev, shared,
+        ))
     }
 
     fn compile_search(&mut self) {
@@ -1805,16 +1855,20 @@ fn measure_row_height(
 
 /// 合并检索高亮与链接样式:按边界切分,输出升序、互不重叠的区间
 /// (SelectableText::highlights 要求区间有序且不重叠)
-/// 代码视图一行的高亮:语法制色(不叠加链接)
+/// 代码视图一行的高亮:取整份文本预计算的行级着色(syntect 跨行状态),映射主题色
+///
+/// 区间为行内字节偏移,可能延伸到换行符位置,裁剪到行内容长度内。
 fn code_row_highlights(
-    lang: crate::code::Lang,
-    text: &str,
+    spans: &crate::code::DocSpans,
+    row: usize,
+    row_len: usize,
     pal: &'static Palette,
 ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
     use crate::code::Class;
-    crate::code::line_spans(lang, text)
-        .into_iter()
-        .map(|(s, e, class)| {
+    spans
+        .row(row)
+        .iter()
+        .filter_map(|(s, e, class)| {
             let color = match class {
                 Class::Comment => pal.code_comment,
                 Class::Str => pal.code_str,
@@ -1822,13 +1876,17 @@ fn code_row_highlights(
                 Class::Keyword => pal.code_kw,
                 Class::Key => pal.code_key,
             };
-            (
-                s..e,
-                HighlightStyle {
-                    color: Some(theme::hex(color)),
-                    ..Default::default()
-                },
-            )
+            let s = *s as usize;
+            let e = (*e as usize).min(row_len);
+            (e > s).then(|| {
+                (
+                    s..e,
+                    HighlightStyle {
+                        color: Some(theme::hex(color)),
+                        ..Default::default()
+                    },
+                )
+            })
         })
         .collect()
 }
@@ -2365,6 +2423,7 @@ impl AppView {
             self.settings.poll_ms,
             self.settings.initial_mb << 20,
             self.settings.tail_mb << 20,
+            None, // 编码自动识别
         );
         let anchor_ms = source_anchor_ms(&params);
         let offset = crate::timestamps::local_offset_secs();
@@ -2386,6 +2445,8 @@ impl AppView {
             note: None,
             no_follow: false,
             done: false,
+            encoding: None,
+            encoding_choice: None,
         };
         self.next_tab_id += 1;
         if let Some(members) = tab.timeline.as_mut() {
@@ -2504,6 +2565,8 @@ impl AppView {
                 note: t.exit_note.clone(),
                 no_follow: t.no_follow,
                 done,
+                encoding: t.encoding.clone(),
+                encoding_choice: t.encoding_choice.clone(),
             });
             tl.store.adopt_block(lines, src);
             for id in &t.enabled_ids {
@@ -6561,7 +6624,44 @@ impl AppView {
                         .text_ellipsis()
                         .text_color(theme::hex(if on { pal.text1 } else { pal.text3 }))
                         .child(SharedString::from(label)),
-                );
+                )
+                .child({
+                    // 该源编码:点击弹出编码菜单,切换后重建该源 worker 重新并入
+                    let enc_label: SharedString = m
+                        .encoding
+                        .clone()
+                        .unwrap_or_else(|| i18n::t("encoding.auto").to_string())
+                        .into();
+                    let current_choice = m.encoding_choice.clone();
+                    let mut menu_items: Vec<(Option<String>, String)> =
+                        vec![(None, i18n::t("encoding.auto").to_string())];
+                    menu_items.push((Some("utf-8".into()), "UTF-8".into()));
+                    for e in crate::encoding::Encoding::ALL {
+                        menu_items.push((Some(e.name().to_string()), e.name().to_string()));
+                    }
+                    let entity = cx.entity();
+                    Button::new(SharedString::from(format!("tl-enc-{k}")))
+                        .compact()
+                        .label(enc_label)
+                        .text_size(px(theme::scaled(10.0)))
+                        .dropdown_menu(move |menu, _w, _cx| {
+                            let mut m = menu;
+                            for (choice, name) in menu_items.clone() {
+                                let checked = current_choice == choice;
+                                let entity = entity.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(name.clone()).checked(checked).on_click(
+                                        move |_, _, cx| {
+                                            entity.update(cx, |v, cx| {
+                                                v.switch_member_encoding(ti, k, choice.clone(), cx);
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            m
+                        })
+                });
             if !status.is_empty() {
                 chip = chip.child(
                     div()
@@ -11789,6 +11889,7 @@ impl AppView {
                         member.no_follow = true;
                         member.done = true;
                     }
+                    Msg::EncodingDetected { name } => member.encoding = name,
                     Msg::Exited { code, retry_in } => {
                         let note = match (code, retry_in) {
                             (Some(c), Some(s)) => i18n::tf(
@@ -11936,6 +12037,7 @@ impl AppView {
                         Msg::Partial { loaded, total } => tab.loading = Some((loaded, total)),
                         Msg::Complete => tab.loading = None,
                         Msg::NoFollow => tab.no_follow = true,
+                        Msg::EncodingDetected { name } => tab.encoding = name,
                         Msg::Exited { code, retry_in } => {
                             let note = match (code, retry_in) {
                                 (Some(c), Some(s)) => i18n::tf(
@@ -12232,6 +12334,7 @@ impl AppView {
         let row_h = theme::row_h();
         let wrap = t.wrap;
         let code_lang = t.code.as_ref().and_then(|d| d.lang);
+        let code_spans = t.code.as_ref().map(|d| &d.spans);
         let sel = t.sel_range();
         let tab_id = t.id;
         let base = t.store.dropped;
@@ -12457,15 +12560,19 @@ impl AppView {
                     searched.extend(spans_buf.iter().copied());
                 }
             }
-            let highlights = if let Some(lang) = code_lang {
-                if searched.is_empty() {
-                    code_row_highlights(lang, &line.text, pal)
-                } else {
+            let highlights = match (code_spans, searched.is_empty()) {
+                // 代码行:预计算的 syntect 着色(不叠加链接)
+                (Some(spans), true) => {
+                    code_row_highlights(spans, li as usize, line.text.len(), pal)
+                }
+                (Some(_), false) => {
                     merge_row_highlights(&[], &searched, &[], link_color, hl_bg, hl_fg)
                 }
-            } else {
-                let ansi = ansi_row_highlights(&line.ansi, pal);
-                merge_row_highlights(&ansi, &searched, &line_links, link_color, hl_bg, hl_fg)
+                // 非代码行:ANSI + 检索 + 链接合并
+                (None, _) => {
+                    let ansi = ansi_row_highlights(&line.ansi, pal);
+                    merge_row_highlights(&ansi, &searched, &line_links, link_color, hl_bg, hl_fg)
+                }
             };
 
             // JSON 行:{ } 徐标 → 格式化后在新标签页打开
@@ -12808,13 +12915,19 @@ impl AppView {
             return;
         };
         let text = ed.read(cx).value().to_string();
-        let Some(path) = t.code.as_ref().map(|d| d.path.clone()) else {
-            return;
+        let (path, encoding, bom, lang) = match t.code.as_ref() {
+            Some(d) => (d.path.clone(), d.encoding, d.bom, d.lang),
+            None => return,
         };
-        match std::fs::write(&path, &text) {
+        // 按文件原编码回写(UTF-8 直写;非 UTF-8 用 encoding_rs 编码,不可表示字符替换)
+        let payload = crate::encoding::encode_bytes(encoding, &text, bom);
+        match std::fs::write(&path, &payload) {
             Ok(()) => {
                 if let Some(d) = t.code.as_mut() {
                     d.text = text.clone();
+                    d.spans = lang
+                        .map(|l| crate::code::doc_spans(l, &text))
+                        .unwrap_or_default();
                 }
                 t.err = None;
                 t.store.clear();
@@ -12830,6 +12943,179 @@ impl AppView {
                 self.rows_cache.invalidate();
             }
             Err(e) => t.err = Some(i18n::tf("error.save_failed", &[("e", e.to_string())])),
+        }
+        cx.notify();
+    }
+
+    /// 单源日志标签切换编码:重建 worker 从头加载(worker 侧按新编码解码)
+    fn switch_source_encoding(
+        &mut self,
+        ti: usize,
+        choice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.tabs.get_mut(ti) else {
+            return;
+        };
+        if t.encoding_choice == choice {
+            return;
+        }
+        let Some(params) = t.params.clone() else {
+            return;
+        };
+        let plan = command_plan(&self.settings, &params);
+        // 显式停掉旧 worker(编码在 worker 内解码,必须重启)
+        let _ = t.cmd_tx.send(Cmd::Stop);
+        let (cmd_tx, msg_rx) = tail::spawn(
+            params,
+            plan,
+            self.settings.poll_ms,
+            self.settings.initial_mb << 20,
+            self.settings.tail_mb << 20,
+            choice.clone(),
+        );
+        t.cmd_tx = cmd_tx;
+        t.msg_rx = msg_rx;
+        t.encoding_choice = choice;
+        t.encoding = None;
+        t.store.clear();
+        t.stamp.reset(None);
+        t.err = None;
+        t.exit_note = None;
+        t.no_follow = false;
+        t.loading = None;
+        t.tail_banner = None;
+        t.pending_tail_banner = false;
+        t.pending_new = 0;
+        t.follow = true;
+        t.fold_state.clear();
+        t.heights.clear();
+        t.heights_w = 0.0;
+        t.match_cursor = 0;
+        t.sel_anchor = None;
+        t.sel_focus = None;
+        t.rebuild_matched();
+        t.rebuild_view();
+        self.rows_cache.invalidate();
+        cx.notify();
+    }
+
+    /// 时间线成员切换编码:重建该源 worker,抽掉该源旧行等新数据并入
+    fn switch_member_encoding(
+        &mut self,
+        ti: usize,
+        k: usize,
+        choice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.tabs.get_mut(ti) else {
+            return;
+        };
+        let Some(members) = t.timeline.as_mut() else {
+            return;
+        };
+        let Some(member) = members.get_mut(k) else {
+            return;
+        };
+        if member.encoding_choice == choice {
+            return;
+        }
+        let params = member.params.clone();
+        let plan = command_plan(&self.settings, &params);
+        let _ = member.cmd_tx.send(Cmd::Stop);
+        let (cmd_tx, msg_rx) = tail::spawn(
+            params,
+            plan,
+            self.settings.poll_ms,
+            self.settings.initial_mb << 20,
+            self.settings.tail_mb << 20,
+            choice.clone(),
+        );
+        member.cmd_tx = cmd_tx;
+        member.msg_rx = msg_rx;
+        member.encoding_choice = choice;
+        member.encoding = None;
+        member.bytes = 0;
+        member.total = 0;
+        member.loading = None;
+        member.err = None;
+        member.note = None;
+        member.no_follow = false;
+        member.done = false;
+        member.stamp.reset(Some(member.anchor_ms));
+        member.prev_level = crate::level::NONE;
+        member.splitter.clear();
+        // 该源旧行抽掉,新 worker 数据到位后重新并入
+        let src = k as u8;
+        t.store.retain_src(src);
+        t.fold_state.clear();
+        t.heights.clear();
+        t.heights_w = 0.0;
+        t.match_cursor = 0;
+        t.sel_anchor = None;
+        t.sel_focus = None;
+        t.rebuild_matched();
+        t.rebuild_view();
+        self.rows_cache.invalidate();
+        cx.notify();
+    }
+
+    /// 代码标签切换编码:按指定编码重读文件,重建文本/着色/行存储(退出编辑态)
+    fn switch_code_encoding(&mut self, ti: usize, choice: Option<String>, cx: &mut Context<Self>) {
+        let (path, lang, current) = {
+            let Some(t) = self.tabs.get(ti) else {
+                return;
+            };
+            let Some(d) = t.code.as_ref() else {
+                return;
+            };
+            (d.path.clone(), d.lang, d.encoding_choice.clone())
+        };
+        if current == choice {
+            return;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(t) = self.tabs.get_mut(ti) {
+                    t.err = Some(i18n::tf("error.file_read", &[("e", e.to_string())]));
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let mut dec = crate::encoding::StreamDecoder::new(choice.as_deref());
+        let decoded = dec.push(&bytes, true);
+        // 解码器输出恒为合法 UTF-8(无效序列已替换)
+        let Ok(text) = String::from_utf8(decoded) else {
+            return;
+        };
+        if let Some(t) = self.tabs.get_mut(ti) {
+            let Some(d) = t.code.as_mut() else {
+                return;
+            };
+            d.encoding = dec.encoding_name().unwrap_or("UTF-8");
+            d.bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+            d.text = text.clone();
+            d.spans = lang
+                .map(|l| crate::code::doc_spans(l, &text))
+                .unwrap_or_default();
+            d.editor = None; // 切换编码退出编辑态,避免编辑器内容与磁盘不一致
+            d.editing = false;
+            d.encoding_choice = choice.clone();
+            t.encoding_choice = choice;
+            t.err = None;
+            t.store.clear();
+            t.store.push_bytes(
+                d.text.as_bytes(),
+                &crate::code::no_level_engine(),
+                None,
+                None,
+                0,
+            );
+            t.rebuild_view();
+            t.rebuild_matched();
+            self.rows_cache.invalidate();
         }
         cx.notify();
     }
@@ -13694,6 +13980,58 @@ impl AppView {
             chips.push(chip.into_any_element());
         }
 
+        // 编码切换入口:单源日志标签与代码标签在工具栏切换,时间线在来源条逐源切换
+        let entity = cx.entity();
+        let enc_btn: Option<AnyElement> = {
+            let swappable = cur
+                .is_some_and(|t| t.code.is_some() || (t.params.is_some() && t.timeline.is_none()));
+            swappable.then(|| {
+                let label: SharedString = if let Some(d) = cur.and_then(|t| t.code.as_ref()) {
+                    d.encoding.into()
+                } else {
+                    cur.and_then(|t| t.encoding.clone())
+                        .unwrap_or_else(|| i18n::t("encoding.auto").to_string())
+                        .into()
+                };
+                // 菜单勾选按显式选择对齐;未选择时只有「自动」打勾
+                let current_choice = cur.and_then(|t| t.encoding_choice.clone());
+                let mut menu_items: Vec<(Option<String>, String)> =
+                    vec![(None, i18n::t("encoding.auto").to_string())];
+                menu_items.push((Some("utf-8".into()), "UTF-8".into()));
+                for e in crate::encoding::Encoding::ALL {
+                    menu_items.push((Some(e.name().to_string()), e.name().to_string()));
+                }
+                Button::new("btn-encoding")
+                    .compact()
+                    .label(label)
+                    .dropdown_menu(move |menu, _w, _cx| {
+                        let mut m = menu;
+                        for (choice, name) in menu_items.clone() {
+                            let checked = current_choice == choice;
+                            let entity = entity.clone();
+                            m = m.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    entity.update(cx, |v, cx| {
+                                        let is_code = v
+                                            .tabs
+                                            .get(v.active)
+                                            .map(|t| t.code.is_some())
+                                            .unwrap_or(false);
+                                        if is_code {
+                                            v.switch_code_encoding(v.active, choice.clone(), cx);
+                                        } else {
+                                            v.switch_source_encoding(v.active, choice.clone(), cx);
+                                        }
+                                    });
+                                },
+                            ));
+                        }
+                        m
+                    })
+                    .into_any_element()
+            })
+        };
+
         // 分析配置多选下拉框(当前标签页):图标 + 启用数/总数,完整信息走 tooltip
         let cfg_btn = div()
             .id("btn-configs")
@@ -14021,6 +14359,7 @@ impl AppView {
                 .child(cfg_btn)
                 .child(wrap_btn)
                 .children(code_bar)
+                .children(enc_btn)
                 .child(div().flex_1())
                 .child(
                     toolbar_icon_btn(
@@ -14130,6 +14469,21 @@ impl AppView {
                 },
                 theme::hex(pal.text3),
             ));
+            // 当前编码:代码标签取文件编码,时间线列出各源编码,单源取判定结果
+            let enc_display = if let Some(d) = t.code.as_ref() {
+                Some(d.encoding.to_string())
+            } else if let Some(members) = &t.timeline {
+                let names: Vec<&str> = members
+                    .iter()
+                    .filter_map(|m| m.encoding.as_deref())
+                    .collect();
+                (!names.is_empty()).then(|| names.join(" · "))
+            } else {
+                t.encoding.clone()
+            };
+            if let Some(enc) = enc_display {
+                segs.push((enc, theme::hex(pal.text3)));
+            }
             if let Some((note, bad)) = &t.exit_note {
                 segs.push((
                     note.clone(),

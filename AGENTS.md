@@ -22,7 +22,7 @@
 | 并发 | 每标签一个 worker 线程；`crossbeam-channel` 传递命令与消息 |
 | 网络 | `reqwest` blocking + rustls；`ssh2`（libssh2）blocking |
 | 凭据 | `keyring`（macOS / Windows / Linux 原生后端） |
-| 其他 | `regex`、`ropey`、`serde/serde_json`、`chrono`、`dirs`、`open` |
+| 其他 | `regex`、`ropey`、`serde/serde_json`、`chrono`、`dirs`、`open`、`syntect`+`two-face`(代码着色)、`encoding_rs`+`chardetng`(字符编码) |
 
 **不要**引入 WebView、tokio 运行时或其他异步栈；保持 blocking + channel 模型。
 
@@ -31,7 +31,7 @@
 ```bash
 cargo build                      # 调试构建(依赖按 opt-level=2 编译)
 cargo run -- sample/app.log      # 打开示例日志
-cargo test --locked              # 145 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
+cargo test --locked              # 168 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
 cargo fmt --all                  # CI 会检查
 cargo clippy --all-targets --locked
 
@@ -66,7 +66,8 @@ src/
 ├── session.rs     SSH 会话层:连接复用、空闲关闭、按需重连与主机密钥校验
 ├── i18n.rs       语义 ID 取词：t/tf/td/tn；译文在 locales/*.toml，由 build.rs 编译期生成查表
 ├── code_input.rs  正则输入框的词法着色
-└── code.rs        代码/配置语法高亮、Markdown 渲染辅助、大小限制常量
+├── code.rs        代码/配置语法高亮(syntect 引擎,16 种语言;PS1 正则兜底)、Markdown 渲染辅助、大小限制常量
+└── encoding.rs    字符编码清单与流式解码(encoding_rs + chardetng;BOM/UTF-8 直通/自动猜测)
 ```
 
 ## 架构要点
@@ -76,9 +77,9 @@ src/
 UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**不要共享锁**：
 
 - UI→worker：`Cmd { Stop, Pause(bool), SeekStart, SeekEnd, Clear }`
-- worker→UI：`Msg { Append{data,offset,size,at}, Replace{…}, Partial{loaded,total}, Complete, Truncated{size}, NoFollow, Error{msg,fatal}, Exited{code,retry_in} }`
+- worker→UI：`Msg { Append{data,offset,size,at}, Replace{…}, Partial{loaded,total}, Complete, Truncated{size}, NoFollow, Error{msg,fatal}, Exited{code,retry_in}, EncodingDetected{name}, HostKeyPrompt(info) }`
 
-文件源走 `worker_file`（轮询 + 增量读，1MB/块、每周期 ≤8MB）；命令源走 `worker_stream`（阻塞读 stdout+stderr 合并流，退出后按 `restart` 退避重连，最多 6 次，`backoff()` 在 `tail.rs`）。
+文件源走 `worker_file`（轮询 + 增量读，1MB/块、每周期 ≤8MB）；命令源走 `worker_stream`（阻塞读 stdout+stderr 合并流，退出后按 `restart` 退避重连，最多 6 次，`backoff()` 在 `tail.rs`）。worker 内持有 `StreamDecoder`（`encoding.rs`），Append/Replace 的 `data` 已解码为 UTF-8；`offset/size` 仍按来源原始字节计。
 
 `Cmd` 必须在 ~100ms 内响应（`recv_timeout` + 200ms 读超时），不要把控制循环改成长阻塞。命令源把读线程的字节先追加到 spool，再由控制循环按 4MB/轮的预算补发给 UI；暂停只是停止补发，不丢数据。
 
@@ -126,7 +127,11 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ### 8. 代码视图
 
-`code.rs` 提供按扩展名的语言判定与逐行高亮；`MAX_CODE_BYTES = 2 MiB`（超出按日志打开）、`MAX_PREVIEW_BYTES = 512 KiB`（Markdown 预览上限）；Markdown 的本地图片按文档目录解析，缺失时显示提示。
+`code.rs` 用 syntect 引擎（two-face 文法包，纯 Rust fancy-regex 后端）做语法高亮：支持 16 种语言（JSON/Rust/Python/JS/TS/Go/C/C++/Java/Shell/TOML/YAML/Markdown/SQL/Batch/PowerShell）；`ParseState` 跨行推进保证块注释/多行字符串正确延续，着色按 scope 归入五类映射主题令牌；JSON/YAML/TOML 键名以轻量前瞻识别补齐（syntect 文法不区分键值），PowerShell 文法被 fancy-regex 后端排除、用正则做行级兜底。只读视图走整份预计算（`DocSpans`，与 store 行一一对应），编辑器走 `CodeHighlighter`（编辑后增量重解析，状态收敛复用旧缓存）。`MAX_CODE_BYTES = 2 MiB`（超出按日志打开）、`MAX_PREVIEW_BYTES = 512 KiB`（Markdown 预览上限）；Markdown 的本地图片按文档目录解析，缺失时显示提示。打开代码文件先做编码检测（`encoding.rs`）与二进制守卫（控制字符占比过高不进代码视图），保存按原编码回写。
+
+### 8.1 字符编码
+
+`encoding.rs` 的 `StreamDecoder` 在 worker 侧把各来源原始字节流式解码为 UTF-8：自动识别顺序 BOM（UTF-8/UTF-16LE/BE）→ 严格 UTF-8（直通零转换）→ chardetng（≤4KiB 小样本先做零替换结构校验，兜底 GB18030 优先）；采样上限 16 KiB，不足时 worker 在首载完成/流结束调 `finish_sampling` 收口。切换编码 = 重建该源 worker 从头加载（`Msg::EncodingDetected` 上报判定结果给状态栏）；时间线成员各自持有解码器互不影响，成员切换会 `retain_src` 抽掉旧行等新数据并入。命令流 spool 自解码后均为 UTF-8，暂停/回放语义不变。
 
 ### 9. 时间线合并（多来源）
 
