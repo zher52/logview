@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- SSH 认证方式补全：除密码 / 私钥文件 / 私钥文本 / Agent 外，新增键盘交互（keyboard-interactive，同一口令回答所有提示）与「自动选择」（ssh-agent → `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`）；普通密码被服务器拒绝时自动用同一口令再试 keyboard-interactive，失败提示会列出已尝试的方式。
+- SSH 连接代理：支持跳板机（OpenSSH `ProxyJump` 语法 `[user@]host[:port]`，可逗号串联多级，优先用 agent / 默认私钥，失败后回退到目标的口令）与代理命令（本地执行，stdin/stdout 作为 SSH 传输层，`%h` / `%p` / `%r` 替换为目标主机、端口、用户名）；从 `~/.ssh/config` 导入时一并读取 `ProxyJump` / `ProxyCommand` / `IdentityFile`，设置页可编辑默认私钥与代理，打开对话框提供直连 / 跳板机 / 代理命令三种模式。
+
 ### Changed
 
 - 「编码」切换入口从工具栏移到底部状态栏：显示与切换合并为同一处，当前编码（未判定时显示「自动检测」）旁带 ▾ 提示，点击后在状态栏上方弹出编码菜单；时间线标签的状态栏仍只列出各源编码，逐源切换保留在来源条。

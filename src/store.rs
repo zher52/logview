@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::{builtin_presets, CommandPreset};
 use crate::i18n;
 use crate::level::{builtin_configs, LevelConfig};
-use crate::source::{SourceParams, SshAuth};
+use crate::source::{SourceParams, SshAuth, SshProxy};
 use crate::timestamps::{builtin_configs as builtin_ts_configs, TimestampConfig};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -167,6 +167,12 @@ pub struct SavedHost {
     #[serde(default = "default_ssh_port")]
     pub port: u16,
     pub user: String,
+    /// 连接代理(从 ~/.ssh/config 的 ProxyJump/ProxyCommand 导入,或在设置页填写)
+    #[serde(default)]
+    pub proxy: SshProxy,
+    /// 默认私钥路径(从 IdentityFile 导入);空 = 不指定
+    #[serde(default)]
+    pub identity_file: String,
 }
 
 fn default_ssh_port() -> u16 {

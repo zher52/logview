@@ -47,7 +47,7 @@ use crate::links::{self, LinkKind};
 use crate::search::{self, Matcher, SearchState};
 use crate::secrets::{self, Secret};
 use crate::session::RemoteEntry;
-use crate::source::{ExecTarget, SourceParams, SshAuth};
+use crate::source::{ExecTarget, SourceParams, SshAuth, SshProxy};
 use crate::store::{self, Recent, Settings};
 use crate::tail;
 use crate::tail::{Cmd, Msg};
@@ -1252,10 +1252,19 @@ struct SshForm {
     host: Entity<InputState>,
     port: Entity<InputState>,
     user: Entity<InputState>,
+    /// 密码 / 键盘交互口令
     password: Entity<InputState>,
     path: Entity<InputState>,
-    /// true=密码,false=Agent
-    auth_password: bool,
+    /// 认证方式:0=密码 1=键盘交互 2=私钥文件 3=Agent 4=自动
+    auth: usize,
+    /// 私钥文件路径(私钥文件认证时生效)
+    key_path: Entity<InputState>,
+    /// 私钥口令(可空)
+    passphrase: Entity<InputState>,
+    /// 连接代理:0=直连 1=跳板机 2=代理命令
+    proxy: usize,
+    /// 跳板机地址([user@]host[:port])或代理命令
+    proxy_value: Entity<InputState>,
     /// 「记住连接」:凭据写入系统钥匙串,设置文件始终不存凭据
     remember: bool,
     /// 认证失败后重试的目标标签页 id(Some = 重新提交时替换该标签页内容)
@@ -1269,6 +1278,102 @@ struct SshForm {
     browse: Option<SshBrowse>,
 }
 
+/// 表单里的认证方式 → 凭据
+fn form_auth(f: &SshForm, cx: &Context<AppView>) -> SshAuth {
+    let get = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
+    match f.auth {
+        1 => SshAuth::KeyboardInteractive(get(&f.password)),
+        2 => SshAuth::KeyFile {
+            path: get(&f.key_path),
+            passphrase: non_empty(get(&f.passphrase)),
+        },
+        3 => SshAuth::Agent,
+        4 => SshAuth::Auto,
+        _ => SshAuth::Password(get(&f.password)),
+    }
+}
+
+/// 表单里的代理设置(空文本 = 直连)
+fn form_proxy(f: &SshForm, cx: &Context<AppView>) -> SshProxy {
+    let text = f.proxy_value.read(cx).value().trim().to_string();
+    if f.proxy == 0 || text.is_empty() {
+        SshProxy::None
+    } else if f.proxy == 1 {
+        SshProxy::Jump { spec: text }
+    } else {
+        SshProxy::Command { command: text }
+    }
+}
+
+fn auth_index(auth: &SshAuth) -> usize {
+    match auth {
+        SshAuth::Password(_) => 0,
+        SshAuth::KeyboardInteractive(_) => 1,
+        SshAuth::KeyFile { .. } | SshAuth::KeyText { .. } => 2,
+        SshAuth::Agent => 3,
+        SshAuth::Auto => 4,
+    }
+}
+
+fn proxy_index(proxy: &SshProxy) -> usize {
+    match proxy {
+        SshProxy::None => 0,
+        SshProxy::Jump { .. } => 1,
+        SshProxy::Command { .. } => 2,
+    }
+}
+
+fn proxy_text(proxy: &SshProxy) -> String {
+    match proxy {
+        SshProxy::None => String::new(),
+        SshProxy::Jump { spec } => spec.clone(),
+        SshProxy::Command { command } => command.clone(),
+    }
+}
+
+fn non_empty(s: String) -> Option<String> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// 认证失败重试时把原参数回填到表单(凭据只存在内存参数里)
+fn fill_form_auth(f: &mut SshForm, auth: &SshAuth, window: &mut Window, cx: &mut Context<AppView>) {
+    f.auth = auth_index(auth);
+    match auth {
+        SshAuth::Password(p) | SshAuth::KeyboardInteractive(p) if !p.is_empty() => {
+            f.password
+                .update(cx, |s, cx| s.set_value(p.clone(), window, cx));
+        }
+        SshAuth::KeyFile { path, passphrase } => {
+            if !path.is_empty() {
+                f.key_path
+                    .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+            }
+            if let Some(p) = passphrase {
+                f.passphrase
+                    .update(cx, |s, cx| s.set_value(p.clone(), window, cx));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 认证失败重试时回填代理设置
+fn fill_form_proxy(
+    f: &mut SshForm,
+    proxy: &SshProxy,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) {
+    f.proxy = proxy_index(proxy);
+    let text = proxy_text(proxy);
+    f.proxy_value
+        .update(cx, |s, cx| s.set_value(text, window, cx));
+}
+
 /// 远程路径浏览:后台线程列举目录,结果经通道回传 UI
 struct SshBrowse {
     /// 连接目标:打开浏览器时从表单取值,之后不随表单变化
@@ -1276,6 +1381,7 @@ struct SshBrowse {
     port: u16,
     user: String,
     auth: SshAuth,
+    proxy: SshProxy,
     /// 当前目录(绝对路径)
     dir: String,
     entries: Vec<RemoteEntry>,
@@ -1318,6 +1424,9 @@ impl SshForm {
         let user = mk(i18n::t("ssh.username"), false);
         let password = mk(i18n::t("ssh.password.agent_placeholder"), true);
         let path = mk("/var/log/app.log", false);
+        let key_path = mk(i18n::t("ssh.key.path_placeholder"), false);
+        let passphrase = mk(i18n::t("ssh.key.passphrase_placeholder"), true);
+        let proxy_value = mk(i18n::t("ssh.proxy.placeholder"), false);
         port.update(cx, |s, cx| s.set_value("22", window, cx));
         SshForm {
             host,
@@ -1325,7 +1434,11 @@ impl SshForm {
             user,
             password,
             path,
-            auth_password: true,
+            auth: 0,
+            key_path,
+            passphrase,
+            proxy: 0,
+            proxy_value,
             remember: false,
             retry: None,
             err: None,
@@ -1570,6 +1683,10 @@ struct SettingsDialog {
     h_host: Entity<InputState>,
     h_port: Entity<InputState>,
     h_user: Entity<InputState>,
+    /// 默认私钥文件(可空)
+    h_key: Entity<InputState>,
+    /// 代理:空 = 直连;`command:`/`!` 前缀 = 代理命令;其余 = 跳板机
+    h_proxy: Entity<InputState>,
     host_err: Option<String>,
     /// 导入等操作的提示(成功/失败)
     host_notice: Option<String>,
@@ -3012,6 +3129,7 @@ impl AppView {
                         port,
                         user,
                         auth,
+                        proxy,
                         path,
                     }) => {
                         // 相对路径按当前远端日志所在目录解析
@@ -3031,6 +3149,7 @@ impl AppView {
                             port,
                             user,
                             auth,
+                            proxy,
                             path: p,
                         }
                     }
@@ -3424,6 +3543,8 @@ impl AppView {
             h_host: mk(String::new(), window, cx),
             h_port: mkn("22".to_string(), 1.0, Some(1.0), Some(65535.0), window, cx),
             h_user: mk(String::new(), window, cx),
+            h_key: mk(String::new(), window, cx),
+            h_proxy: mk(String::new(), window, cx),
             host_err: None,
             host_notice: None,
             url_cred_notice: None,
@@ -4681,8 +4802,9 @@ impl AppView {
                 host,
                 port,
                 user,
+                auth,
+                proxy,
                 path,
-                ..
             } => {
                 let mut form = SshForm::new(window, cx);
                 form.host.update(cx, |s, cx| s.set_value(host, window, cx));
@@ -4690,6 +4812,8 @@ impl AppView {
                     .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
                 form.user.update(cx, |s, cx| s.set_value(user, window, cx));
                 form.path.update(cx, |s, cx| s.set_value(path, window, cx));
+                fill_form_auth(&mut form, &auth, window, cx);
+                fill_form_proxy(&mut form, &proxy, window, cx);
                 form.remember = secrets::available();
                 form.err = Some(msg);
                 self.dialog = Dialog::Ssh(form);
@@ -4722,9 +4846,14 @@ impl AppView {
                 self.dialog = Dialog::Url(form);
             }
             SourceParams::Command {
-                target: ExecTarget::Ssh {
-                    host, port, user, ..
-                },
+                target:
+                    ExecTarget::Ssh {
+                        host,
+                        port,
+                        user,
+                        auth,
+                        proxy,
+                    },
                 argv,
                 preset,
                 values,
@@ -4736,6 +4865,8 @@ impl AppView {
                 form.port
                     .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
                 form.user.update(cx, |s, cx| s.set_value(user, window, cx));
+                fill_form_auth(&mut form, &auth, window, cx);
+                fill_form_proxy(&mut form, &proxy, window, cx);
                 form.mode = 1;
                 fill_command_fields(
                     &self.settings.command_presets,
@@ -5174,8 +5305,9 @@ impl AppView {
                 host,
                 port,
                 user,
+                auth,
+                proxy,
                 path,
-                ..
             } => {
                 let mut f = SshForm::new(window, cx);
                 f.retry = Some(tab_id);
@@ -5187,6 +5319,8 @@ impl AppView {
                     .update(cx, |s, cx| s.set_value(user.clone(), window, cx));
                 f.path
                     .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                fill_form_auth(&mut f, auth, window, cx);
+                fill_form_proxy(&mut f, proxy, window, cx);
                 f.err = Some(err);
                 self.dialog = Dialog::Ssh(f);
             }
@@ -5220,9 +5354,14 @@ impl AppView {
                 self.dialog = Dialog::Url(f);
             }
             SourceParams::Command {
-                target: ExecTarget::Ssh {
-                    host, port, user, ..
-                },
+                target:
+                    ExecTarget::Ssh {
+                        host,
+                        port,
+                        user,
+                        auth,
+                        proxy,
+                    },
                 argv,
                 preset,
                 values,
@@ -5237,6 +5376,8 @@ impl AppView {
                     .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
                 f.user
                     .update(cx, |s, cx| s.set_value(user.clone(), window, cx));
+                fill_form_auth(&mut f, auth, window, cx);
+                fill_form_proxy(&mut f, proxy, window, cx);
                 f.mode = 1;
                 fill_command_fields(
                     &self.settings.command_presets,
@@ -5328,6 +5469,10 @@ impl AppView {
             d.h_port.update(cx, |s, cx| s.set_value("22", window, cx));
             d.h_user
                 .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            d.h_key
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            d.h_proxy
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
     }
 
@@ -5344,6 +5489,10 @@ impl AppView {
             d.h_port
                 .update(cx, |s, cx| s.set_value(h.port.to_string(), window, cx));
             d.h_user.update(cx, |s, cx| s.set_value(h.user, window, cx));
+            d.h_key
+                .update(cx, |s, cx| s.set_value(h.identity_file, window, cx));
+            let ptext = h.proxy.as_text();
+            d.h_proxy.update(cx, |s, cx| s.set_value(ptext, window, cx));
         }
     }
 
@@ -5364,6 +5513,8 @@ impl AppView {
         let host = d.h_host.read(cx).value().trim().to_string();
         let user = d.h_user.read(cx).value().trim().to_string();
         let port_txt = d.h_port.read(cx).value().trim().to_string();
+        let identity_file = d.h_key.read(cx).value().trim().to_string();
+        let proxy_text = d.h_proxy.read(cx).value().trim().to_string();
         let edit = d.host_edit;
         let port = port_txt.parse::<u16>().ok().filter(|p| *p > 0);
         let err = if host.is_empty() {
@@ -5386,6 +5537,8 @@ impl AppView {
             host,
             port: port.unwrap_or(22),
             user,
+            proxy: SshProxy::parse_text(&proxy_text),
+            identity_file,
         };
         let mut added = false;
         match edit {
@@ -5822,6 +5975,8 @@ impl AppView {
                     host: host.clone(),
                     port: *port,
                     user: user.clone(),
+                    proxy: SshProxy::None,
+                    identity_file: String::new(),
                 });
                 added += 1;
             }
@@ -5835,9 +5990,17 @@ impl AppView {
         cx.notify();
     }
 
-    fn ssh_set_auth(&mut self, password: bool) {
+    fn ssh_set_auth(&mut self, auth: usize) {
         if let Dialog::Ssh(f) = &mut self.dialog {
-            f.auth_password = password;
+            f.auth = auth;
+            f.err = None;
+        }
+    }
+
+    fn ssh_set_proxy(&mut self, proxy: usize) {
+        if let Dialog::Ssh(f) = &mut self.dialog {
+            f.proxy = proxy;
+            f.err = None;
         }
     }
 
@@ -5851,7 +6014,7 @@ impl AppView {
 
     /// 「浏览」:用表单当前的主机、端口与凭据打开服务器目录面板
     fn ssh_browse_open(&mut self, cx: &mut Context<Self>) {
-        let (host, port_txt, user, password, path, auth_password) = {
+        let (host, port_txt, user, path, auth, proxy) = {
             let Dialog::Ssh(f) = &self.dialog else {
                 return;
             };
@@ -5860,9 +6023,9 @@ impl AppView {
                 get(&f.host),
                 get(&f.port),
                 get(&f.user),
-                get(&f.password),
                 get(&f.path),
-                f.auth_password,
+                form_auth(f, cx),
+                form_proxy(f, cx),
             )
         };
         let host = host.trim().to_string();
@@ -5873,12 +6036,13 @@ impl AppView {
             }
             return;
         }
+        if matches!(&auth, SshAuth::KeyFile { path, .. } if path.is_empty()) {
+            if let Dialog::Ssh(f) = &mut self.dialog {
+                f.err = Some(i18n::t("validation.ssh_key_required").to_string());
+            }
+            return;
+        }
         let port = port_txt.trim().parse().unwrap_or(22);
-        let auth = if auth_password {
-            SshAuth::Password(password)
-        } else {
-            SshAuth::Agent
-        };
         let dir = browse_start_dir(&path);
         let Dialog::Ssh(f) = &mut self.dialog else {
             return;
@@ -5889,6 +6053,7 @@ impl AppView {
             port,
             user,
             auth,
+            proxy,
             dir,
             entries: Vec::new(),
             rx: None,
@@ -5913,7 +6078,8 @@ impl AppView {
         let (tx, rx) = crossbeam_channel::bounded(4);
         b.rx = Some(rx);
         let target =
-            crate::session::SshTarget::new(b.host.clone(), b.port, b.user.clone(), b.auth.clone());
+            crate::session::SshTarget::new(b.host.clone(), b.port, b.user.clone(), b.auth.clone())
+                .with_proxy(b.proxy.clone());
         let dir = b.dir.clone();
         let spawned = std::thread::Builder::new()
             .name("ssh-browse".into())
@@ -6095,10 +6261,31 @@ impl AppView {
         let saved = secrets::load(&secrets::ssh_key(&user, &host, port))
             .ok()
             .flatten();
+        // 已保存主机上的代理与默认私钥(来自 ssh_config 导入或设置页)
+        let saved_host = self
+            .settings
+            .ssh_hosts
+            .iter()
+            .find(|h| h.host == host && h.port == port && h.user == user)
+            .cloned();
         if let Dialog::Ssh(f) = &mut self.dialog {
+            if let Some(h) = saved_host {
+                f.proxy = proxy_index(&h.proxy);
+                let ptext = proxy_text(&h.proxy);
+                f.proxy_value
+                    .update(cx, |s, cx| s.set_value(ptext, window, cx));
+                if !h.identity_file.is_empty() {
+                    f.auth = 2;
+                    f.key_path
+                        .update(cx, |s, cx| s.set_value(h.identity_file, window, cx));
+                }
+            }
             if let Some(sec) = saved {
                 if let Some(pw) = sec.password {
                     f.remember = true;
+                    if f.auth != 2 {
+                        f.auth = 0;
+                    }
                     f.password.update(cx, |s, cx| s.set_value(pw, window, cx));
                 }
             }
@@ -6114,18 +6301,7 @@ impl AppView {
 
     /// 提交 SSH 表单:在当前空白页打开,否则新开标签页
     fn ssh_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (
-            host,
-            port_txt,
-            user,
-            password,
-            path,
-            auth_password,
-            remember,
-            retry,
-            mode,
-            cmd_fields,
-        ) = {
+        let (host, port_txt, user, path, auth, proxy, remember, retry, mode, cmd_fields) = {
             let Dialog::Ssh(f) = &self.dialog else {
                 return;
             };
@@ -6134,9 +6310,9 @@ impl AppView {
                 get(&f.host),
                 get(&f.port),
                 get(&f.user),
-                get(&f.password),
                 get(&f.path),
-                f.auth_password,
+                form_auth(f, cx),
+                form_proxy(f, cx),
                 f.remember,
                 f.retry,
                 f.mode,
@@ -6148,6 +6324,12 @@ impl AppView {
         } else {
             validate_ssh_conn(&host, &user, &port_txt)
         };
+        let err = err.or_else(|| match &auth {
+            SshAuth::KeyFile { path, .. } if path.is_empty() => {
+                Some(i18n::t("validation.ssh_key_required").to_string())
+            }
+            _ => None,
+        });
         if let Some(e) = err {
             if let Dialog::Ssh(f) = &mut self.dialog {
                 f.err = Some(e);
@@ -6155,11 +6337,6 @@ impl AppView {
             return;
         }
         let port = port_txt.trim().parse().unwrap_or(22);
-        let auth = if auth_password {
-            SshAuth::Password(password)
-        } else {
-            SshAuth::Agent
-        };
         let items = if mode == 0 {
             vec![(
                 SourceParams::Ssh {
@@ -6167,6 +6344,7 @@ impl AppView {
                     port,
                     user: user.trim().to_string(),
                     auth,
+                    proxy,
                     path,
                 },
                 String::new(),
@@ -6177,6 +6355,7 @@ impl AppView {
                 port,
                 user: user.trim().to_string(),
                 auth,
+                proxy,
             };
             match self.cmd_items(&cmd_fields, false, target, cx) {
                 Ok(v) => v,
@@ -7363,7 +7542,8 @@ impl AppView {
         if let Some(b) = &f.browse {
             return self.render_ssh_browse(b, pal, ui_font, cx);
         }
-        let auth_password = f.auth_password;
+        let auth = f.auth;
+        let proxy = f.proxy;
         let remember = f.remember;
         let mode = f.mode;
         let query = f.host.read(cx).value().trim().to_lowercase();
@@ -7371,12 +7551,15 @@ impl AppView {
         let host_focus = f.host.read(cx).presentation().focus_handle().clone();
         let show_servers = host_focus.is_focused(window);
         let err = f.err.clone().map(|e| i18n::td(&e));
-        let (host_e, port_e, user_e, pass_e, path_e) = (
+        let (host_e, port_e, user_e, pass_e, path_e, key_e, phrase_e, proxy_e) = (
             f.host.clone(),
             f.port.clone(),
             f.user.clone(),
             f.password.clone(),
             f.path.clone(),
+            f.key_path.clone(),
+            f.passphrase.clone(),
+            f.proxy_value.clone(),
         );
         let servers: Vec<(usize, String)> = if show_servers {
             self.saved_ssh_servers()
@@ -7484,7 +7667,7 @@ impl AppView {
                 .child(div().flex_1().child(Input::new(&user_e).small()))
                 .into_any_element(),
         );
-        // 认证方式
+        // 认证方式补齐:密码 / 键盘交互 / 私钥文件 / Agent / 自动
         rows.push(
             div()
                 .flex()
@@ -7494,21 +7677,34 @@ impl AppView {
                 .child(segmented(
                     cx,
                     "ssh-auth",
-                    &[i18n::t("ssh.password"), "Agent"],
-                    if auth_password { 0 } else { 1 },
+                    &[
+                        i18n::t("ssh.auth.password"),
+                        i18n::t("ssh.auth.keyboard"),
+                        i18n::t("ssh.auth.key"),
+                        "Agent",
+                        i18n::t("ssh.auth.auto"),
+                    ],
+                    auth,
                     pal,
-                    |v, i| v.ssh_set_auth(i == 0),
+                    |v, i| v.ssh_set_auth(i),
                 ))
                 .into_any_element(),
         );
-        // 密码:仅在密码认证时出现(Agent 认证不需要)
-        if auth_password {
+        // 密码 / 键盘交互口令
+        if auth == 0 || auth == 1 {
             rows.push(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(label(i18n::t("ssh.password"), pal))
+                    .child(label(
+                        if auth == 1 {
+                            i18n::t("ssh.auth.keyboard")
+                        } else {
+                            i18n::t("ssh.password")
+                        },
+                        pal,
+                    ))
                     .child(
                         div().flex_1().child(
                             Input::new(&pass_e)
@@ -7517,6 +7713,98 @@ impl AppView {
                                 .mask_toggle(),
                         ),
                     )
+                    .into_any_element(),
+            );
+        }
+        // 私钥文件 + 口令
+        if auth == 2 {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(label(i18n::t("ssh.key.path"), pal))
+                    .child(div().flex_1().child(Input::new(&key_e).small()))
+                    .into_any_element(),
+            );
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(label(i18n::t("ssh.key.passphrase"), pal))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&phrase_e)
+                                .small()
+                                .content_type(InputContentType::Password)
+                                .mask_toggle(),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // Agent / 自动:无需输入,给出一条说明
+        if auth == 3 || auth == 4 {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(88.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(if auth == 4 {
+                                i18n::t("ssh.auth.auto_hint")
+                            } else {
+                                i18n::t("ssh.auth.agent_hint")
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        // 连接代理:直连 / 跳板机 / 代理命令(选中后同一行填地址/命令)
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(label(i18n::t("ssh.proxy"), pal))
+                .child(segmented(
+                    cx,
+                    "ssh-proxy",
+                    &[
+                        i18n::t("ssh.proxy.none"),
+                        i18n::t("ssh.proxy.jump"),
+                        i18n::t("ssh.proxy.command"),
+                    ],
+                    proxy,
+                    pal,
+                    |v, i| v.ssh_set_proxy(i),
+                ))
+                .child(if proxy == 0 {
+                    div().flex_1().into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .child(Input::new(&proxy_e).small())
+                        .into_any_element()
+                })
+                .into_any_element(),
+        );
+        if proxy != 0 {
+            rows.push(
+                div()
+                    .pl(px(96.0))
+                    .text_size(px(theme::scaled(11.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(if proxy == 1 {
+                        i18n::t("ssh.proxy.jump_hint")
+                    } else {
+                        i18n::t("ssh.proxy.command_hint")
+                    })
                     .into_any_element(),
             );
         }
@@ -8966,11 +9254,13 @@ impl AppView {
         let host_edit = d.host_edit;
         let host_err = d.host_err.clone();
         let host_notice = d.host_notice.clone();
-        let (hn_e, hh_e, hp_e, hu_e) = (
+        let (hn_e, hh_e, hp_e, hu_e, hk_e, hx_e) = (
             d.h_name.clone(),
             d.h_host.clone(),
             d.h_port.clone(),
             d.h_user.clone(),
+            d.h_key.clone(),
+            d.h_proxy.clone(),
         );
         let mut host_rows: Vec<AnyElement> = Vec::new();
         if hosts.is_empty() {
@@ -9155,6 +9445,18 @@ impl AppView {
                         i18n::t("ssh.username"),
                         None,
                         text_input(&hu_e, 220.0),
+                    ))
+                    .child(settings_row(
+                        pal,
+                        i18n::t("ssh.key.path"),
+                        Some(i18n::t("ssh.key.path_placeholder").into()),
+                        text_input(&hk_e, 220.0),
+                    ))
+                    .child(settings_row(
+                        pal,
+                        i18n::t("ssh.proxy"),
+                        Some(i18n::t("ssh.proxy.settings_placeholder").into()),
+                        text_input(&hx_e, 220.0),
                     ));
                 if let Some(e) = host_err {
                     ed_box = ed_box.child(

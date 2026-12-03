@@ -19,6 +19,10 @@ use crate::ssrf::{validate_url, Validated};
 pub enum SshAuth {
     #[serde(rename = "password")]
     Password(String),
+    /// 键盘交互(PAM/OTP 等):同一口令回答所有提示;
+    /// 部分服务器只开启 keyboard-interactive,普通密码认证会被拒绝
+    #[serde(rename = "keyboardInteractive")]
+    KeyboardInteractive(String),
     #[serde(rename = "keyText")]
     KeyText {
         key: String,
@@ -31,6 +35,62 @@ pub enum SshAuth {
     },
     #[serde(rename = "agent")]
     Agent,
+    /// 自动:ssh-agent → `~/.ssh/id_*` 默认私钥(无需用户输入);
+    /// 用于跳板机等由系统既有配置负责认证的场景
+    #[serde(rename = "auto")]
+    Auto,
+}
+
+/// SSH 连接代理:直连 / 跳板机 / 代理命令
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SshProxy {
+    /// 直连目标主机
+    #[default]
+    None,
+    /// 代理命令:本地执行,stdin/stdout 作为 SSH 传输层;
+    /// `%h` / `%p` / `%r` 分别替换为目标主机、端口、用户名
+    Command {
+        #[serde(default)]
+        command: String,
+    },
+    /// 跳板机:OpenSSH ProxyJump 语法 `[user@]host[:port]`,可用逗号串联多级
+    Jump {
+        #[serde(default)]
+        spec: String,
+    },
+}
+
+impl SshProxy {
+    /// 从设置页/表单的文本解析:空 = 直连;`command:` 或 `!` 前缀 = 代理命令;
+    /// 其余按 ProxyJump 语法处理
+    pub fn parse_text(text: &str) -> Self {
+        let t = text.trim();
+        if t.is_empty() {
+            Self::None
+        } else if let Some(cmd) = t.strip_prefix("command:") {
+            Self::Command {
+                command: cmd.trim().to_string(),
+            }
+        } else if let Some(cmd) = t.strip_prefix('!') {
+            Self::Command {
+                command: cmd.trim().to_string(),
+            }
+        } else {
+            Self::Jump {
+                spec: t.to_string(),
+            }
+        }
+    }
+
+    /// 设置页编辑框里的文本形式(与 [`Self::parse_text`] 互逆)
+    pub fn as_text(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Command { command } => format!("command:{command}"),
+            Self::Jump { spec } => spec.clone(),
+        }
+    }
 }
 
 /// URL(HTTP)认证方式:无 / Basic / Bearer / API Key / 自定义请求头
@@ -68,6 +128,9 @@ pub enum ExecTarget {
         port: u16,
         user: String,
         auth: SshAuth,
+        /// 连接代理(旧数据缺省为直连)
+        #[serde(default)]
+        proxy: SshProxy,
     },
 }
 
@@ -98,6 +161,9 @@ pub enum SourceParams {
         port: u16,
         user: String,
         auth: SshAuth,
+        /// 连接代理(旧数据缺省为直连)
+        #[serde(default)]
+        proxy: SshProxy,
         path: String,
     },
     Http {
@@ -253,15 +319,7 @@ impl SourceParams {
     pub fn sanitized(&self) -> Self {
         let mut c = self.clone();
         match &mut c {
-            Self::Ssh { auth, .. } => match auth {
-                SshAuth::Password(p) => *p = String::new(),
-                SshAuth::KeyText { key, passphrase } => {
-                    *key = String::new();
-                    *passphrase = None;
-                }
-                SshAuth::KeyFile { passphrase, .. } => *passphrase = None,
-                SshAuth::Agent => {}
-            },
+            Self::Ssh { auth, .. } => scrub_auth(auth),
             Self::Http {
                 password,
                 token,
@@ -285,16 +343,7 @@ impl SourceParams {
     /// 是否含有真实凭据材料(用于判断是否需要写入钥匙串)
     pub fn has_secret(&self) -> bool {
         match self {
-            Self::Ssh { auth, .. } => match auth {
-                SshAuth::Password(p) => !p.is_empty(),
-                SshAuth::KeyText { key, passphrase } => {
-                    !key.is_empty() || passphrase.as_ref().is_some_and(|s| !s.is_empty())
-                }
-                SshAuth::KeyFile { passphrase, .. } => {
-                    passphrase.as_ref().is_some_and(|s| !s.is_empty())
-                }
-                SshAuth::Agent => false,
-            },
+            Self::Ssh { auth, .. } => auth_has_secret(auth),
             Self::Http {
                 password,
                 token,
@@ -314,7 +363,7 @@ impl SourceParams {
     pub fn needs_secret(&self) -> bool {
         match self {
             Self::Ssh {
-                auth: SshAuth::Password(p),
+                auth: SshAuth::Password(p) | SshAuth::KeyboardInteractive(p),
                 ..
             } => p.is_empty(),
             Self::Ssh { .. } => false,
@@ -335,7 +384,7 @@ impl SourceParams {
             Self::Command {
                 target:
                     ExecTarget::Ssh {
-                        auth: SshAuth::Password(p),
+                        auth: SshAuth::Password(p) | SshAuth::KeyboardInteractive(p),
                         ..
                     },
                 ..
@@ -398,9 +447,11 @@ pub fn open(p: &SourceParams, ask: HostKeyAsk) -> Result<Opened, String> {
             port,
             user,
             auth,
+            proxy,
             path,
         } => {
-            let target = SshTarget::new(host.clone(), *port, user.clone(), auth.clone());
+            let target = SshTarget::new(host.clone(), *port, user.clone(), auth.clone())
+                .with_proxy(proxy.clone());
             let sess = session::acquire(&target, ask)?;
             Ok(Opened::Ssh {
                 sess,
@@ -889,6 +940,7 @@ pub fn open_command(
             port,
             user,
             auth,
+            proxy,
         } => {
             let remote = if plan.raw {
                 argv.join(" ")
@@ -899,7 +951,8 @@ pub fn open_command(
                     .join(" ")
             };
             let sess = session::acquire(
-                &SshTarget::new(host.clone(), *port, user.clone(), auth.clone()),
+                &SshTarget::new(host.clone(), *port, user.clone(), auth.clone())
+                    .with_proxy(proxy.clone()),
                 ask,
             )?;
             let stream = sess.exec_stream(&remote)?;
@@ -922,6 +975,7 @@ fn capture_ssh(target: &ExecTarget, argv: &[String], ask: HostKeyAsk) -> Result<
         port,
         user,
         auth,
+        proxy,
     } = target
     else {
         return Err("不是 SSH 目标".into());
@@ -932,7 +986,7 @@ fn capture_ssh(target: &ExecTarget, argv: &[String], ask: HostKeyAsk) -> Result<
         .collect::<Vec<_>>()
         .join(" ");
     let sess = session::acquire(
-        &SshTarget::new(host.clone(), *port, user.clone(), auth.clone()),
+        &SshTarget::new(host.clone(), *port, user.clone(), auth.clone()).with_proxy(proxy.clone()),
         ask,
     )?;
     sess.capture(&remote)
@@ -952,24 +1006,24 @@ fn shorten(s: &str, max: usize) -> String {
 
 fn auth_has_secret(auth: &SshAuth) -> bool {
     match auth {
-        SshAuth::Password(p) => !p.is_empty(),
+        SshAuth::Password(p) | SshAuth::KeyboardInteractive(p) => !p.is_empty(),
         SshAuth::KeyText { key, passphrase } => {
             !key.is_empty() || passphrase.as_ref().is_some_and(|s| !s.is_empty())
         }
         SshAuth::KeyFile { passphrase, .. } => passphrase.as_ref().is_some_and(|s| !s.is_empty()),
-        SshAuth::Agent => false,
+        SshAuth::Agent | SshAuth::Auto => false,
     }
 }
 
 fn scrub_auth(auth: &mut SshAuth) {
     match auth {
-        SshAuth::Password(p) => *p = String::new(),
+        SshAuth::Password(p) | SshAuth::KeyboardInteractive(p) => *p = String::new(),
         SshAuth::KeyText { key, passphrase } => {
             *key = String::new();
             *passphrase = None;
         }
         SshAuth::KeyFile { passphrase, .. } => *passphrase = None,
-        SshAuth::Agent => {}
+        SshAuth::Agent | SshAuth::Auto => {}
     }
 }
 
@@ -1122,6 +1176,75 @@ mod tests {
             .and_then(|mut c| c.wait().ok())
             .and_then(|st| st.code());
         assert_eq!(code, Some(3));
+    }
+
+    #[test]
+    fn ssh_proxy_defaults_to_direct_for_old_settings() {
+        let old = r#"{"type":"ssh","host":"h","port":22,"user":"u","auth":{"password":"p"},"path":"/a.log"}"#;
+        let p: SourceParams = serde_json::from_str(old).expect("旧数据应能读取");
+        match p {
+            SourceParams::Ssh { proxy, auth, .. } => {
+                assert_eq!(proxy, SshProxy::None);
+                assert!(matches!(auth, SshAuth::Password(p) if p == "p"));
+            }
+            _ => panic!("应为 SSH 源"),
+        }
+    }
+
+    #[test]
+    fn scrub_removes_keyboard_secret_but_keeps_proxy() {
+        let p = SourceParams::Ssh {
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth: SshAuth::KeyboardInteractive("otp-123".into()),
+            proxy: SshProxy::Jump {
+                spec: "bastion".into(),
+            },
+            path: "/a.log".into(),
+        };
+        assert!(p.has_secret());
+        let clean = p.sanitized();
+        assert!(!clean.has_secret());
+        match clean {
+            SourceParams::Ssh { auth, proxy, .. } => {
+                assert!(matches!(auth, SshAuth::KeyboardInteractive(p) if p.is_empty()));
+                assert_eq!(
+                    proxy,
+                    SshProxy::Jump {
+                        spec: "bastion".into()
+                    }
+                );
+            }
+            _ => panic!("应为 SSH 源"),
+        }
+        assert!(!SourceParams::Ssh {
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth: SshAuth::Auto,
+            proxy: SshProxy::None,
+            path: "/a.log".into(),
+        }
+        .has_secret());
+    }
+
+    #[test]
+    fn ssh_auth_serde_roundtrip() {
+        for auth in [
+            SshAuth::Password("p".into()),
+            SshAuth::KeyboardInteractive("otp".into()),
+            SshAuth::Agent,
+            SshAuth::Auto,
+            SshAuth::KeyFile {
+                path: "/k".into(),
+                passphrase: Some("x".into()),
+            },
+        ] {
+            let json = serde_json::to_string(&auth).expect("序列化");
+            let back: SshAuth = serde_json::from_str(&json).expect("反序列化");
+            assert!(back == auth, "{json}");
+        }
     }
 
     #[test]

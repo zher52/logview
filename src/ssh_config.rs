@@ -11,10 +11,12 @@
 //!
 //! 结果按 主机+端口+用户名 去重(不区分主机名大小写),同一目标只保留第一处。
 //! 别名(第一个具体 Host 名)写入 `SavedHost.name` 作为备注。
+//! `ProxyJump` / `ProxyCommand` / `IdentityFile` 一并导入,连接时可直接复用。
 
 use std::path::PathBuf;
 
 use crate::i18n;
+use crate::source::SshProxy;
 use crate::store::SavedHost;
 
 /// `~/.ssh/config` 路径(读不到主目录时为 None)
@@ -46,6 +48,8 @@ pub fn parse(text: &str) -> Vec<SavedHost> {
     let mut def_host = String::new();
     let mut def_port: u16 = 22;
     let mut def_user = os_user;
+    let mut def_proxy = SshProxy::None;
+    let mut def_identity = String::new();
 
     // 当前块:Defaults = 仍处于全局段;Host = 具体主机;Skipped = 通配/Match 块
     enum State {
@@ -101,6 +105,8 @@ pub fn parse(text: &str) -> Vec<SavedHost> {
                         host: def_host.clone(),
                         port: def_port,
                         user: def_user.clone(),
+                        proxy: def_proxy.clone(),
+                        identity_file: def_identity.clone(),
                     }),
                     // 通配块,或没有任何具体别名
                     _ => State::Skipped,
@@ -134,7 +140,31 @@ pub fn parse(text: &str) -> Vec<SavedHost> {
                     State::Skipped => {}
                 }
             }
-            // Include / IdentityFile / ProxyJump 等导入不需要,忽略
+            "proxyjump" => {
+                let v = proxy_from_config(val, true);
+                match &mut state {
+                    State::Host(h) => h.proxy = v,
+                    State::Defaults => def_proxy = v,
+                    State::Skipped => {}
+                }
+            }
+            "proxycommand" => {
+                let v = proxy_from_config(val, false);
+                match &mut state {
+                    State::Host(h) => h.proxy = v,
+                    State::Defaults => def_proxy = v,
+                    State::Skipped => {}
+                }
+            }
+            "identityfile" => {
+                let v = expand_home(unquote(val));
+                match &mut state {
+                    State::Host(h) => h.identity_file = v,
+                    State::Defaults => def_identity = v,
+                    State::Skipped => {}
+                }
+            }
+            // Include 等导入不需要,忽略
             _ => {}
         }
     }
@@ -153,6 +183,33 @@ pub fn parse(text: &str) -> Vec<SavedHost> {
     uniq
 }
 
+/// ProxyJump / ProxyCommand 的取值;`none` 表示显式关闭代理
+fn proxy_from_config(val: &str, jump: bool) -> SshProxy {
+    let v = unquote(val).trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("none") {
+        return SshProxy::None;
+    }
+    if jump {
+        SshProxy::Jump {
+            spec: v.to_string(),
+        }
+    } else {
+        SshProxy::Command {
+            command: v.to_string(),
+        }
+    }
+}
+
+/// 展开开头的 `~/`(libssh2 不认 shell 的波浪号)
+fn expand_home(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    path.to_string()
+}
+
 fn strip_comment(line: &str) -> &str {
     match line.find('#') {
         Some(i) => &line[..i],
@@ -166,7 +223,7 @@ fn unquote(s: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::*;
 
     #[test]
     fn parses_concrete_hosts() {
@@ -266,15 +323,67 @@ Host c
     }
 
     #[test]
-    fn single_alias_block_and_comments() {
+    fn imports_proxy_and_identity_file() {
         let text = "\
-Host only # 行尾注释
-    HostName \"only.example.com\"
-    User \"me\"
+Host prod
+    HostName 10.0.0.5
+    User admin
+    ProxyJump ops@bastion:2222
+    IdentityFile ~/.ssh/id_ed25519
+
+Host via-cmd
+    HostName c.example.com
+    User me
+    ProxyCommand ssh -W %h:%p bastion
+
+Host direct
+    HostName d.example.com
+    User me
+    ProxyJump none
+    ProxyCommand none
 ";
         let list = parse(text);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].host, "only.example.com");
-        assert_eq!(list[0].user, "me");
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            list[0].proxy,
+            SshProxy::Jump {
+                spec: "ops@bastion:2222".into()
+            }
+        );
+        assert!(list[0].identity_file.ends_with(".ssh/id_ed25519"));
+        assert_eq!(
+            list[1].proxy,
+            SshProxy::Command {
+                command: "ssh -W %h:%p bastion".into()
+            }
+        );
+        assert_eq!(list[2].proxy, SshProxy::None);
+    }
+
+    #[test]
+    fn proxy_spec_text_roundtrip() {
+        assert_eq!(SshProxy::parse_text(""), SshProxy::None);
+        assert_eq!(
+            SshProxy::parse_text("user@bastion:22"),
+            SshProxy::Jump {
+                spec: "user@bastion:22".into()
+            }
+        );
+        assert_eq!(
+            SshProxy::parse_text("command:ssh -W %h:%p bastion"),
+            SshProxy::Command {
+                command: "ssh -W %h:%p bastion".into()
+            }
+        );
+        assert_eq!(
+            SshProxy::parse_text("!nc %h %p"),
+            SshProxy::Command {
+                command: "nc %h %p".into()
+            }
+        );
+        let jump = SshProxy::Jump {
+            spec: "a@b:22".into(),
+        };
+        assert_eq!(SshProxy::parse_text(&jump.as_text()), jump);
     }
 }

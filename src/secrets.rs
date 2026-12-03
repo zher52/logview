@@ -52,7 +52,7 @@ impl Secret {
     pub fn from_params(p: &SourceParams) -> Secret {
         match p {
             SourceParams::Ssh { auth, .. } => match auth {
-                SshAuth::Password(pw) => Secret {
+                SshAuth::Password(pw) | SshAuth::KeyboardInteractive(pw) => Secret {
                     password: non_empty(pw),
                     ..Secret::default()
                 },
@@ -62,7 +62,7 @@ impl Secret {
                         ..Secret::default()
                     }
                 }
-                SshAuth::Agent => Secret::default(),
+                SshAuth::Agent | SshAuth::Auto => Secret::default(),
             },
             SourceParams::Http {
                 password,
@@ -82,6 +82,7 @@ impl Secret {
                         port,
                         user,
                         auth,
+                        proxy,
                     },
                 ..
             } => Secret::from_params(&SourceParams::Ssh {
@@ -89,6 +90,7 @@ impl Secret {
                 port: *port,
                 user: user.clone(),
                 auth: auth.clone(),
+                proxy: proxy.clone(),
                 path: String::new(),
             }),
             SourceParams::Command { .. } | SourceParams::Local { .. } => Secret::default(),
@@ -119,7 +121,7 @@ impl Secret {
 
         match p {
             SourceParams::Ssh { auth, .. } => match auth {
-                SshAuth::Password(pw) => match &self.password {
+                SshAuth::Password(pw) | SshAuth::KeyboardInteractive(pw) => match &self.password {
                     Some(v) if pw.is_empty() => {
                         *pw = v.clone();
                         true
@@ -129,7 +131,7 @@ impl Secret {
                 SshAuth::KeyText { passphrase, .. } | SshAuth::KeyFile { passphrase, .. } => {
                     fill_opt(passphrase, &self.passphrase)
                 }
-                SshAuth::Agent => false,
+                SshAuth::Agent | SshAuth::Auto => false,
             },
             SourceParams::Http {
                 password,
@@ -149,6 +151,7 @@ impl Secret {
                         port,
                         user,
                         auth,
+                        proxy,
                     },
                 ..
             } => {
@@ -157,6 +160,7 @@ impl Secret {
                     port: *port,
                     user: user.clone(),
                     auth: auth.clone(),
+                    proxy: proxy.clone(),
                     path: String::new(),
                 };
                 let ok = self.apply(&mut s);

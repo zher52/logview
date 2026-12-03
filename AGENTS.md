@@ -117,6 +117,8 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 旧版明文凭据在加载时迁移，迁移失败也要清除明文。
 - SSH 连接握手后比对 `~/.ssh/known_hosts`：**密钥不一致直接拒绝**；未知主机弹出指纹确认（TOFU），可选仅本次信任或写入 `known_hosts`。
 - 会话复用走 `session::acquire`：同一「用户@主机:端口 + 凭据摘要」只建一条连接，多标签共享；最后一句柄释放后保留 30 秒，由清扫线程断开。共享会话工作在非阻塞模式，SFTP 与命令通道遇 `EAGAIN` 重试；连接失效后下一次操作按需重连，代次（`next_generation`）递增以忽略旧通道的迟到错误。
+- 认证统一走 `session::authenticate`：密码被拒时自动用同一口令重试 keyboard-interactive；`SshAuth::Auto` 依次尝试 ssh-agent 与 `~/.ssh/id_*`（跳板机默认用它）。需要新增认证方式时同时更新 `sanitized()`/`has_secret()`/`scrub_auth()` 与钥匙串映射（`Secret`）。
+- 连接代理由 `SshProxy` 描述：`Jump{spec}` 按 `[user@]host[:port]` 逐级握手后经 `direct-tcpip` 转发，`Command{command}` 在本地执行并以 stdin/stdout 作传输；两者都通过本地回环 TCP 对把「非 socket」传输接给 libssh2，跳板机泵线程单线程非阻塞轮询，避免并发使用同一会话。代理配置参与会话复用键，改动后旧连接不会被误复用。
 
 ### 7. UI 与主题
 

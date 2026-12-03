@@ -12,9 +12,10 @@
 //! 会话内的操作因此必须允许 `EAGAIN`:SFTP 调用用 [`retry`] 重试,命令通道由读端自己退避。
 
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::net::TcpStream;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,7 +24,10 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::i18n;
-use crate::source::SshAuth;
+use crate::source::{SshAuth, SshProxy};
+
+/// 跳板机层层数上限:防环与失控递归
+const MAX_PROXY_HOPS: usize = 8;
 
 /// 首次连接(握手 + 主机密钥校验 + 认证)的超时
 const CONNECT_TIMEOUT_MS: u32 = 20_000;
@@ -209,6 +213,8 @@ pub struct SshTarget {
     pub port: u16,
     pub user: String,
     pub auth: SshAuth,
+    /// 连接代理(直连 / 跳板机 / 代理命令)
+    pub proxy: SshProxy,
 }
 
 impl SshTarget {
@@ -218,16 +224,24 @@ impl SshTarget {
             port,
             user: user.into(),
             auth,
+            proxy: SshProxy::None,
         }
     }
 
-    /// 复用键:主机、端口、用户与凭据摘要。凭据不同的连接不共享会话。
+    /// 设置连接代理(链式构造,便于现有调用点保持不变)
+    pub fn with_proxy(mut self, proxy: SshProxy) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
+    /// 复用键:主机、端口、用户、凭据摘要与代理。任一项不同都不共享会话。
     fn key(&self) -> SessionKey {
         SessionKey {
             host: self.host.clone(),
             port: self.port,
             user: self.user.clone(),
             auth: auth_digest(&self.auth),
+            proxy: proxy_digest(&self.proxy),
         }
     }
 }
@@ -239,6 +253,8 @@ struct SessionKey {
     user: String,
     /// 凭据材料的 SHA-256(只用于区分会话,不保留明文)
     auth: String,
+    /// 代理配置摘要
+    proxy: String,
 }
 
 impl std::fmt::Debug for SessionKey {
@@ -256,6 +272,10 @@ fn auth_digest(auth: &SshAuth) -> String {
             h.update(b"password\0");
             h.update(p.as_bytes());
         }
+        SshAuth::KeyboardInteractive(p) => {
+            h.update(b"keyboard\0");
+            h.update(p.as_bytes());
+        }
         SshAuth::KeyText { key, passphrase } => {
             h.update(b"keytext\0");
             h.update(key.as_bytes());
@@ -269,6 +289,24 @@ fn auth_digest(auth: &SshAuth) -> String {
             h.update(passphrase.as_deref().unwrap_or("").as_bytes());
         }
         SshAuth::Agent => h.update(b"agent"),
+        SshAuth::Auto => h.update(b"auto"),
+    }
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(h.finalize())
+}
+
+/// 代理配置摘要:只有完全相同的代理配置才共享会话
+fn proxy_digest(proxy: &SshProxy) -> String {
+    let mut h = Sha256::new();
+    match proxy {
+        SshProxy::None => h.update(b"direct"),
+        SshProxy::Command { command } => {
+            h.update(b"command\0");
+            h.update(command.as_bytes());
+        }
+        SshProxy::Jump { spec } => {
+            h.update(b"jump\0");
+            h.update(spec.as_bytes());
+        }
     }
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(h.finalize())
 }
@@ -776,45 +814,21 @@ fn expired_keys(
 
 // ---------- 连接与重试 ----------
 
-/// 建立连接:握手 → 主机密钥校验 → 认证,随后切换为非阻塞共享模式
+/// 建立连接:传输层(直连/代理命令/跳板机)→ 握手 → 主机密钥校验 → 认证,
+/// 随后切换为非阻塞共享模式
 fn connect_transport(
     target: &SshTarget,
-    trust: Trust<'_>,
+    mut trust: Trust<'_>,
     timeout_ms: u32,
 ) -> Result<(ssh2::Session, HostKeyDecision), String> {
-    let tcp = TcpStream::connect((target.host.as_str(), target.port)).map_err(|e| {
-        i18n::tf(
-            "error.ssh.connect",
-            &[
-                ("host", target.host.clone()),
-                ("port", target.port.to_string()),
-                ("e", e.to_string()),
-            ],
-        )
-    })?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = open_transport(target, &mut trust, timeout_ms)?;
     let mut sess = ssh2::Session::new().map_err(|e| e.to_string())?;
     sess.set_tcp_stream(tcp);
     sess.set_timeout(timeout_ms);
     sess.handshake()
         .map_err(|e| i18n::tf("error.ssh.handshake", &[("e", e.to_string())]))?;
-    let decision = match trust {
-        Trust::AskUi(ask) => verify_known_host(&sess, &target.host, target.port, ask)?,
-        Trust::Recorded(d) => verify_known_host(&sess, &target.host, target.port, &mut |_| d)?,
-    };
-    let ok = match &target.auth {
-        SshAuth::Password(p) => sess.userauth_password(&target.user, p).is_ok(),
-        SshAuth::KeyText { key, passphrase } => sess
-            .userauth_pubkey_memory(&target.user, None, key, passphrase.as_deref())
-            .is_ok(),
-        SshAuth::KeyFile { path, passphrase } => sess
-            .userauth_pubkey_file(&target.user, None, Path::new(path), passphrase.as_deref())
-            .is_ok(),
-        SshAuth::Agent => sess.userauth_agent(&target.user).is_ok(),
-    };
-    if !ok || !sess.authenticated() {
-        return Err(i18n::t("error.ssh.auth").to_string());
-    }
+    let decision = verify_for(&mut trust, &sess, &target.host, target.port)?;
+    authenticate(&sess, &target.user, &target.auth)?;
     // 共享会话必须非阻塞:一个标签的读不能卡住其它标签
     sess.set_blocking(false);
     sess.set_keepalive(true, 30);
@@ -823,6 +837,480 @@ fn connect_transport(
         sess,
         decision.unwrap_or(HostKeyDecision::Accept { remember: false }),
     ))
+}
+
+/// 按信任模式校验主机密钥(跳板机与目标主机走同一套规则)
+fn verify_for(
+    trust: &mut Trust<'_>,
+    sess: &ssh2::Session,
+    host: &str,
+    port: u16,
+) -> Result<Option<HostKeyDecision>, String> {
+    match trust {
+        Trust::AskUi(ask) => verify_known_host(sess, host, port, &mut **ask),
+        Trust::Recorded(d) => verify_known_host(sess, host, port, &mut |_| *d),
+    }
+}
+
+/// 建立到目标主机的传输层(尚未握手)
+fn open_transport(
+    target: &SshTarget,
+    trust: &mut Trust<'_>,
+    timeout_ms: u32,
+) -> Result<TcpStream, String> {
+    match &target.proxy {
+        SshProxy::None => connect_tcp(&target.host, target.port),
+        SshProxy::Command { command } => proxy_command_transport(command, target),
+        SshProxy::Jump { spec } => jump_transport(spec, target, trust, timeout_ms),
+    }
+}
+
+fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
+    let tcp = TcpStream::connect((host, port)).map_err(|e| {
+        i18n::tf(
+            "error.ssh.connect",
+            &[
+                ("host", host.to_string()),
+                ("port", port.to_string()),
+                ("e", e.to_string()),
+            ],
+        )
+    })?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+/// 握手 + 主机密钥校验(不认证),用于跳板机自身
+fn handshake_hop(
+    tcp: TcpStream,
+    host: &str,
+    port: u16,
+    trust: &mut Trust<'_>,
+    timeout_ms: u32,
+) -> Result<ssh2::Session, String> {
+    let mut sess = ssh2::Session::new().map_err(|e| e.to_string())?;
+    sess.set_tcp_stream(tcp);
+    sess.set_timeout(timeout_ms);
+    sess.handshake()
+        .map_err(|e| i18n::tf("error.ssh.handshake", &[("e", e.to_string())]))?;
+    verify_for(trust, &sess, host, port)?;
+    Ok(sess)
+}
+
+// ---------- 认证 ----------
+
+/// 用给定凭据认证;密码类凭据在普通密码被拒时自动再试 keyboard-interactive
+fn authenticate(sess: &ssh2::Session, user: &str, auth: &SshAuth) -> Result<(), String> {
+    let mut tried: Vec<&'static str> = Vec::new();
+    let authenticated = match auth {
+        SshAuth::Password(p) => {
+            tried.push("password");
+            if sess.userauth_password(user, p).is_ok() && sess.authenticated() {
+                true
+            } else {
+                // 许多服务器只开放 keyboard-interactive(PAM),普通密码会被拒绝
+                tried.push("keyboard-interactive");
+                keyboard_interactive(sess, user, p)
+            }
+        }
+        SshAuth::KeyboardInteractive(p) => {
+            tried.push("keyboard-interactive");
+            keyboard_interactive(sess, user, p)
+        }
+        SshAuth::KeyText { key, passphrase } => {
+            tried.push("publickey");
+            sess.userauth_pubkey_memory(user, None, key, passphrase.as_deref())
+                .is_ok()
+                && sess.authenticated()
+        }
+        SshAuth::KeyFile { path, passphrase } => {
+            tried.push("publickey");
+            sess.userauth_pubkey_file(user, None, Path::new(path), passphrase.as_deref())
+                .is_ok()
+                && sess.authenticated()
+        }
+        SshAuth::Agent => {
+            tried.push("agent");
+            sess.userauth_agent(user).is_ok() && sess.authenticated()
+        }
+        SshAuth::Auto => {
+            // agent → 默认私钥(不需要用户输入),与 OpenSSH 的默认尝试顺序一致
+            tried.push("agent");
+            let mut ok = sess.userauth_agent(user).is_ok() && sess.authenticated();
+            if !ok {
+                for path in default_identity_files() {
+                    tried.push("publickey");
+                    if sess.userauth_pubkey_file(user, None, &path, None).is_ok()
+                        && sess.authenticated()
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            ok
+        }
+    };
+    if authenticated && sess.authenticated() {
+        return Ok(());
+    }
+    Err(i18n::tf(
+        "error.ssh.auth_tried",
+        &[("methods", tried.join(", "))],
+    ))
+}
+
+fn keyboard_interactive(sess: &ssh2::Session, user: &str, secret: &str) -> bool {
+    struct OneSecret<'a>(&'a str);
+    impl ssh2::KeyboardInteractivePrompt for OneSecret<'_> {
+        fn prompt(
+            &mut self,
+            _username: &str,
+            _instructions: &str,
+            prompts: &[ssh2::Prompt<'_>],
+        ) -> Vec<String> {
+            prompts.iter().map(|_| self.0.to_string()).collect()
+        }
+    }
+    let mut prompter = OneSecret(secret);
+    sess.userauth_keyboard_interactive(user, &mut prompter)
+        .is_ok()
+        && sess.authenticated()
+}
+
+/// 默认私钥路径(按 OpenSSH 优先级);不存在的直接跳过
+fn default_identity_files() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .iter()
+        .map(|name| home.join(".ssh").join(name))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+// ---------- 代理传输 ----------
+
+/// 代理命令:本地执行子进程,stdin/stdout 作为传输层
+fn proxy_command_transport(command: &str, target: &SshTarget) -> Result<TcpStream, String> {
+    if command.trim().is_empty() {
+        return Err(i18n::t("error.ssh.proxy_command_empty").to_string());
+    }
+    let line = expand_proxy_tokens(command, &target.host, target.port, &target.user);
+    #[cfg(windows)]
+    let mut cmd = {
+        // Windows 不走 cmd /C:cmd 会把 %h 当成变量展开;代理命令已含 %h/%p/%r,
+        // 按空白拆成 argv 直接执行(常见形式 `ssh -W %h:%p bastion` 足够覆盖)
+        let mut parts = line.split_whitespace();
+        let prog = parts
+            .next()
+            .ok_or_else(|| i18n::t("error.ssh.proxy_command_empty").to_string())?;
+        let mut c = Command::new(prog);
+        c.args(parts);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(&line);
+        c
+    };
+    let (local, remote) = socket_pair()?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| {
+        i18n::tf(
+            "error.ssh.proxy_command_spawn",
+            &[("cmd", line.clone()), ("e", e.to_string())],
+        )
+    })?;
+    let child_in = child.stdin.take();
+    let child_out = child.stdout.take();
+    let child = Arc::new(Mutex::new(child));
+
+    if let (Some(mut to_child), Ok(mut from_sock)) = (child_in, remote.try_clone()) {
+        let child = child.clone();
+        let _ = std::thread::Builder::new()
+            .name("ssh-proxy-in".into())
+            .spawn(move || {
+                let mut buf = [0u8; 32 << 10];
+                loop {
+                    match from_sock.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if to_child.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // 关闭子进程 stdin,让它自行退出
+                drop(to_child);
+                kill_child(&child);
+            });
+    }
+    if let (Some(mut from_child), Ok(mut to_sock)) = (child_out, remote.try_clone()) {
+        let child = child.clone();
+        let _ = std::thread::Builder::new()
+            .name("ssh-proxy-out".into())
+            .spawn(move || {
+                let mut buf = [0u8; 32 << 10];
+                loop {
+                    match from_child.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if to_sock.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = to_sock.shutdown(Shutdown::Write);
+                kill_child(&child);
+            });
+    }
+    Ok(local)
+}
+
+fn kill_child(child: &Arc<Mutex<Child>>) {
+    if let Ok(mut c) = child.lock() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// 展开 ProxyCommand 里的 `%h` / `%p` / `%r`(`%%` = 字面量 `%`)
+fn expand_proxy_tokens(cmd: &str, host: &str, port: u16, user: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('h') => out.push_str(host),
+            Some('p') => out.push_str(&port.to_string()),
+            Some('r') => out.push_str(user),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// 跳板机:逐级握手认证,再经最后一级打开到目标的 direct-tcpip 通道
+fn jump_transport(
+    spec: &str,
+    target: &SshTarget,
+    trust: &mut Trust<'_>,
+    timeout_ms: u32,
+) -> Result<TcpStream, String> {
+    let hops = parse_jump_spec(spec)?;
+    let mut parent: Option<ssh2::Session> = None;
+    for hop in &hops {
+        let user = hop.user.clone().unwrap_or_else(|| target.user.clone());
+        let tcp = match &parent {
+            Some(p) => tunnel_socket(p, &hop.host, hop.port)?,
+            None => connect_tcp(&hop.host, hop.port)?,
+        };
+        let sess = handshake_hop(tcp, &hop.host, hop.port, trust, timeout_ms)?;
+        // 跳板机优先用 agent/默认私钥;失败后回退到目标的密码类凭据
+        if authenticate(&sess, &user, &SshAuth::Auto).is_err() {
+            match shared_secret(&target.auth) {
+                Some(auth) => authenticate(&sess, &user, &auth)?,
+                None => {
+                    return Err(i18n::tf(
+                        "error.ssh.auth_tried",
+                        &[("methods", "agent, publickey".into())],
+                    ))
+                }
+            }
+        }
+        parent = Some(sess);
+    }
+    match &parent {
+        Some(p) => tunnel_socket(p, &target.host, target.port),
+        None => connect_tcp(&target.host, target.port),
+    }
+}
+
+/// 跳板机可复用的密码类凭据
+fn shared_secret(auth: &SshAuth) -> Option<SshAuth> {
+    match auth {
+        SshAuth::Password(p) => Some(SshAuth::Password(p.clone())),
+        SshAuth::KeyboardInteractive(p) => Some(SshAuth::KeyboardInteractive(p.clone())),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct JumpHop {
+    user: Option<String>,
+    host: String,
+    port: u16,
+}
+
+/// 解析 OpenSSH ProxyJump 语法 `[user@]host[:port]`,逗号串联多级
+fn parse_jump_spec(spec: &str) -> Result<Vec<JumpHop>, String> {
+    let mut hops = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(i18n::tf(
+                "error.ssh.proxy_spec",
+                &[("spec", spec.to_string())],
+            ));
+        }
+        if hops.len() >= MAX_PROXY_HOPS {
+            return Err(i18n::tf(
+                "error.ssh.proxy_too_many",
+                &[("max", MAX_PROXY_HOPS.to_string())],
+            ));
+        }
+        hops.push(
+            parse_hop(part)
+                .map_err(|_| i18n::tf("error.ssh.proxy_spec", &[("spec", spec.to_string())]))?,
+        );
+    }
+    if hops.is_empty() {
+        return Err(i18n::tf(
+            "error.ssh.proxy_spec",
+            &[("spec", spec.to_string())],
+        ));
+    }
+    Ok(hops)
+}
+
+fn parse_hop(part: &str) -> Result<JumpHop, ()> {
+    let (user, rest) = match part.rsplit_once('@') {
+        Some((u, h)) if !u.is_empty() => (Some(u.to_string()), h),
+        Some(_) => return Err(()),
+        None => (None, part),
+    };
+    let (host, port) = if let Some(stripped) = rest.strip_prefix('[') {
+        let end = stripped.find(']').ok_or(())?;
+        let host = &stripped[..end];
+        let tail = &stripped[end + 1..];
+        if host.is_empty() {
+            return Err(());
+        }
+        let port = match tail.strip_prefix(':') {
+            Some(p) => parse_port(p)?,
+            None if tail.is_empty() => 22,
+            None => return Err(()),
+        };
+        (host.to_string(), port)
+    } else if rest.matches(':').count() == 1 {
+        let (h, p) = rest.rsplit_once(':').ok_or(())?;
+        (h.to_string(), parse_port(p)?)
+    } else {
+        // 无端口,或 IPv6 字面量(必须写成 [addr] 才带端口)
+        (rest.to_string(), 22)
+    };
+    if host.is_empty() {
+        return Err(());
+    }
+    Ok(JumpHop { user, host, port })
+}
+
+fn parse_port(s: &str) -> Result<u16, ()> {
+    s.parse::<u16>().ok().filter(|p| *p > 0).ok_or(())
+}
+
+/// 在本机建一对回环 TCP 连接:一端交给 libssh2,另一端交给转发线程
+fn socket_pair() -> Result<(TcpStream, TcpStream), String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| i18n::tf("error.ssh.socket_pair", &[("e", e.to_string())]))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| i18n::tf("error.ssh.socket_pair", &[("e", e.to_string())]))?;
+    let a = TcpStream::connect(addr)
+        .map_err(|e| i18n::tf("error.ssh.socket_pair", &[("e", e.to_string())]))?;
+    let (b, _) = listener
+        .accept()
+        .map_err(|e| i18n::tf("error.ssh.socket_pair", &[("e", e.to_string())]))?;
+    let _ = a.set_nodelay(true);
+    let _ = b.set_nodelay(true);
+    Ok((a, b))
+}
+
+/// 在父会话上打开 direct-tcpip 通道,并把通道与本地回环 socket 对接
+fn tunnel_socket(parent: &ssh2::Session, host: &str, port: u16) -> Result<TcpStream, String> {
+    let (local, remote) = socket_pair()?;
+    let ch = parent.channel_direct_tcpip(host, port, None).map_err(|e| {
+        i18n::tf(
+            "error.ssh.proxy_jump",
+            &[
+                ("host", host.to_string()),
+                ("port", port.to_string()),
+                ("e", e.to_string()),
+            ],
+        )
+    })?;
+    parent.set_blocking(false);
+    let _ = std::thread::Builder::new()
+        .name("ssh-jump-pump".into())
+        .spawn(move || pump_channel(ch, remote));
+    Ok(local)
+}
+
+/// 单线程双向搬运:非阻塞轮询,避免两个线程同时使用同一条 libssh2 会话
+fn pump_channel(mut ch: ssh2::Channel, mut sock: TcpStream) {
+    let _ = sock.set_nonblocking(true);
+    let mut buf = [0u8; 32 << 10];
+    loop {
+        let mut done = false;
+        match sock.read(&mut buf) {
+            Ok(0) => done = true,
+            Ok(n) => {
+                if write_channel_all(&mut ch, &buf[..n]).is_err() {
+                    done = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => done = true,
+        }
+        if done {
+            break;
+        }
+        match ch.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if sock.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = ch.close();
+}
+
+fn write_channel_all(ch: &mut ssh2::Channel, mut data: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + OP_TIMEOUT;
+    while !data.is_empty() {
+        match ch.write(data) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1075,6 +1563,89 @@ mod tests {
         // SHA-256 为 32 字节,base64 无填充后固定 43 字符
         assert_eq!(fp.len(), "SHA256:".len() + 43);
         assert_eq!(host_key_algo(&[0, 1]), "未知算法");
+    }
+
+    #[test]
+    fn proxy_config_participates_in_session_key() {
+        let direct = target("pw");
+        let jump = target("pw").with_proxy(SshProxy::Jump {
+            spec: "bastion".into(),
+        });
+        let command = target("pw").with_proxy(SshProxy::Command {
+            command: "ssh -W %h:%p bastion".into(),
+        });
+        assert_ne!(direct.key(), jump.key());
+        assert_ne!(direct.key(), command.key());
+        assert_ne!(jump.key(), command.key());
+        // 同一代理配置稳定复用
+        assert_eq!(
+            jump.key(),
+            target("pw")
+                .with_proxy(SshProxy::Jump {
+                    spec: "bastion".into()
+                })
+                .key()
+        );
+    }
+
+    #[test]
+    fn parses_single_and_chained_jump_hosts() {
+        let hops = parse_jump_spec("ops@bastion:2222").expect("单级");
+        assert_eq!(
+            hops,
+            vec![JumpHop {
+                user: Some("ops".into()),
+                host: "bastion".into(),
+                port: 2222
+            }]
+        );
+        let hops = parse_jump_spec("a, dev@b:2200").expect("多级");
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].user, None);
+        assert_eq!(hops[0].port, 22);
+        assert_eq!(hops[1].user.as_deref(), Some("dev"));
+        assert_eq!(hops[1].port, 2200);
+        // IPv6 字面量必须带方括号才能附端口
+        let v6 = parse_jump_spec("[2001:db8::1]:2200").expect("IPv6");
+        assert_eq!(v6[0].host, "2001:db8::1");
+        assert_eq!(v6[0].port, 2200);
+        assert!(parse_jump_spec("").is_err());
+        assert!(parse_jump_spec("user@").is_err());
+        assert!(parse_jump_spec("host:0").is_err());
+        assert!(parse_jump_spec("h1,h2,h3,h4,h5,h6,h7,h8,h9").is_err());
+    }
+
+    #[test]
+    fn expands_proxy_command_tokens() {
+        assert_eq!(
+            expand_proxy_tokens("ssh -W %h:%p %r", "db.internal", 2222, "ops"),
+            "ssh -W db.internal:2222 ops"
+        );
+        assert_eq!(
+            expand_proxy_tokens("nc %h 100%%", "h", 22, "u"),
+            "nc h 100%"
+        );
+        // 未知占位符原样保留
+        assert_eq!(expand_proxy_tokens("%x %", "h", 22, "u"), "%x %");
+    }
+
+    /// 代理命令传输层:子进程 stdin/stdout 经本地回环对接到 libssh2 的 socket
+    #[cfg(unix)]
+    #[test]
+    fn proxy_command_transport_pumps_bytes_both_ways() {
+        let t = target("pw").with_proxy(SshProxy::Command {
+            command: "cat".into(),
+        });
+        let mut sock = proxy_command_transport("cat", &t).expect("启动代理命令");
+        sock.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("读超时");
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("写超时");
+        let payload = b"hello-proxy\n";
+        sock.write_all(payload).expect("写入传输层");
+        let mut buf = vec![0u8; payload.len()];
+        sock.read_exact(&mut buf).expect("读回传输层");
+        assert_eq!(&buf, payload);
     }
 
     /// 真机/容器联调,默认跳过:
