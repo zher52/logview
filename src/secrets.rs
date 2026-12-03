@@ -52,10 +52,12 @@ impl Secret {
     pub fn from_params(p: &SourceParams) -> Secret {
         match p {
             SourceParams::Ssh { auth, .. } => match auth {
-                SshAuth::Password(pw) | SshAuth::KeyboardInteractive(pw) => Secret {
+                // 键盘交互在连接时实时输入(可能是一次性口令),不写入钥匙串
+                SshAuth::Password(pw) => Secret {
                     password: non_empty(pw),
                     ..Secret::default()
                 },
+                SshAuth::KeyboardInteractive(_) => Secret::default(),
                 SshAuth::KeyText { passphrase, .. } | SshAuth::KeyFile { passphrase, .. } => {
                     Secret {
                         passphrase: non_empty_opt(passphrase),
@@ -121,13 +123,14 @@ impl Secret {
 
         match p {
             SourceParams::Ssh { auth, .. } => match auth {
-                SshAuth::Password(pw) | SshAuth::KeyboardInteractive(pw) => match &self.password {
+                SshAuth::Password(pw) => match &self.password {
                     Some(v) if pw.is_empty() => {
                         *pw = v.clone();
                         true
                     }
                     _ => false,
                 },
+                SshAuth::KeyboardInteractive(_) => false,
                 SshAuth::KeyText { passphrase, .. } | SshAuth::KeyFile { passphrase, .. } => {
                     fill_opt(passphrase, &self.passphrase)
                 }

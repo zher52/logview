@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::command::CommandPlan;
 use crate::encoding::StreamDecoder;
-use crate::session::{HostKeyDecision, HostKeyInfo};
+use crate::session::{AuthPromptInfo, ConnAsk, HostKeyDecision, HostKeyInfo};
 use crate::source::{self, Opened, SourceParams};
 
 #[derive(Clone)]
@@ -63,6 +63,8 @@ pub enum Msg {
     },
     /// 首次连接未知主机:等用户核对指纹后回 `Cmd::HostKeyDecision`
     HostKeyPrompt(HostKeyInfo),
+    /// 连接时服务器要求键盘交互输入:UI 应答后经随附通道回传(不写入配置/钥匙串)
+    AuthPrompt(AuthPromptInfo, Sender<Option<Vec<String>>>),
     /// 来源编码已判定(自动识别或显式指定);None = 尚未判定
     EncodingDetected {
         name: Option<String>,
@@ -89,6 +91,28 @@ fn ask_host_key(info: &HostKeyInfo, cmd_rx: &Receiver<Cmd>, tx: &Sender<Msg>) ->
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 return HostKeyDecision::Reject;
             }
+        }
+    }
+}
+
+/// 询问 UI 键盘交互应答;返回 None 表示用户取消。等待期间仍响应 Stop
+fn ask_auth(
+    info: &AuthPromptInfo,
+    cmd_rx: &Receiver<Cmd>,
+    tx: &Sender<Msg>,
+) -> Option<Vec<String>> {
+    let (resp_tx, resp_rx) = crossbeam_channel::bounded(1);
+    if tx.send(Msg::AuthPrompt(info.clone(), resp_tx)).is_err() {
+        return None;
+    }
+    loop {
+        crossbeam_channel::select! {
+            recv(resp_rx) -> r => return r.ok().flatten(),
+            recv(cmd_rx) -> c => match c {
+                Ok(Cmd::Stop) | Err(_) => return None,
+                Ok(_) => {}
+            },
+            default(Duration::from_millis(200)) => {}
         }
     }
 }
@@ -200,7 +224,15 @@ fn worker(
     }
     let mut dec = StreamDecoder::new(encoding.as_deref());
     let mut reported = false;
-    let mut o = match source::open(&params, &mut |info| ask_host_key(info, &cmd_rx, &tx)) {
+    let mut host_ask = |info: &HostKeyInfo| ask_host_key(info, &cmd_rx, &tx);
+    let mut auth_ask = |info: &AuthPromptInfo| ask_auth(info, &cmd_rx, &tx);
+    let mut o = match source::open(
+        &params,
+        ConnAsk {
+            host: &mut host_ask,
+            auth: &mut auth_ask,
+        },
+    ) {
         Ok(o) => o,
         Err(e) => {
             let _ = tx.send(Msg::Error {
@@ -840,9 +872,16 @@ fn worker_stream(
         // 每次命令(重)启动都是新流:编码重新判定
         let mut dec = StreamDecoder::new(encoding.as_deref());
         let mut reported = false;
-        let mut handle = match source::open_command(&params, &plan, &mut |info| {
-            ask_host_key(info, &cmd_rx, &tx)
-        }) {
+        let mut host_ask = |info: &HostKeyInfo| ask_host_key(info, &cmd_rx, &tx);
+        let mut auth_ask = |info: &AuthPromptInfo| ask_auth(info, &cmd_rx, &tx);
+        let mut handle = match source::open_command(
+            &params,
+            &plan,
+            ConnAsk {
+                host: &mut host_ask,
+                auth: &mut auth_ask,
+            },
+        ) {
             Ok(Opened::Stream(h)) => h,
             Ok(_) => {
                 let _ = tx.send(Msg::Error {

@@ -6,7 +6,7 @@
 
 ### Added
 
-- SSH 认证方式补全：除密码 / 私钥文件 / 私钥文本 / Agent 外，新增键盘交互（keyboard-interactive，同一口令回答所有提示）与「自动选择」（ssh-agent → `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`）；普通密码被服务器拒绝时自动用同一口令再试 keyboard-interactive，失败提示会列出已尝试的方式。
+- SSH 认证方式补全：除密码 / 私钥文件 / 私钥文本 / Agent 外，新增键盘交互（keyboard-interactive）与「自动选择」（ssh-agent → `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`）。键盘交互在连接时由服务器逐项提示、弹窗实时输入，答案（如动态口令）只用于本次连接，不写入设置文件、最近打开或系统钥匙串；普通密码被服务器拒绝时自动用同一口令再试 keyboard-interactive，失败提示会列出已尝试的方式。
 - SSH 连接代理：支持跳板机（OpenSSH `ProxyJump` 语法 `[user@]host[:port]`，可逗号串联多级，优先用 agent / 默认私钥，失败后回退到目标的口令）与代理命令（本地执行，stdin/stdout 作为 SSH 传输层，`%h` / `%p` / `%r` 替换为目标主机、端口、用户名）；从 `~/.ssh/config` 导入时一并读取 `ProxyJump` / `ProxyCommand` / `IdentityFile`，设置页可编辑默认私钥与代理，打开对话框提供直连 / 跳板机 / 代理命令三种模式。
 
 ### Changed

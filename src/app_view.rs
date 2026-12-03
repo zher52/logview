@@ -46,7 +46,7 @@ use crate::lines::{LineSplitter, LineStore};
 use crate::links::{self, LinkKind};
 use crate::search::{self, Matcher, SearchState};
 use crate::secrets::{self, Secret};
-use crate::session::RemoteEntry;
+use crate::session::{AuthPromptInfo, RemoteEntry};
 use crate::source::{ExecTarget, SourceParams, SshAuth, SshProxy};
 use crate::store::{self, Recent, Settings};
 use crate::tail;
@@ -1282,7 +1282,8 @@ struct SshForm {
 fn form_auth(f: &SshForm, cx: &Context<AppView>) -> SshAuth {
     let get = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
     match f.auth {
-        1 => SshAuth::KeyboardInteractive(get(&f.password)),
+        // 键盘交互在连接时由服务器逐项提示,不预先保存口令(OTP 不能复用)
+        1 => SshAuth::KeyboardInteractive(String::new()),
         2 => SshAuth::KeyFile {
             path: get(&f.key_path),
             passphrase: non_empty(get(&f.passphrase)),
@@ -1343,7 +1344,7 @@ fn non_empty(s: String) -> Option<String> {
 fn fill_form_auth(f: &mut SshForm, auth: &SshAuth, window: &mut Window, cx: &mut Context<AppView>) {
     f.auth = auth_index(auth);
     match auth {
-        SshAuth::Password(p) | SshAuth::KeyboardInteractive(p) if !p.is_empty() => {
+        SshAuth::Password(p) if !p.is_empty() => {
             f.password
                 .update(cx, |s, cx| s.set_value(p.clone(), window, cx));
         }
@@ -1407,6 +1408,11 @@ enum BrowseMsg {
     Prompt(
         crate::session::HostKeyInfo,
         crossbeam_channel::Sender<crate::session::HostKeyDecision>,
+    ),
+    /// 键盘交互:由顶层询问弹层实时应答(不写入配置)
+    Auth(
+        AuthPromptInfo,
+        crossbeam_channel::Sender<Option<Vec<String>>>,
     ),
     /// 目录读取成功:解析后的绝对目录 + 条目
     Listed(String, Vec<RemoteEntry>),
@@ -1516,6 +1522,24 @@ struct CmdForm {
 struct HostKeyForm {
     tab: u64,
     info: crate::session::HostKeyInfo,
+}
+
+/// 服务器下发的键盘交互询问:连接时实时输入,不落盘
+struct AuthDialog {
+    host: String,
+    user: String,
+    title: String,
+    instructions: String,
+    /// (服务器提示, 是否回显, 输入框)
+    fields: Vec<(String, bool, Entity<InputState>)>,
+    responder: crossbeam_channel::Sender<Option<Vec<String>>>,
+}
+
+/// 待展示的键盘交互询问
+struct PendingAuth {
+    tab: Option<u64>,
+    info: AuthPromptInfo,
+    responder: crossbeam_channel::Sender<Option<Vec<String>>>,
 }
 
 /// 按预设重建字段输入框(填默认值)
@@ -2321,6 +2345,10 @@ pub struct AppView {
     auth_retry: Option<(u64, SourceParams, String)>,
     /// 等待确认的未知主机(标签页 id, 主机密钥);按到达顺序逐个弹窗
     host_key_queue: Vec<(u64, crate::session::HostKeyInfo)>,
+    /// 待展示的键盘交互询问(连接时由服务器下发)
+    auth_queue: Vec<PendingAuth>,
+    /// 正在展示的键盘交互询问
+    auth_dialog: Option<AuthDialog>,
     /// 根节点焦点:快捷键(⌘T/⌘K… )的接收者
     focus_handle: FocusHandle,
     /// 鼠标上方的短提示(如「已复制」),到期由 poll 清理
@@ -2381,6 +2409,8 @@ impl AppView {
             pending_commits: Vec::new(),
             auth_retry: None,
             host_key_queue: Vec::new(),
+            auth_queue: Vec::new(),
+            auth_dialog: None,
             focus_handle: cx.focus_handle(),
             toast: None,
             update_state: UpdateState::Idle,
@@ -5399,6 +5429,9 @@ impl AppView {
 
     /// 处理子线程上报的认证失败:无人正在填表单时自动弹出连接界面
     fn maybe_open_auth_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth_dialog.is_some() {
+            return;
+        }
         let Some((tab_id, params, msg)) = self.auth_retry.take() else {
             return;
         };
@@ -6095,8 +6128,21 @@ impl AppView {
                         Err(_) => crate::session::HostKeyDecision::Reject,
                     }
                 };
+                let mut auth_ask = |info: &AuthPromptInfo| {
+                    let (atx, arx) = crossbeam_channel::bounded(1);
+                    if tx.send(BrowseMsg::Auth(info.clone(), atx)).is_err() {
+                        return None;
+                    }
+                    arx.recv_timeout(Duration::from_secs(300)).ok().flatten()
+                };
                 let res = (|| {
-                    let sess = crate::session::acquire(&target, &mut ask)?;
+                    let sess = crate::session::acquire(
+                        &target,
+                        crate::session::ConnAsk {
+                            host: &mut ask,
+                            auth: &mut auth_ask,
+                        },
+                    )?;
                     // 空目录名表示从家目录开始
                     let dir = if dir.is_empty() {
                         sess.home_dir()?
@@ -6227,9 +6273,15 @@ impl AppView {
             return;
         };
         let mut done = false;
+        let mut pending: Vec<PendingAuth> = Vec::new();
         loop {
             match rx.try_recv() {
                 Ok(BrowseMsg::Prompt(info, dtx)) => b.prompt = Some((info, dtx)),
+                Ok(BrowseMsg::Auth(info, responder)) => pending.push(PendingAuth {
+                    tab: None,
+                    info,
+                    responder,
+                }),
                 Ok(BrowseMsg::Listed(dir, entries)) => {
                     b.dir = dir;
                     b.entries = entries;
@@ -6249,6 +6301,9 @@ impl AppView {
         }
         if !done {
             b.rx = Some(rx);
+        }
+        if !pending.is_empty() {
+            self.auth_queue.extend(pending);
         }
     }
 
@@ -7690,21 +7745,14 @@ impl AppView {
                 ))
                 .into_any_element(),
         );
-        // 密码 / 键盘交互口令
-        if auth == 0 || auth == 1 {
+        // 密码
+        if auth == 0 {
             rows.push(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(label(
-                        if auth == 1 {
-                            i18n::t("ssh.auth.keyboard")
-                        } else {
-                            i18n::t("ssh.password")
-                        },
-                        pal,
-                    ))
+                    .child(label(i18n::t("ssh.password"), pal))
                     .child(
                         div().flex_1().child(
                             Input::new(&pass_e)
@@ -7713,6 +7761,17 @@ impl AppView {
                                 .mask_toggle(),
                         ),
                     )
+                    .into_any_element(),
+            );
+        }
+        // 键盘交互:连接时实时询问,不保存
+        if auth == 1 {
+            rows.push(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("ssh.auth.keyboard_hint"))
                     .into_any_element(),
             );
         }
@@ -8427,6 +8486,139 @@ impl AppView {
                     .on_click(cx.listener(|v, _e, _w, _cx| v.host_key_respond(true, true))),
             );
         dlg_shell("dlg-hostkey", header, body, footer, pal, ui_font)
+    }
+
+    /// 键盘交互询问弹层:每一项按服务器要求实时输入(非回显项掩码)
+    fn render_auth_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let f = self.auth_dialog.as_ref()?;
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .max_w(px(560.0));
+        body = body.child(
+            div()
+                .text_size(px(theme::scaled(12.0)))
+                .text_color(theme::hex(pal.text3))
+                .child(format!("{}@{}", f.user, f.host)),
+        );
+        if !f.title.trim().is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(theme::scaled(13.0)))
+                    .child(f.title.clone()),
+            );
+        }
+        if !f.instructions.trim().is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(f.instructions.clone()),
+            );
+        }
+        for (label, _echo, input) in &f.fields {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(label.clone()),
+                    )
+                    .child(div().flex_1().child(Input::new(input).small())),
+            );
+        }
+        body = body.child(
+            div()
+                .text_size(px(theme::scaled(12.0)))
+                .text_color(theme::hex(pal.text3))
+                .child(i18n::t("ssh.auth.prompt_hint")),
+        );
+        let header = dlg_header(
+            i18n::t("ssh.auth.prompt_title"),
+            pal,
+            cx.listener(|v, _e, _w, cx| v.auth_respond(false, cx)),
+        );
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("auth-cancel", i18n::t("common.cancel"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, cx| v.auth_respond(false, cx))),
+            )
+            .child(
+                dlg_btn("auth-ok", i18n::t("ssh.auth.prompt_submit"), true, pal)
+                    .on_click(cx.listener(|v, _e, _w, cx| v.auth_respond(true, cx))),
+            );
+        Some(dlg_shell_w(
+            "dlg-auth", 520.0, header, body, footer, pal, ui_font,
+        ))
+    }
+
+    /// 弹出台阶队列中的下一个键盘交互询问(需要 window 创建输入框)
+    fn maybe_show_auth_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth_dialog.is_some() {
+            return;
+        }
+        let Some(p) = self.auth_queue.first() else {
+            return;
+        };
+        // 普通标签的连接询问等其它弹窗关闭后再出;浏览面板的询问可直接覆盖在上面
+        if p.tab.is_some() && !matches!(self.dialog, Dialog::None) {
+            return;
+        }
+        let p = self.auth_queue.remove(0);
+        let mut fields = Vec::with_capacity(p.info.prompts.len());
+        for f in &p.info.prompts {
+            let label = if f.text.trim().is_empty() {
+                i18n::t("ssh.auth.prompt_field").to_string()
+            } else {
+                f.text.clone()
+            };
+            let input = cx.new(|cx| InputState::new(window, cx).masked(!f.echo));
+            set_input_placeholder(&input, label.clone(), window, cx);
+            fields.push((label, f.echo, input));
+        }
+        self.auth_dialog = Some(AuthDialog {
+            host: p.info.host,
+            user: p.info.user,
+            title: p.info.title,
+            instructions: p.info.instructions,
+            fields,
+            responder: p.responder,
+        });
+    }
+
+    /// 回传键盘交互答案(取消 = None),并准备下一个询问
+    fn auth_respond(&mut self, accept: bool, cx: &mut Context<Self>) {
+        let Some(f) = self.auth_dialog.take() else {
+            return;
+        };
+        let answers = if accept {
+            Some(
+                f.fields
+                    .iter()
+                    .map(|(_, _, e)| e.read(cx).value().to_string())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let _ = f.responder.send(answers);
     }
 
     /// 回传主机密钥决定并关闭弹窗
@@ -12177,6 +12369,7 @@ impl AppView {
         &mut self,
         ti: usize,
         host_prompts: &mut Vec<(u64, crate::session::HostKeyInfo)>,
+        auth_prompts: &mut Vec<PendingAuth>,
     ) -> (usize, bool) {
         let tab = &mut self.tabs[ti];
         let Tab {
@@ -12275,6 +12468,11 @@ impl AppView {
                         }
                     }
                     Msg::HostKeyPrompt(info) => host_prompts.push((member.id, info)),
+                    Msg::AuthPrompt(info, responder) => auth_prompts.push(PendingAuth {
+                        tab: Some(member.id),
+                        info,
+                        responder,
+                    }),
                 }
             }
         }
@@ -12317,6 +12515,8 @@ impl AppView {
         let mut auth_fail: Option<(usize, String)> = None;
         // 本帧收到的未知主机确认请求(TOFU)
         let mut host_prompts: Vec<(u64, crate::session::HostKeyInfo)> = Vec::new();
+        // 本帧收到的键盘交互询问
+        let mut auth_prompts: Vec<PendingAuth> = Vec::new();
         // 本帧活动标签的视图被重建(跳尾 Replace / 日志轮换),跟随中需要重新贴底
         let mut active_view_reset = false;
         // 本帧活动标签要求滚到顶部(加载全部)
@@ -12327,7 +12527,7 @@ impl AppView {
             // 源重载、环形丢弃都会让行下标位移
             let mut resync = false;
             if self.tabs[ti].timeline.is_some() {
-                let (g, r) = self.drain_timeline(ti, &mut host_prompts);
+                let (g, r) = self.drain_timeline(ti, &mut host_prompts, &mut auth_prompts);
                 grew += g;
                 resync = r;
             } else {
@@ -12425,6 +12625,11 @@ impl AppView {
                             }
                         }
                         Msg::HostKeyPrompt(info) => host_prompts.push((tab.id, info)),
+                        Msg::AuthPrompt(info, responder) => auth_prompts.push(PendingAuth {
+                            tab: Some(tab.id),
+                            info,
+                            responder,
+                        }),
                     }
                 }
             }
@@ -12468,6 +12673,9 @@ impl AppView {
         if !host_prompts.is_empty() {
             self.host_key_queue.extend(host_prompts);
             self.show_next_host_key();
+        }
+        if !auth_prompts.is_empty() {
+            self.auth_queue.extend(auth_prompts);
         }
         if let Some((ti, msg)) = auth_fail {
             if ti == self.active && matches!(self.dialog, Dialog::None) {
@@ -13676,6 +13884,7 @@ impl AppView {
 
     fn view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll();
+        self.maybe_show_auth_prompt(window, cx);
         self.maybe_open_auth_retry(window, cx);
 
         let light = !cx.theme().mode.is_dark();
@@ -15174,6 +15383,7 @@ impl AppView {
             )
             .child(body)
             .children(self.render_dialog(window, cx))
+            .children(self.render_auth_dialog(cx))
             .children(self.render_config_menu(cx))
             // 复制等操作的短提示:贴着鼠标位置上方出现
             .children(toast_el)
@@ -16471,7 +16681,7 @@ fn dlg_shell_w(
     font: SharedString,
 ) -> AnyElement {
     div()
-        .id("dlg-overlay")
+        .id(format!("{id}-overlay"))
         .absolute()
         .inset_0()
         .flex()

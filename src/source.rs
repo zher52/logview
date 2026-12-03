@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::command::CommandPlan;
 use crate::i18n;
-use crate::session::{self, HostKeyAsk, SshSession, SshTarget};
+use crate::session::{self, ConnAsk, SshSession, SshTarget};
 use crate::ssrf::{validate_url, Validated};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -363,7 +363,7 @@ impl SourceParams {
     pub fn needs_secret(&self) -> bool {
         match self {
             Self::Ssh {
-                auth: SshAuth::Password(p) | SshAuth::KeyboardInteractive(p),
+                auth: SshAuth::Password(p),
                 ..
             } => p.is_empty(),
             Self::Ssh { .. } => false,
@@ -429,7 +429,7 @@ pub struct StreamHandle {
     pub exit: Arc<Mutex<Option<i32>>>,
 }
 
-pub fn open(p: &SourceParams, ask: HostKeyAsk) -> Result<Opened, String> {
+pub fn open(p: &SourceParams, ask: ConnAsk<'_>) -> Result<Opened, String> {
     match p {
         SourceParams::Local { path } => {
             if !std::path::Path::new(path).is_file() {
@@ -904,7 +904,7 @@ pub(crate) fn capture_local(argv: &[String]) -> Result<String, String> {
 pub fn open_command(
     p: &SourceParams,
     plan: &CommandPlan,
-    ask: HostKeyAsk,
+    mut ask: ConnAsk<'_>,
 ) -> Result<Opened, String> {
     let SourceParams::Command { target, .. } = p else {
         return Err("不是命令源".into());
@@ -913,7 +913,7 @@ pub fn open_command(
     for r in &plan.resolve {
         let out = match target {
             ExecTarget::Local => capture_local(&r.argv)?,
-            t => capture_ssh(t, &r.argv, ask)?,
+            t => capture_ssh(t, &r.argv, ask.reborrow())?,
         };
         let value = out.split_whitespace().next().unwrap_or("").to_string();
         if value.is_empty() {
@@ -969,7 +969,7 @@ pub fn open_command(
 }
 
 /// 在远端执行一条短命令并取回 stdout(取值字段用,如 adb pidof)
-fn capture_ssh(target: &ExecTarget, argv: &[String], ask: HostKeyAsk) -> Result<String, String> {
+fn capture_ssh(target: &ExecTarget, argv: &[String], ask: ConnAsk<'_>) -> Result<String, String> {
     let ExecTarget::Ssh {
         host,
         port,
@@ -1006,7 +1006,8 @@ fn shorten(s: &str, max: usize) -> String {
 
 fn auth_has_secret(auth: &SshAuth) -> bool {
     match auth {
-        SshAuth::Password(p) | SshAuth::KeyboardInteractive(p) => !p.is_empty(),
+        SshAuth::Password(p) => !p.is_empty(),
+        SshAuth::KeyboardInteractive(_) => false,
         SshAuth::KeyText { key, passphrase } => {
             !key.is_empty() || passphrase.as_ref().is_some_and(|s| !s.is_empty())
         }
@@ -1030,8 +1031,7 @@ fn scrub_auth(auth: &mut SshAuth) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::HostKeyDecision;
-
+    use crate::session::{AuthPromptInfo, HostKeyDecision, HostKeyInfo};
     fn http(
         auth: HttpAuthKind,
         user: Option<&str>,
@@ -1159,9 +1159,16 @@ mod tests {
             restart: false,
             raw: true,
         };
-        let mut o = open_command(&params, &plan, &mut |_| HostKeyDecision::Accept {
-            remember: false,
-        })
+        let mut host = |_: &HostKeyInfo| HostKeyDecision::Accept { remember: false };
+        let mut auth = |_: &AuthPromptInfo| None;
+        let mut o = open_command(
+            &params,
+            &plan,
+            ConnAsk {
+                host: &mut host,
+                auth: &mut auth,
+            },
+        )
         .expect("启动命令");
         let Opened::Stream(s) = &mut o else {
             panic!("应为流式句柄")
@@ -1203,7 +1210,8 @@ mod tests {
             },
             path: "/a.log".into(),
         };
-        assert!(p.has_secret());
+        // 键盘交互应答(可能是一次性口令)不进入钥匙串;仍应被 sanitized 清除
+        assert!(!p.has_secret());
         let clean = p.sanitized();
         assert!(!clean.has_secret());
         match clean {
@@ -1263,9 +1271,16 @@ mod tests {
             restart: false,
             raw: true,
         };
-        let err = match open_command(&params, &plan, &mut |_| HostKeyDecision::Accept {
-            remember: false,
-        }) {
+        let mut host = |_: &HostKeyInfo| HostKeyDecision::Accept { remember: false };
+        let mut auth = |_: &AuthPromptInfo| None;
+        let err = match open_command(
+            &params,
+            &plan,
+            ConnAsk {
+                host: &mut host,
+                auth: &mut auth,
+            },
+        ) {
             Err(e) => e,
             Ok(_) => panic!("不存在的命令不应启动成功"),
         };
@@ -1273,5 +1288,21 @@ mod tests {
             err.contains("未找到命令") || err.contains("Command not found"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn keyboard_interactive_needs_no_stored_secret() {
+        // 键盘交互在连接时实时询问,不应触发钥匙串回填或保存
+        let p = SourceParams::Ssh {
+            host: "example.com".into(),
+            port: 22,
+            user: "dev".into(),
+            auth: SshAuth::KeyboardInteractive(String::new()),
+            proxy: SshProxy::None,
+            path: "/tmp/a.log".into(),
+        };
+        assert!(!p.needs_secret());
+        assert!(!p.has_secret());
+        assert!(crate::secrets::Secret::from_params(&p).is_empty());
     }
 }

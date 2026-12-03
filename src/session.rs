@@ -70,6 +70,44 @@ pub enum HostKeyDecision {
 /// 未知主机询问回调:在 worker 线程中等待 UI 决策(期间仍可响应 Stop)
 pub type HostKeyAsk<'a> = &'a mut dyn FnMut(&HostKeyInfo) -> HostKeyDecision;
 
+/// 服务器下发的键盘交互提示项
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthPromptField {
+    pub text: String,
+    /// 服务器要求回显明文(如验证码);false 表示按密码掩码
+    pub echo: bool,
+}
+
+/// 连接时需要用户输入的键盘交互提示
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthPromptInfo {
+    pub host: String,
+    pub user: String,
+    /// 服务器给出的标题/说明(可为空)
+    pub title: String,
+    pub instructions: String,
+    pub prompts: Vec<AuthPromptField>,
+}
+
+/// 键盘交互应答回调:返回与 `prompts` 等长的答案;`None` = 用户取消
+pub type AuthAsk<'a> = &'a mut dyn FnMut(&AuthPromptInfo) -> Option<Vec<String>>;
+
+/// 连接期的两类询问:主机密钥(TOFU)与键盘交互
+pub struct ConnAsk<'a> {
+    pub host: HostKeyAsk<'a>,
+    pub auth: AuthAsk<'a>,
+}
+
+impl ConnAsk<'_> {
+    /// 在多次 `acquire` 之间借用同一个回调
+    pub fn reborrow(&mut self) -> ConnAsk<'_> {
+        ConnAsk {
+            host: &mut *self.host,
+            auth: &mut *self.auth,
+        }
+    }
+}
+
 /// 首次连接时如何对待未知主机密钥
 enum Trust<'a> {
     /// 新会话:交给 UI 确认
@@ -539,6 +577,8 @@ struct Shared {
     state: Mutex<State>,
     /// 最近一次被使用的时刻(Unix 毫秒),用于空闲清扫
     last_used: AtomicI64,
+    /// 本次会话成功用过的键盘交互答案(按轮次);仅内存,不落盘
+    auth_answers: Mutex<Vec<Vec<String>>>,
 }
 
 struct State {
@@ -567,7 +607,12 @@ impl Drop for Conn {
 }
 
 impl Shared {
-    fn new(target: SshTarget, sess: ssh2::Session, trust: HostKeyDecision) -> Self {
+    fn new(
+        target: SshTarget,
+        sess: ssh2::Session,
+        trust: HostKeyDecision,
+        auth_answers: Vec<Vec<String>>,
+    ) -> Self {
         Self {
             target,
             state: Mutex::new(State {
@@ -581,6 +626,7 @@ impl Shared {
                 next_generation: 2,
             }),
             last_used: AtomicI64::new(now_ms()),
+            auth_answers: Mutex::new(auth_answers),
         }
     }
 
@@ -620,8 +666,24 @@ impl Shared {
             .trust
             .ok_or_else(|| i18n::t("error.ssh.disconnected").to_string())?;
         // 持锁重连:其他标签的操作等待这次结果,不会各自再连一条
-        let (sess, _) =
-            connect_transport(&self.target, Trust::Recorded(trust), RECONNECT_TIMEOUT_MS)?;
+        // 键盘交互复连时沿用本次会话里成功用过的答案(仅内存);
+        // 一次性口令已过期则认证失败,由 UI 重新弹出连接表单
+        let cached = self
+            .auth_answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut no_ask: Option<AuthAsk<'_>> = None;
+        let (sess, _, answers) = connect_transport(
+            &self.target,
+            Trust::Recorded(trust),
+            RECONNECT_TIMEOUT_MS,
+            &mut no_ask,
+            &cached,
+        )?;
+        if !answers.is_empty() {
+            *self.auth_answers.lock().unwrap_or_else(|e| e.into_inner()) = answers;
+        }
         let generation = st.next_generation;
         st.next_generation = generation.wrapping_add(1);
         st.conn = Some(Conn {
@@ -738,8 +800,8 @@ fn start_janitor() {
 
 /// 连接复用入口:命中已有会话则直接共享,否则新建并登记。
 ///
-/// `ask` 只在新会话遇到未知主机时使用;命中复用不会再次询问。
-pub fn acquire(target: &SshTarget, ask: HostKeyAsk) -> Result<SshSession, String> {
+/// `ask` 只在新会话建立时使用;命中复用不会再次询问。
+pub fn acquire(target: &SshTarget, ask: ConnAsk<'_>) -> Result<SshSession, String> {
     start_janitor();
     let key = target.key();
     if let Some(shared) = {
@@ -752,8 +814,15 @@ pub fn acquire(target: &SshTarget, ask: HostKeyAsk) -> Result<SshSession, String
         return Ok(SshSession { inner: shared });
     }
 
-    let (sess, trust) = connect_transport(target, Trust::AskUi(ask), CONNECT_TIMEOUT_MS)?;
-    let fresh = Arc::new(Shared::new(target.clone(), sess, trust));
+    let mut auth_ask = Some(ask.auth);
+    let (sess, trust, answers) = connect_transport(
+        target,
+        Trust::AskUi(ask.host),
+        CONNECT_TIMEOUT_MS,
+        &mut auth_ask,
+        &[],
+    )?;
+    let fresh = Arc::new(Shared::new(target.clone(), sess, trust, answers));
     // 并发打开同一主机时可能已有人先建好:优先复用,丢弃本次多余的连接
     let chosen = {
         let mut reg = registry_lock();
@@ -820,15 +889,24 @@ fn connect_transport(
     target: &SshTarget,
     mut trust: Trust<'_>,
     timeout_ms: u32,
-) -> Result<(ssh2::Session, HostKeyDecision), String> {
-    let tcp = open_transport(target, &mut trust, timeout_ms)?;
+    auth_ask: &mut Option<AuthAsk<'_>>,
+    cached: &[Vec<String>],
+) -> Result<(ssh2::Session, HostKeyDecision, Vec<Vec<String>>), String> {
+    let tcp = open_transport(target, &mut trust, timeout_ms, auth_ask, cached)?;
     let mut sess = ssh2::Session::new().map_err(|e| e.to_string())?;
     sess.set_tcp_stream(tcp);
     sess.set_timeout(timeout_ms);
     sess.handshake()
         .map_err(|e| i18n::tf("error.ssh.handshake", &[("e", e.to_string())]))?;
     let decision = verify_for(&mut trust, &sess, &target.host, target.port)?;
-    authenticate(&sess, &target.user, &target.auth)?;
+    let answers = authenticate(
+        &sess,
+        &target.user,
+        &target.auth,
+        &target.host,
+        auth_ask,
+        cached,
+    )?;
     // 共享会话必须非阻塞:一个标签的读不能卡住其它标签
     sess.set_blocking(false);
     sess.set_keepalive(true, 30);
@@ -836,6 +914,7 @@ fn connect_transport(
     Ok((
         sess,
         decision.unwrap_or(HostKeyDecision::Accept { remember: false }),
+        answers,
     ))
 }
 
@@ -857,11 +936,15 @@ fn open_transport(
     target: &SshTarget,
     trust: &mut Trust<'_>,
     timeout_ms: u32,
+    auth_ask: &mut Option<AuthAsk<'_>>,
+    cached: &[Vec<String>],
 ) -> Result<TcpStream, String> {
     match &target.proxy {
         SshProxy::None => connect_tcp(&target.host, target.port),
         SshProxy::Command { command } => proxy_command_transport(command, target),
-        SshProxy::Jump { spec } => jump_transport(spec, target, trust, timeout_ms),
+        SshProxy::Jump { spec } => {
+            jump_transport(spec, target, trust, timeout_ms, auth_ask, cached)
+        }
     }
 }
 
@@ -899,39 +982,60 @@ fn handshake_hop(
 
 // ---------- 认证 ----------
 
-/// 用给定凭据认证;密码类凭据在普通密码被拒时自动再试 keyboard-interactive
-fn authenticate(sess: &ssh2::Session, user: &str, auth: &SshAuth) -> Result<(), String> {
+/// 用给定凭据认证;密码类凭据在普通密码被拒时自动再试 keyboard-interactive。
+///
+/// 返回本次成功用过的键盘交互答案(按轮次),供复连时复用;普通认证为空。
+fn authenticate(
+    sess: &ssh2::Session,
+    user: &str,
+    auth: &SshAuth,
+    host: &str,
+    auth_ask: &mut Option<AuthAsk<'_>>,
+    cached: &[Vec<String>],
+) -> Result<Vec<Vec<String>>, String> {
     let mut tried: Vec<&'static str> = Vec::new();
-    let authenticated = match auth {
+    let (authenticated, answers) = match auth {
         SshAuth::Password(p) => {
             tried.push("password");
             if sess.userauth_password(user, p).is_ok() && sess.authenticated() {
-                true
+                (true, Vec::new())
             } else {
                 // 许多服务器只开放 keyboard-interactive(PAM),普通密码会被拒绝
                 tried.push("keyboard-interactive");
-                keyboard_interactive(sess, user, p)
+                let mut none_ask: Option<AuthAsk<'_>> = None;
+                let a = keyboard_interactive(sess, user, host, p, &mut none_ask, &[])?;
+                (sess.authenticated(), a)
             }
         }
         SshAuth::KeyboardInteractive(p) => {
             tried.push("keyboard-interactive");
-            keyboard_interactive(sess, user, p)
+            let a = keyboard_interactive(sess, user, host, p, auth_ask, cached)?;
+            (sess.authenticated(), a)
         }
         SshAuth::KeyText { key, passphrase } => {
             tried.push("publickey");
-            sess.userauth_pubkey_memory(user, None, key, passphrase.as_deref())
-                .is_ok()
-                && sess.authenticated()
+            (
+                sess.userauth_pubkey_memory(user, None, key, passphrase.as_deref())
+                    .is_ok()
+                    && sess.authenticated(),
+                Vec::new(),
+            )
         }
         SshAuth::KeyFile { path, passphrase } => {
             tried.push("publickey");
-            sess.userauth_pubkey_file(user, None, Path::new(path), passphrase.as_deref())
-                .is_ok()
-                && sess.authenticated()
+            (
+                sess.userauth_pubkey_file(user, None, Path::new(path), passphrase.as_deref())
+                    .is_ok()
+                    && sess.authenticated(),
+                Vec::new(),
+            )
         }
         SshAuth::Agent => {
             tried.push("agent");
-            sess.userauth_agent(user).is_ok() && sess.authenticated()
+            (
+                sess.userauth_agent(user).is_ok() && sess.authenticated(),
+                Vec::new(),
+            )
         }
         SshAuth::Auto => {
             // agent → 默认私钥(不需要用户输入),与 OpenSSH 的默认尝试顺序一致
@@ -948,11 +1052,11 @@ fn authenticate(sess: &ssh2::Session, user: &str, auth: &SshAuth) -> Result<(), 
                     }
                 }
             }
-            ok
+            (ok, Vec::new())
         }
     };
     if authenticated && sess.authenticated() {
-        return Ok(());
+        return Ok(answers);
     }
     Err(i18n::tf(
         "error.ssh.auth_tried",
@@ -960,22 +1064,98 @@ fn authenticate(sess: &ssh2::Session, user: &str, auth: &SshAuth) -> Result<(), 
     ))
 }
 
-fn keyboard_interactive(sess: &ssh2::Session, user: &str, secret: &str) -> bool {
-    struct OneSecret<'a>(&'a str);
-    impl ssh2::KeyboardInteractivePrompt for OneSecret<'_> {
+/// 键盘交互认证。
+///
+/// - `secret` 非空:旧数据的「单一口令」兼容路径,自动回答所有提示;
+/// - 否则经 `ask` 在连接时逐项询问(一次性口令不会被保存);
+/// - 无 `ask`(复连)时沿用本次会话缓存过的答案。
+fn keyboard_interactive<'a, 'k>(
+    sess: &ssh2::Session,
+    user: &'a str,
+    host: &'a str,
+    secret: &'a str,
+    ask: &'a mut Option<AuthAsk<'k>>,
+    cached: &'a [Vec<String>],
+) -> Result<Vec<Vec<String>>, String> {
+    struct Prompter<'a, 'k> {
+        host: &'a str,
+        user: &'a str,
+        fixed: &'a str,
+        ask: &'a mut Option<AuthAsk<'k>>,
+        cached: &'a [Vec<String>],
+        round: usize,
+        captured: Vec<Vec<String>>,
+        cancelled: bool,
+    }
+    impl ssh2::KeyboardInteractivePrompt for Prompter<'_, '_> {
         fn prompt(
             &mut self,
-            _username: &str,
-            _instructions: &str,
+            username: &str,
+            instructions: &str,
             prompts: &[ssh2::Prompt<'_>],
         ) -> Vec<String> {
-            prompts.iter().map(|_| self.0.to_string()).collect()
+            let answers = if !self.fixed.is_empty() {
+                vec![self.fixed.to_string(); prompts.len()]
+            } else if let Some(ask) = self.ask.as_mut() {
+                let info = AuthPromptInfo {
+                    host: self.host.to_string(),
+                    user: self.user.to_string(),
+                    title: username.to_string(),
+                    instructions: instructions.to_string(),
+                    prompts: prompts
+                        .iter()
+                        .map(|p| AuthPromptField {
+                            text: p.text.to_string(),
+                            echo: p.echo,
+                        })
+                        .collect(),
+                };
+                match (**ask)(&info) {
+                    Some(v) if v.len() == prompts.len() => v,
+                    _ => {
+                        self.cancelled = true;
+                        vec![String::new(); prompts.len()]
+                    }
+                }
+            } else if let Some(v) = self
+                .cached
+                .get(self.round)
+                .filter(|v| v.len() == prompts.len())
+            {
+                v.clone()
+            } else {
+                self.cancelled = true;
+                vec![String::new(); prompts.len()]
+            };
+            self.captured.push(answers.clone());
+            self.round += 1;
+            answers
         }
     }
-    let mut prompter = OneSecret(secret);
-    sess.userauth_keyboard_interactive(user, &mut prompter)
+    let mut prompter = Prompter {
+        host,
+        user,
+        fixed: secret,
+        ask,
+        cached,
+        round: 0,
+        captured: Vec::new(),
+        cancelled: false,
+    };
+    let ok = sess
+        .userauth_keyboard_interactive(user, &mut prompter)
         .is_ok()
-        && sess.authenticated()
+        && sess.authenticated();
+    if prompter.cancelled {
+        return Err(i18n::t("error.ssh.auth_cancelled").to_string());
+    }
+    if !ok {
+        return Err(i18n::tf(
+            "error.ssh.auth_tried",
+            &[("methods", "keyboard-interactive".into())],
+        ));
+    }
+    Ok(prompter.captured)
 }
 
 /// 默认私钥路径(按 OpenSSH 优先级);不存在的直接跳过
@@ -1111,6 +1291,8 @@ fn jump_transport(
     target: &SshTarget,
     trust: &mut Trust<'_>,
     timeout_ms: u32,
+    auth_ask: &mut Option<AuthAsk<'_>>,
+    cached: &[Vec<String>],
 ) -> Result<TcpStream, String> {
     let hops = parse_jump_spec(spec)?;
     let mut parent: Option<ssh2::Session> = None;
@@ -1122,14 +1304,23 @@ fn jump_transport(
         };
         let sess = handshake_hop(tcp, &hop.host, hop.port, trust, timeout_ms)?;
         // 跳板机优先用 agent/默认私钥;失败后回退到目标的密码类凭据
-        if authenticate(&sess, &user, &SshAuth::Auto).is_err() {
+        let mut none_ask: Option<AuthAsk<'_>> = None;
+        if authenticate(&sess, &user, &SshAuth::Auto, &hop.host, &mut none_ask, &[]).is_err() {
             match shared_secret(&target.auth) {
-                Some(auth) => authenticate(&sess, &user, &auth)?,
+                Some(auth) => {
+                    authenticate(&sess, &user, &auth, &hop.host, &mut none_ask, &[])?;
+                }
                 None => {
-                    return Err(i18n::tf(
-                        "error.ssh.auth_tried",
-                        &[("methods", "agent, publickey".into())],
-                    ))
+                    // 目标用的是「连接时才能输入」的键盘交互:跳板机也照此询问
+                    if matches!(&target.auth, SshAuth::KeyboardInteractive(s) if s.is_empty()) {
+                        // 跳板机的提示与目标不同,不能复用目标缓存的答案
+                        authenticate(&sess, &user, &target.auth, &hop.host, auth_ask, &[])?;
+                    } else {
+                        return Err(i18n::tf(
+                            "error.ssh.auth_tried",
+                            &[("methods", "agent, publickey".into())],
+                        ));
+                    }
                 }
             }
         }
@@ -1141,11 +1332,13 @@ fn jump_transport(
     }
 }
 
-/// 跳板机可复用的密码类凭据
+/// 跳板机可复用的密码类凭据;空口令的「连接时输入」无可复用内容
 fn shared_secret(auth: &SshAuth) -> Option<SshAuth> {
     match auth {
         SshAuth::Password(p) => Some(SshAuth::Password(p.clone())),
-        SshAuth::KeyboardInteractive(p) => Some(SshAuth::KeyboardInteractive(p.clone())),
+        SshAuth::KeyboardInteractive(p) if !p.is_empty() => {
+            Some(SshAuth::KeyboardInteractive(p.clone()))
+        }
         _ => None,
     }
 }
@@ -1420,6 +1613,7 @@ mod tests {
             target("pw"),
             sess,
             HostKeyDecision::Accept { remember: false },
+            Vec::new(),
         ))
     }
 
@@ -1528,6 +1722,7 @@ mod tests {
                 next_generation: 1,
             }),
             last_used: AtomicI64::new(now_ms()),
+            auth_answers: Mutex::new(Vec::new()),
         });
         let err = shared.ensure_connected().expect_err("缺少信任记录应失败");
         assert_eq!(err, i18n::t("error.ssh.disconnected"));
@@ -1543,6 +1738,7 @@ mod tests {
                 target("pw"),
                 sess,
                 HostKeyDecision::Accept { remember: false },
+                Vec::new(),
             )),
         };
         assert!(session.inner_is_connected());
@@ -1662,9 +1858,17 @@ mod tests {
         };
         let target = SshTarget::new(host, port, user, SshAuth::Password(pass.into()));
         let mut ask = |_: &HostKeyInfo| HostKeyDecision::Accept { remember: false };
+        let mut auth = |_: &AuthPromptInfo| None;
         let path = "/home/tester/test.log";
 
-        let a = acquire(&target, &mut ask).expect("首次连接");
+        let a = acquire(
+            &target,
+            ConnAsk {
+                host: &mut ask,
+                auth: &mut auth,
+            },
+        )
+        .expect("首次连接");
         let total = a.stat(path).expect("stat");
         assert!(total > 0, "远端文件应有内容");
         let (data, _) = a.read_at(path, 0, 4096).expect("read_at");
@@ -1673,7 +1877,14 @@ mod tests {
         let generation = a.inner.state().next_generation;
 
         // 同目标的第二个标签:应命中注册表,不重新握手
-        let b = acquire(&target, &mut ask).expect("复用连接");
+        let b = acquire(
+            &target,
+            ConnAsk {
+                host: &mut ask,
+                auth: &mut auth,
+            },
+        )
+        .expect("复用连接");
         assert!(Arc::ptr_eq(&a.inner, &b.inner), "同一目标应复用同一会话");
         assert_eq!(
             generation,
