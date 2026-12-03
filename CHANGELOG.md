@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.7.7-beta.3] - 2026-12-03
+
 ### Added
 
 - SSH 认证方式补全：除密码 / 私钥文件 / 私钥文本 / Agent 外，新增键盘交互（keyboard-interactive）与「自动选择」（ssh-agent → `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`）。键盘交互在连接时由服务器逐项提示、弹窗实时输入，答案（如动态口令）只用于本次连接，不写入设置文件、最近打开或系统钥匙串；普通密码被服务器拒绝时自动用同一口令再试 keyboard-interactive，失败提示会列出已尝试的方式。
@@ -18,6 +20,7 @@
 
 ### Fixed
 
+- Markdown 预览的围栏代码块不再着色：组件层每次主题推送（亮暗切换、主题色变化、系统外观同步）都会重装全局 `TextViewDefaults`，其代码块高亮器安装被 tree-sitter/syntect feature 门控（本项目未启用），重装后即被清空，应用启动时装好的高亮器被冲掉；现预览渲染帧检测高亮器缺失即补装（自愈，每次冲掉只补一次），高亮闭包抽为 `highlight_code_block` 供全局与测试复用。
 - macOS 关闭主窗口后进程不退出：gpui 在 macOS 默认「关最后一个窗口不退应用」，而菜单栏又被本应用整体替换、退出项没有 ⌘Q 绑定，窗口关掉后只能从菜单退出。现在关闭最后一个窗口即退出，主菜单补上 ⌘Q（其他平台 Ctrl+Q），并为 `Tab` 增加 Drop 兜底发送 `Stop`、文件 worker 在 UI 通道断开时立即结束轮询，避免残留 worker 继续读取来源；聚合到时间线的 worker 由成员共享，Drop 时不会误停。
 - Windows：主窗口左右两侧与下边框补齐缩放命中带。自绘标题栏下 gpui-pre-windows 只为上边生成了约 8px 的 `WM_NCHITTEST` 缩放区，左右边只剩系统默认的 1px 边缘，表现为「只能调高度、不能调宽度」；现在按 DPI 为左/右/下三边补上 `HTLEFT`/`HTRIGHT`/`HTBOTTOM` 等命中，上边与上角仍走 GPUI 原有逻辑（`src/win_resize.rs`）。
 
