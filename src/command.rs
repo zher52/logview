@@ -75,6 +75,15 @@ pub struct CommandPreset {
     pub level_config_id: Option<String>,
     #[serde(default)]
     pub builtin: bool,
+    /// 用户收藏:选择器置顶并显示 ★
+    #[serde(default)]
+    pub favorite: bool,
+    /// 已禁用:选择器不再列出(设置页可见、可恢复;最近打开引用不受影响)
+    #[serde(default)]
+    pub disabled: bool,
+    /// 运行次数(热度):每次成功提交 +1,选择器按它降序
+    #[serde(default)]
+    pub use_count: u32,
 }
 
 fn yes() -> bool {
@@ -119,6 +128,9 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
         builtin: true,
+        favorite: false,
+        disabled: false,
+        use_count: 0,
     });
     out.push(CommandPreset {
         id: "adb-logcat-package".into(),
@@ -180,6 +192,9 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         }],
         level_config_id: Some("builtin-android-logcat".into()),
         builtin: true,
+        favorite: false,
+        disabled: false,
+        use_count: 0,
     });
     out.push(CommandPreset {
         id: "adb-logcat-tag".into(),
@@ -217,6 +232,9 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
         builtin: true,
+        favorite: false,
+        disabled: false,
+        use_count: 0,
     });
 
     // —— 通用:跟随文件(本机与远端都可用,比重连读取更贴近 tail 语义)——
@@ -237,6 +255,9 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         builtin: true,
+        favorite: false,
+        disabled: false,
+        use_count: 0,
     });
 
     // —— 服务端常见来源 ——
@@ -264,6 +285,9 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         builtin: true,
+        favorite: false,
+        disabled: false,
+        use_count: 0,
     });
     out.push(CommandPreset {
         id: "cmd-docker-logs".into(),
@@ -289,6 +313,9 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         builtin: true,
+        favorite: false,
+        disabled: false,
+        use_count: 0,
     });
     out.push(CommandPreset {
         id: "cmd-kubectl-logs".into(),
@@ -314,21 +341,44 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         builtin: true,
+        favorite: false,
+        disabled: false,
+        use_count: 0,
     });
 
     out
 }
 
-/// 可用的预设(按目标过滤,保持内置顺序;用户自定义的排在后面)
-pub fn presets_for(presets: &[CommandPreset], local: bool) -> Vec<&CommandPreset> {
-    presets
+/// 选择器用的预设列表:按目标过滤、剔除禁用项;
+/// 收藏置顶,其余按热度(运行次数)降序,同热度保持原有顺序(内置在前、自定义在后)。
+pub fn picker_presets(presets: &[CommandPreset], local: bool) -> Vec<&CommandPreset> {
+    let mut list: Vec<&CommandPreset> = presets
         .iter()
         .filter(|p| if local { p.local } else { p.ssh })
-        .collect()
+        .filter(|p| !p.disabled)
+        .collect();
+    list.sort_by(|a, b| {
+        b.favorite
+            .cmp(&a.favorite)
+            .then_with(|| b.use_count.cmp(&a.use_count))
+    });
+    list
 }
 
 pub fn find<'a>(presets: &'a [CommandPreset], id: &str) -> Option<&'a CommandPreset> {
     presets.iter().find(|p| p.id == id)
+}
+
+/// 按 id 取可用于目标的预设(不做禁用检查:禁用只是不在选择器出现,
+/// 最近打开/重试引用的预设仍可运行)
+pub fn find_for<'a>(
+    presets: &'a [CommandPreset],
+    local: bool,
+    id: &str,
+) -> Option<&'a CommandPreset> {
+    presets
+        .iter()
+        .find(|p| p.id == id && if local { p.local } else { p.ssh })
 }
 
 /// 展开模板:值为空的可选参数连同紧邻开关一起丢弃(如 ["-s", "${serial}"])
@@ -737,6 +787,9 @@ mod tests {
             resolve: Vec::new(),
             level_config_id: None,
             builtin: false,
+            favorite: false,
+            disabled: false,
+            use_count: 0,
         };
         assert_eq!(validate(&p), Ok(()));
         p.name = "  ".into();
@@ -762,6 +815,9 @@ mod tests {
                 resolve: Vec::new(),
                 level_config_id: None,
                 builtin: false,
+                favorite: false,
+                disabled: false,
+                use_count: 0,
             },
             CommandPreset {
                 id: "custom-2".into(),
@@ -773,6 +829,9 @@ mod tests {
                 resolve: Vec::new(),
                 level_config_id: None,
                 builtin: false,
+                favorite: false,
+                disabled: false,
+                use_count: 0,
             },
         ];
         assert_eq!(next_custom_id(&existing), "custom-3");
@@ -899,5 +958,96 @@ mod tests {
         assert_eq!(names("COM."), vec!["com.a", "com.b"]);
         assert_eq!(names("com.*"), vec!["com.a", "com.b"]);
         assert_eq!(names("org."), vec!["org.c"]);
+    }
+
+    /// 构造测试预设(默认可用于两种目标)
+    fn preset(id: &str, local: bool, ssh: bool) -> CommandPreset {
+        CommandPreset {
+            id: id.into(),
+            name: id.into(),
+            local,
+            ssh,
+            argv: vec!["tail".into(), "-F".into(), "${path}".into()],
+            fields: Vec::new(),
+            resolve: Vec::new(),
+            level_config_id: None,
+            builtin: false,
+            favorite: false,
+            disabled: false,
+            use_count: 0,
+        }
+    }
+
+    #[test]
+    fn picker_presets_sorts_favorite_then_heat() {
+        let mut a = preset("a", true, false);
+        let mut b = preset("b", true, false);
+        let mut c = preset("c", true, false);
+        let d = preset("d", true, false);
+        b.favorite = true;
+        c.use_count = 5;
+        a.use_count = 9;
+        // 同热度保持原顺序:e/f 都没热度,e 在前
+        let mut e = preset("e", true, false);
+        e.use_count = 5;
+        let all = [a, b, c, d, e];
+        let list = picker_presets(&all, true);
+        let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
+        // b(收藏) > a、c、e(热度 9>5>5,c/e 同热度保持原序) > d(0 次)
+        assert_eq!(ids, vec!["b", "a", "c", "e", "d"]);
+    }
+
+    #[test]
+    fn picker_presets_filters_target_and_disabled() {
+        let presets = vec![
+            preset("local-only", true, false),
+            preset("ssh-only", false, true),
+            {
+                let mut p = preset("off", true, true);
+                p.disabled = true;
+                p
+            },
+            preset("ok", true, true),
+        ];
+        let local: Vec<&str> = picker_presets(&presets, true)
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(local, vec!["local-only", "ok"]);
+        let ssh: Vec<&str> = picker_presets(&presets, false)
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ssh, vec!["ssh-only", "ok"]);
+    }
+
+    #[test]
+    fn find_for_ignores_disabled_but_respects_target() {
+        let presets = vec![{
+            let mut p = preset("off", true, false);
+            p.disabled = true;
+            p
+        }];
+        // 禁用不影响按 id 查找(最近打开/重试仍可运行)
+        assert!(find_for(&presets, true, "off").is_some());
+        // 目标不匹配仍然拒绝
+        assert!(find_for(&presets, false, "off").is_none());
+        assert!(find_for(&presets, true, "missing").is_none());
+    }
+
+    #[test]
+    fn preset_new_fields_survive_roundtrip() {
+        let mut p = preset("x", true, true);
+        p.favorite = true;
+        p.use_count = 3;
+        // 序列化包含新字段
+        let txt = serde_json::to_string(&p).unwrap();
+        assert!(txt.contains("\"use_count\":3"));
+        // 旧版设置文件没有这些字段:serde 默认值兜底
+        let legacy = serde_json::json!({
+            "id": "old", "name": "old", "argv": ["tail", "-F", "${path}"]
+        });
+        let old: CommandPreset = serde_json::from_value(legacy).unwrap();
+        assert!(!old.favorite && !old.disabled && old.use_count == 0);
     }
 }

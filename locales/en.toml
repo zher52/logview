@@ -826,6 +826,14 @@
 "presets.err.name" = "Preset name cannot be empty"
 "presets.err.argv" = "At least one argument is required"
 "presets.err.scope" = "Allow at least one execution scope"
+"presets.filter" = "Filter presets"
+"presets.favorite" = "Favorite"
+"presets.unfavorite" = "Unfavorite"
+"presets.disable" = "Disable preset"
+"presets.enable" = "Enable preset"
+"presets.manage" = "Manage presets…"
+"presets.picker_empty" = "No matching presets"
+"presets.disabled_tag" = "Disabled"
 
 
 # ---- timeline ----

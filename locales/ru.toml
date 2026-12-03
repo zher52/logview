@@ -826,6 +826,14 @@
 "presets.err.name" = "Имя профиля не может быть пустым"
 "presets.err.argv" = "Нужен хотя бы один аргумент"
 "presets.err.scope" = "Разрешите хотя бы один способ запуска"
+"presets.filter" = "Поиск профилей"
+"presets.favorite" = "В избранное"
+"presets.unfavorite" = "Убрать из избранного"
+"presets.disable" = "Отключить профиль"
+"presets.enable" = "Включить профиль"
+"presets.manage" = "Управление профилями…"
+"presets.picker_empty" = "Нет подходящих профилей"
+"presets.disabled_tag" = "Отключён"
 
 
 # ---- timeline ----

@@ -826,6 +826,14 @@
 "presets.err.name" = "预设名称不能为空"
 "presets.err.argv" = "至少需要一个参数(第一项是可执行文件或命令)"
 "presets.err.scope" = "至少要允许一种执行方式"
+"presets.filter" = "搜索预设"
+"presets.favorite" = "收藏"
+"presets.unfavorite" = "取消收藏"
+"presets.disable" = "禁用预设"
+"presets.enable" = "启用预设"
+"presets.manage" = "管理预设…"
+"presets.picker_empty" = "无匹配预设"
+"presets.disabled_tag" = "已禁用"
 
 
 # ---- timeline ----

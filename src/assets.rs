@@ -59,6 +59,12 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     ("icons/edit.svg", include_bytes!("../assets/icons/edit.svg")),
     ("icons/save.svg", include_bytes!("../assets/icons/save.svg")),
+    // 命令预设:收藏(star)与禁用(eye-off)
+    ("icons/star.svg", include_bytes!("../assets/icons/star.svg")),
+    (
+        "icons/eye-off.svg",
+        include_bytes!("../assets/icons/eye-off.svg"),
+    ),
     (
         "icons/chevron-down.svg",
         include_bytes!("../assets/icons/chevron-down.svg"),
