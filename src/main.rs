@@ -54,7 +54,9 @@ fn main() {
         .map(std::path::PathBuf::from)
         .collect();
 
-    let app = gpui_kit::application();
+    // macOS 上 gpui 默认「关最后一个窗口不退应用」；本应用是单窗口工具，
+    // 关闭主窗口即视为退出，否则进程会带着 worker/会话驻留 Dock。
+    let app = gpui_kit::application().with_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
     // macOS「打开方式」/双击关联文件:openURLs 事件必须在 .run() 前接管,
     // 否则送达的文件会被静默丢弃(回调在事件循环期才触发,晚于窗口创建)
     #[cfg(target_os = "macos")]

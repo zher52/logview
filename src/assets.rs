@@ -121,6 +121,11 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/rule-add.svg"),
     ),
     ("icons/lock.svg", include_bytes!("../assets/icons/lock.svg")),
+    // 标题栏「检查更新」(ionicons v5 cloud-download)
+    (
+        "icons/cloud-download.svg",
+        include_bytes!("../assets/icons/cloud-download.svg"),
+    ),
     // 「关于」页:GitHub 仓库入口
     (
         "icons/github.svg",

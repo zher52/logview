@@ -67,6 +67,13 @@
 "tab.close_others" = "关闭其他"
 "tab.close.tip" = "关闭标签页"
 
+# ---- title bar ----
+"title.update.tip" = "检查新版本"
+"title.update.checking" = "检查更新中…"
+"title.update.latest" = "已是最新版({v})"
+"title.update.available" = "可更新至 {v}"
+"title.update.failed" = "检查更新失败"
+
 # ---- search ----
 "search.highlight" = "高亮"
 "search.filter" = "过滤"
@@ -314,6 +321,7 @@
 "status.polling" = "轮询 {ms}ms"
 "status.reanalyzing" = "重新分析级别中…"
 "status.no_follow" = "该源不支持自动跟随"
+"status.encoding_hint" = "点击切换编码"
 
 # ---- toolbar ----
 "toolbar.load_all.confirm" = "从头加载全部(大文件可能耗时较久)"

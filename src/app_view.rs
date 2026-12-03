@@ -222,6 +222,13 @@ pub fn install_menus(cx: &mut gpui_kit::App) {
     use gpui_kit::{Menu, MenuItem};
 
     cx.on_action(|_: &MenuQuit, cx: &mut gpui_kit::App| cx.quit());
+    // 主菜单由本应用整体替换，系统默认的「退出 ⌘Q」不再存在，必须自己绑定；
+    // 菜单快捷键按 keymap 生成，所以要在 set_menus 之前注册。
+    // 注意 ⌘W 是应用内的「关闭标签页」，不要再绑定到关窗口。
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([gpui_kit::KeyBinding::new("cmd-q", MenuQuit, None)]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([gpui_kit::KeyBinding::new("ctrl-q", MenuQuit, None)]);
     cx.on_action(|_: &MenuAbout, cx: &mut gpui_kit::App| dispatch_menu(MenuCmd::About, cx));
     cx.on_action(|_: &MenuSettings, cx: &mut gpui_kit::App| dispatch_menu(MenuCmd::Settings, cx));
     cx.on_action(|_: &MenuHelp, cx: &mut gpui_kit::App| dispatch_menu(MenuCmd::Help, cx));
@@ -329,6 +336,8 @@ pub struct Tab {
     params: Option<SourceParams>,
     cmd_tx: crossbeam_channel::Sender<Cmd>,
     msg_rx: crossbeam_channel::Receiver<Msg>,
+    /// worker 所有权已转交给时间线成员(聚合时):Drop 不能再发 Stop
+    worker_handed_off: bool,
     store: LineStore,
     engine: Arc<Engine>,
     // 检索
@@ -436,6 +445,18 @@ pub struct CodeDoc {
     editing: bool,
 }
 
+/// 标签被移除(关标签 / 关窗口 / 退出)时兜底停掉 worker。
+///
+/// 聚合到时间线时 worker 已由成员共享，此时 `worker_handed_off` 为 true，
+/// 不能在这里发 Stop，否则会误停新时间线的来源。
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if !self.worker_handed_off {
+            let _ = self.cmd_tx.send(Cmd::Stop);
+        }
+    }
+}
+
 impl Tab {
     /// 新建标签页时的配置启用集合(快照设置里的全局默认值)
     fn default_enabled(settings: &Settings) -> Vec<String> {
@@ -531,6 +552,7 @@ impl Tab {
             params: Some(params),
             cmd_tx: tx,
             msg_rx: rx,
+            worker_handed_off: false,
             store,
             engine,
             query: String::new(),
@@ -601,6 +623,7 @@ impl Tab {
             params: None,
             cmd_tx: tx,
             msg_rx: rx,
+            worker_handed_off: false,
             store,
             engine,
             query: String::new(),
@@ -2418,6 +2441,8 @@ pub struct AppView {
     settings_panel: Option<SettingsDialog>,
     /// 配置多选下拉框的弹出位置(窗口坐标)
     config_menu: Option<(f32, f32)>,
+    /// 状态栏编码切换菜单的弹出位置(窗口坐标)
+    encoding_menu: Option<(f32, f32)>,
     /// 设置版本号:变更后驱动各标签重编译引擎
     settings_rev: u64,
     /// 跨标签共享的编译产物(时间戳引擎 + 级别引擎缓存)
@@ -2448,6 +2473,14 @@ pub struct AppView {
     update_state: UpdateState,
     /// 更新检查的结果通道(None = 没有在途请求)
     update_rx: Option<crossbeam_channel::Receiver<Result<Option<Release>, String>>>,
+    /// 标题栏「检查更新」的结果提示(仅由标题栏图标发起时出现)
+    bar_update: Option<BarUpdate>,
+}
+
+/// 标题栏「检查更新」的结果提示
+struct BarUpdate {
+    /// 到期时间;None = 保持显示,直到再次检查
+    until: Option<Instant>,
 }
 
 /// 轻量 toast:在鼠标位置上方短暂提示一条消息
@@ -2491,6 +2524,7 @@ impl AppView {
             settings_panel: None,
             pending_menu: None,
             config_menu: None,
+            encoding_menu: None,
             settings_rev: 0,
             engines,
             cred_notice,
@@ -2506,6 +2540,7 @@ impl AppView {
             toast: None,
             update_state: UpdateState::Idle,
             update_rx: None,
+            bar_update: None,
         };
 
         for p in paths {
@@ -2858,6 +2893,8 @@ impl AppView {
                 encoding: t.encoding.clone(),
                 encoding_choice: t.encoding_choice.clone(),
             });
+            // worker 已交给时间线成员，原标签 Drop 时不要 Stop
+            t.worker_handed_off = true;
             tl.store.adopt_block(lines, src);
             for id in &t.enabled_ids {
                 if !enabled.contains(id) {
@@ -9640,6 +9677,107 @@ impl AppView {
         )
     }
 
+    /// 状态栏编码菜单:锚定点击位置向上展开;单源与代码标签切换编码,时间线走来源条
+    fn render_encoding_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (x, y) = self.encoding_menu?;
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ti = self.active.min(self.tabs.len().saturating_sub(1));
+        // 勾选态对齐「用户显式选择」;未选择时只有「自动检测」打勾
+        // (代码标签切换时同步维护 t.encoding_choice,直接读标签级字段即可)
+        let current_choice = self.tabs.get(ti).and_then(|t| t.encoding_choice.clone());
+        let mut items: Vec<(Option<String>, String)> =
+            vec![(None, i18n::t("encoding.auto").to_string())];
+        items.push((Some("utf-8".into()), "UTF-8".into()));
+        for e in crate::encoding::Encoding::ALL {
+            items.push((Some(e.name().to_string()), e.name().to_string()));
+        }
+
+        let mut list = div().flex().flex_col().gap(px(2.0));
+        for (k, (choice, name)) in items.into_iter().enumerate() {
+            let checked = current_choice.as_ref() == choice.as_ref();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("enc-menu-item-{k}")))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .on_click(cx.listener(move |v, _e, _w, cx| {
+                        v.encoding_menu = None;
+                        let is_code = v
+                            .tabs
+                            .get(v.active)
+                            .map(|t| t.code.is_some())
+                            .unwrap_or(false);
+                        if is_code {
+                            v.switch_code_encoding(v.active, choice.clone(), cx);
+                        } else {
+                            v.switch_source_encoding(v.active, choice.clone(), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.primary))
+                            .child(if checked { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(if checked {
+                                theme::hex(pal.text1)
+                            } else {
+                                theme::hex(pal.text2)
+                            })
+                            .child(name),
+                    ),
+            );
+        }
+
+        // 状态栏贴近窗口底部:菜单以点击点为锚向上展开;左边界防溢出
+        let viewport = window.viewport_size();
+        let left = f32::from(x).min(f32::from(viewport.width) - 232.0).max(8.0);
+        let bottom = px((f32::from(viewport.height) - f32::from(y) + 6.0).max(8.0));
+
+        Some(
+            div()
+                .id("enc-overlay")
+                .absolute()
+                .inset_0()
+                .on_click(cx.listener(|v, _e, _w, _cx| v.close_encoding_menu()))
+                .child(
+                    div()
+                        .id("enc-menu")
+                        .absolute()
+                        .left(px(left))
+                        .bottom(bottom)
+                        .w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme::hex(pal.border))
+                        .bg(theme::hex(pal.bg_elevated))
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(list),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// 空白标签页:VS Code 式欢迎页(内嵌「打开日志源」表单 + 最近打开)
     fn render_welcome(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
         let light = !cx.theme().mode.is_dark();
@@ -11689,7 +11827,7 @@ impl AppView {
                 .child(
                     div()
                         .text_size(px(theme::scaled(12.0)))
-                        .text_color(theme::hex(pal.text3))
+                        .text_color(theme::hex(pal.success))
                         .child(i18n::tf("about.update.latest", &[("v", tag)])),
                 )
                 .child(
@@ -12834,6 +12972,14 @@ impl AppView {
         self.config_menu = None;
     }
 
+    fn open_encoding_menu(&mut self, x: f32, y: f32) {
+        self.encoding_menu = Some((x, y));
+    }
+
+    fn close_encoding_menu(&mut self) {
+        self.encoding_menu = None;
+    }
+
     /// 默认自动换行(新标签页初始值):立即生效
     fn toggle_wrap_default(&mut self, cx: &mut Context<Self>) {
         self.settings.wrap = !self.settings.wrap;
@@ -12922,6 +13068,15 @@ impl AppView {
         cx.notify();
     }
 
+    /// 标题栏图标发起检查:结果提示贴在图标左侧
+    ///
+    /// 提示的显隐与「关于」页互不影响:只有从这里发起才置位 `bar_update`;
+    /// 若已有在途请求(例如刚从「关于」页点了检查),接管这次请求的展示。
+    fn check_update_from_bar(&mut self, cx: &mut Context<Self>) {
+        self.bar_update = Some(BarUpdate { until: None });
+        self.check_update(cx);
+    }
+
     /// 取回在途检查的结果(由 poll 每帧调用)
     fn drain_update(&mut self) {
         let Some(rx) = self.update_rx.as_ref() else {
@@ -12942,6 +13097,10 @@ impl AppView {
             }
             Err(e) => UpdateState::Failed(e),
         };
+        if self.bar_update.is_some() {
+            let until = bar_update_deadline(&self.update_state, Instant::now());
+            self.bar_update = Some(BarUpdate { until });
+        }
     }
 
     /// 时间线标签:排空各来源的消息,把新行按时间有序并入共享行存储
@@ -13076,6 +13235,15 @@ impl AppView {
             .is_some_and(|t| Instant::now() >= t.until)
         {
             self.toast = None;
+        }
+        // 标题栏更新提示:「已是最新」3 秒后隐藏
+        if self
+            .bar_update
+            .as_ref()
+            .and_then(|b| b.until)
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.bar_update = None;
         }
 
         // 分帧重判定:每个标签最多 RELEVEL_CHUNK 行,期间状态栏提示
@@ -14419,6 +14587,8 @@ impl AppView {
                 cx.notify();
             } else if self.config_menu.is_some() {
                 self.close_config_menu();
+            } else if self.encoding_menu.is_some() {
+                self.close_encoding_menu();
             } else if self.recents_confirm {
                 self.welcome_cancel_clear(cx);
             }
@@ -14917,6 +15087,114 @@ impl AppView {
                 .into_any_element(),
         );
         bar.push(div().flex_1().into_any_element());
+        // —— 检查更新:入口在时间线图标左侧,结果提示贴在入口左侧 ——
+        // 只有从标题栏发起的检查才显示提示;「已是最新」3 秒后由 poll 清除,
+        // 有更新/失败则保持显示,直到再次点击入口
+        if self.bar_update.is_some() {
+            let state = self.update_state.clone();
+            let (text, color) = match &state {
+                UpdateState::Idle | UpdateState::Checking => (
+                    i18n::t("title.update.checking").to_string(),
+                    theme::hex(pal.text3),
+                ),
+                UpdateState::Latest(tag) => (
+                    i18n::tf("title.update.latest", &[("v", tag.clone())]),
+                    theme::hex(pal.success),
+                ),
+                UpdateState::Available(rel) => (
+                    i18n::tf("title.update.available", &[("v", rel.tag.clone())]),
+                    theme::hex(pal.success),
+                ),
+                UpdateState::Failed(_) => (
+                    i18n::t("title.update.failed").to_string(),
+                    theme::hex(pal.error),
+                ),
+            };
+            let mut hint = div()
+                .id("bar-update-hint")
+                .max_w(px(260.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(theme::scaled(11.5)))
+                .text_color(color)
+                .mr(px(6.0))
+                .child(SharedString::from(text));
+            match state {
+                // 有更新:点击直接打开下载页
+                UpdateState::Available(rel) => {
+                    let url = rel.url.clone();
+                    hint = hint
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                        .occlude()
+                        .hover(|s| s.underline())
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                                div()
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .child(i18n::t("about.update.open"))
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_v, _e, _w, _cx| {
+                            let _ = open::that(&url);
+                        }));
+                }
+                // 失败:悬停看完整原因(提示行限宽不收长错误)
+                UpdateState::Failed(err) => {
+                    let reason = i18n::tf("about.update.failed", &[("e", err.clone())]);
+                    hint = hint.tooltip(move |window, cx| {
+                        let reason = reason.clone();
+                        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                            div()
+                                .max_w(px(360.0))
+                                .text_size(px(theme::scaled(11.0)))
+                                .child(reason.clone())
+                        })
+                        .build(window, cx)
+                    });
+                }
+                _ => {}
+            }
+            bar.push(hint.into_any_element());
+        }
+        bar.push(
+            div()
+                .id("btn-update")
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .mr(px(2.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(theme::hex(pal.fill)))
+                .child(
+                    svg()
+                        .path("icons/cloud-download.svg")
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .text_color(if matches!(self.update_state, UpdateState::Available(_)) {
+                            theme::hex(pal.success)
+                        } else {
+                            theme::hex(pal.text2)
+                        }),
+                )
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                        div()
+                            .text_size(px(theme::scaled(11.0)))
+                            .child(i18n::t("title.update.tip"))
+                    })
+                    .build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                .occlude()
+                .on_click(cx.listener(|v, _e, _w, cx| v.check_update_from_bar(cx)))
+                .into_any_element(),
+        );
         bar.push(
             div()
                 .id("btn-timeline")
@@ -15131,58 +15409,6 @@ impl AppView {
             }
             chips.push(chip.into_any_element());
         }
-
-        // 编码切换入口:单源日志标签与代码标签在工具栏切换,时间线在来源条逐源切换
-        let entity = cx.entity();
-        let enc_btn: Option<AnyElement> = {
-            let swappable = cur
-                .is_some_and(|t| t.code.is_some() || (t.params.is_some() && t.timeline.is_none()));
-            swappable.then(|| {
-                let label: SharedString = if let Some(d) = cur.and_then(|t| t.code.as_ref()) {
-                    d.encoding.into()
-                } else {
-                    cur.and_then(|t| t.encoding.clone())
-                        .unwrap_or_else(|| i18n::t("encoding.auto").to_string())
-                        .into()
-                };
-                // 菜单勾选按显式选择对齐;未选择时只有「自动」打勾
-                let current_choice = cur.and_then(|t| t.encoding_choice.clone());
-                let mut menu_items: Vec<(Option<String>, String)> =
-                    vec![(None, i18n::t("encoding.auto").to_string())];
-                menu_items.push((Some("utf-8".into()), "UTF-8".into()));
-                for e in crate::encoding::Encoding::ALL {
-                    menu_items.push((Some(e.name().to_string()), e.name().to_string()));
-                }
-                Button::new("btn-encoding")
-                    .compact()
-                    .label(label)
-                    .dropdown_menu(move |menu, _w, _cx| {
-                        let mut m = menu;
-                        for (choice, name) in menu_items.clone() {
-                            let checked = current_choice == choice;
-                            let entity = entity.clone();
-                            m = m.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
-                                move |_, _, cx| {
-                                    entity.update(cx, |v, cx| {
-                                        let is_code = v
-                                            .tabs
-                                            .get(v.active)
-                                            .map(|t| t.code.is_some())
-                                            .unwrap_or(false);
-                                        if is_code {
-                                            v.switch_code_encoding(v.active, choice.clone(), cx);
-                                        } else {
-                                            v.switch_source_encoding(v.active, choice.clone(), cx);
-                                        }
-                                    });
-                                },
-                            ));
-                        }
-                        m
-                    })
-                    .into_any_element()
-            })
-        };
 
         // 分析配置多选下拉框(当前标签页):图标 + 启用数/总数,完整信息走 tooltip
         let cfg_btn = div()
@@ -15452,9 +15678,9 @@ impl AppView {
             .border_color(theme::hex(pal.split))
             .children(if is_md { None } else { Some(search_group) });
 
-        // 代码标签页:保留「搜索 + 语言信息 + 编辑/只读 + 保存 + 编码切换」
+        // 代码标签页:仅保留「搜索 + 语言信息 + 编辑/只读 + 保存」(编码切换在状态栏)
         let toolbar = if is_code {
-            base.children(code_bar).children(enc_btn)
+            base.children(code_bar)
         } else {
             base
                 // 模式:高亮 / 过滤
@@ -15511,7 +15737,6 @@ impl AppView {
                 .child(cfg_btn)
                 .child(wrap_btn)
                 .children(code_bar)
-                .children(enc_btn)
                 .child(div().flex_1())
                 .child(
                     toolbar_icon_btn(
@@ -15572,6 +15797,8 @@ impl AppView {
                 .or_else(|| t.code.as_ref().map(|d| d.path.display().to_string()))
         });
         let mut segs: Vec<(String, Hsla)> = Vec::new();
+        // 可切换的编码段(单源/代码标签)单独成元素,与普通只读段分开渲染
+        let mut enc_el: Option<AnyElement> = None;
         if let Some(t) = cur {
             segs.push((
                 i18n::tn(t.view.len() as u64, "status.rows"),
@@ -15621,7 +15848,8 @@ impl AppView {
                 },
                 theme::hex(pal.text3),
             ));
-            // 当前编码:代码标签取文件编码,时间线列出各源编码,单源取判定结果
+            // 当前编码:代码标签取文件编码,时间线列出各源编码(逐源切换在来源条);
+            // 单源与代码标签把「显示 + 切换」合并到状态栏,点击弹出编码菜单
             let enc_display = if let Some(d) = t.code.as_ref() {
                 Some(d.encoding.to_string())
             } else if let Some(members) = &t.timeline {
@@ -15633,7 +15861,42 @@ impl AppView {
             } else {
                 t.encoding.clone()
             };
-            if let Some(enc) = enc_display {
+            if t.code.is_some() || (t.params.is_some() && t.timeline.is_none()) {
+                let label = enc_display.unwrap_or_else(|| i18n::t("encoding.auto").to_string());
+                enc_el = Some(
+                    div()
+                        .id("status-encoding")
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .px(px(4.0))
+                        .rounded(px(4.0))
+                        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.text2))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                                div()
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .child(i18n::t("status.encoding_hint"))
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|v, e: &ClickEvent, _w, _cx| {
+                            let p = e.position();
+                            v.open_encoding_menu(f32::from(p.x), f32::from(p.y));
+                        }))
+                        .child(SharedString::from(label))
+                        .child(
+                            div()
+                                .text_size(px(theme::scaled(9.0)))
+                                .text_color(theme::hex(pal.text3))
+                                .child("▾"),
+                        )
+                        .into_any_element(),
+                );
+            } else if let Some(enc) = enc_display {
                 segs.push((enc, theme::hex(pal.text3)));
             }
             if let Some((note, bad)) = &t.exit_note {
@@ -15793,6 +16056,7 @@ impl AppView {
                     .whitespace_nowrap()
                     .child(txt)
             }))
+            .children(enc_el)
             .children(loc_el);
 
         // —— 日志区(虚拟列表;跟随/解除跟随由 poll 中的贴底判定统一处理) ——
@@ -15969,6 +16233,7 @@ impl AppView {
             .children(self.render_auth_dialog(cx))
             .children(self.render_jump_dialog(cx))
             .children(self.render_config_menu(cx))
+            .children(self.render_encoding_menu(window, cx))
             // 复制等操作的短提示:贴着鼠标位置上方出现
             .children(toast_el)
             // 选区层放在内容之后,才能在行底色之上画出选中高亮
@@ -16226,6 +16491,11 @@ fn update_failure_text(
         return i18n::t("about.update.forbidden").to_string();
     }
     format!("HTTP {status}")
+}
+
+/// 标题栏更新提示的到期时间:「已是最新」3 秒后隐藏;有更新/失败保持显示
+fn bar_update_deadline(state: &UpdateState, now: Instant) -> Option<Instant> {
+    matches!(state, UpdateState::Latest(_)).then(|| now + Duration::from_secs(3))
 }
 
 /// 拆语义化版本:`v1.2.3-rc.1` → ([1, 2, 3], Some("rc.1"))
@@ -17516,16 +17786,18 @@ fn toolbar_icon_btn(
 #[cfg(test)]
 mod tests {
     use super::{
-        ansi_row_highlights, bottom_distance, browse_start_dir, build_rows, elide_path,
-        http_auth_label, is_auth_error, looks_rate_limited, merge_row_highlights, pick_chip_style,
-        remote_join, remote_parent, retry_minutes, update_failure_text, validate_ssh,
-        validate_url_addr, version_newer, ChipStyle, FoldMark, Row,
+        ansi_row_highlights, bar_update_deadline, bottom_distance, browse_start_dir, build_rows,
+        elide_path, http_auth_label, is_auth_error, looks_rate_limited, merge_row_highlights,
+        pick_chip_style, remote_join, remote_parent, retry_minutes, update_failure_text,
+        validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark, Release, Row,
+        UpdateState,
     };
     use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};
     use crate::i18n;
     use crate::links::{Link, LinkKind};
     use gpui_kit::px;
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn version_compare_orders_semver() {
@@ -17539,6 +17811,24 @@ mod tests {
         assert!(version_newer("1.0.0", "1.0.0-rc.1"));
         assert!(!version_newer("1.0.0-rc.1", "1.0.0"));
         assert!(version_newer("1.0.0-rc.2", "1.0.0-rc.1"));
+    }
+
+    #[test]
+    fn bar_update_hint_hides_only_when_latest() {
+        // 「已是最新」3 秒后自动隐藏;有更新/失败/检查中保持显示
+        let now = Instant::now();
+        assert_eq!(
+            bar_update_deadline(&UpdateState::Latest("v0.7.6".into()), now),
+            Some(now + Duration::from_secs(3))
+        );
+        let rel = Release {
+            tag: "v0.8.0".into(),
+            url: String::new(),
+        };
+        assert!(bar_update_deadline(&UpdateState::Available(rel), now).is_none());
+        assert!(bar_update_deadline(&UpdateState::Failed("timeout".into()), now).is_none());
+        assert!(bar_update_deadline(&UpdateState::Checking, now).is_none());
+        assert!(bar_update_deadline(&UpdateState::Idle, now).is_none());
     }
 
     #[test]

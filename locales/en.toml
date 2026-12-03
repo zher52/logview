@@ -67,6 +67,13 @@
 "tab.close_others" = "Close others"
 "tab.close.tip" = "Close tab"
 
+# ---- title bar ----
+"title.update.tip" = "Check for a new version"
+"title.update.checking" = "Checking for updates…"
+"title.update.latest" = "You're up to date ({v})"
+"title.update.available" = "Update available: {v}"
+"title.update.failed" = "Update check failed"
+
 # ---- search ----
 "search.highlight" = "Highlight"
 "search.filter" = "Filter"
@@ -314,6 +321,7 @@
 "status.polling" = "Polling every {ms} ms"
 "status.reanalyzing" = "Re-analyzing levels…"
 "status.no_follow" = "This source does not support auto-follow"
+"status.encoding_hint" = "Click to switch encoding"
 
 # ---- toolbar ----
 "toolbar.load_all.confirm" = "Load all from the start (may take a while for large files)"
