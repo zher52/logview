@@ -10750,7 +10750,7 @@ impl AppView {
                 .child(
                     div()
                         .text_size(px(theme::scaled(12.0)))
-                        .text_color(theme::hex(pal.text3))
+                        .text_color(theme::hex(pal.success))
                         .child(i18n::tf("about.update.latest", &[("v", tag)])),
                 )
                 .child(
@@ -14005,7 +14005,7 @@ impl AppView {
                 ),
                 UpdateState::Latest(tag) => (
                     i18n::tf("title.update.latest", &[("v", tag.clone())]),
-                    theme::hex(pal.text3),
+                    theme::hex(pal.success),
                 ),
                 UpdateState::Available(rel) => (
                     i18n::tf("title.update.available", &[("v", rel.tag.clone())]),
