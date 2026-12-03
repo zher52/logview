@@ -18,6 +18,11 @@ if (-not $Version) {
     $Version = $m.Matches[0].Groups[1].Value
 }
 
+# WiX 的 Product/@Version 只接受数字段(x.x[.x[.x]]),语义化版本的后缀(如 0.7.7-beta.3)
+# 会导致 CNDL0108;MSI 内部版本剥离后缀,产物文件名仍用完整版本
+$MsiVersion = ($Version -split '-', 2)[0]
+Write-Host "==> MSI 版本:v$MsiVersion (来自 Cargo 版本 v$Version)"
+
 if (-not (Test-Path "target\release\logview.exe")) {
     Write-Host "==> 构建 release (v$Version)"
     cargo build --release --locked
@@ -34,7 +39,7 @@ $obj = "target\msi"
 New-Item -ItemType Directory -Force -Path $obj | Out-Null
 
 Write-Host "==> 编译 WiX 源"
-& $candle -nologo -arch x64 "-dVersion=$Version" "-dSourceDir=$root" -out "$obj\logview.wixobj" "installer\logview.wxs"
+& $candle -nologo -arch x64 "-dVersion=$MsiVersion" "-dSourceDir=$root" -out "$obj\logview.wixobj" "installer\logview.wxs"
 if ($LASTEXITCODE -ne 0) { throw "candle 失败(退出码 $LASTEXITCODE)" }
 
 Write-Host "==> 链接 msi"
