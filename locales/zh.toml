@@ -67,6 +67,13 @@
 "tab.close_others" = "关闭其他"
 "tab.close.tip" = "关闭标签页"
 
+# ---- title bar ----
+"title.update.tip" = "检查新版本"
+"title.update.checking" = "检查更新中…"
+"title.update.latest" = "已是最新版({v})"
+"title.update.available" = "可更新至 {v}"
+"title.update.failed" = "检查更新失败"
+
 # ---- search ----
 "search.highlight" = "高亮"
 "search.filter" = "过滤"

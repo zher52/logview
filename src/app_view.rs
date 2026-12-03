@@ -2212,6 +2212,14 @@ pub struct AppView {
     update_state: UpdateState,
     /// 更新检查的结果通道(None = 没有在途请求)
     update_rx: Option<crossbeam_channel::Receiver<Result<Option<Release>, String>>>,
+    /// 标题栏「检查更新」的结果提示(仅由标题栏图标发起时出现)
+    bar_update: Option<BarUpdate>,
+}
+
+/// 标题栏「检查更新」的结果提示
+struct BarUpdate {
+    /// 到期时间;None = 保持显示,直到再次检查
+    until: Option<Instant>,
 }
 
 /// 轻量 toast:在鼠标位置上方短暂提示一条消息
@@ -2268,6 +2276,7 @@ impl AppView {
             toast: None,
             update_state: UpdateState::Idle,
             update_rx: None,
+            bar_update: None,
         };
 
         for p in paths {
@@ -11845,6 +11854,15 @@ impl AppView {
         cx.notify();
     }
 
+    /// 标题栏图标发起检查:结果提示贴在图标左侧
+    ///
+    /// 提示的显隐与「关于」页互不影响:只有从这里发起才置位 `bar_update`;
+    /// 若已有在途请求(例如刚从「关于」页点了检查),接管这次请求的展示。
+    fn check_update_from_bar(&mut self, cx: &mut Context<Self>) {
+        self.bar_update = Some(BarUpdate { until: None });
+        self.check_update(cx);
+    }
+
     /// 取回在途检查的结果(由 poll 每帧调用)
     fn drain_update(&mut self) {
         let Some(rx) = self.update_rx.as_ref() else {
@@ -11865,6 +11883,10 @@ impl AppView {
             }
             Err(e) => UpdateState::Failed(e),
         };
+        if self.bar_update.is_some() {
+            let until = bar_update_deadline(&self.update_state, Instant::now());
+            self.bar_update = Some(BarUpdate { until });
+        }
     }
 
     /// 时间线标签:排空各来源的消息,把新行按时间有序并入共享行存储
@@ -12160,6 +12182,15 @@ impl AppView {
                     tab.pending_new = tab.pending_new.saturating_add(grew);
                 }
             }
+        }
+        // 标题栏更新提示:「已是最新」3 秒后隐藏
+        if self
+            .bar_update
+            .as_ref()
+            .and_then(|b| b.until)
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.bar_update = None;
         }
 
         // 活动标签的认证失败:标记为待弹表单,由下一帧渲染前处理(需要 window/cx 建输入框)
@@ -13823,6 +13854,114 @@ impl AppView {
                 .into_any_element(),
         );
         bar.push(div().flex_1().into_any_element());
+        // —— 检查更新:入口在时间线图标左侧,结果提示贴在入口左侧 ——
+        // 只有从标题栏发起的检查才显示提示;「已是最新」3 秒后由 poll 清除,
+        // 有更新/失败则保持显示,直到再次点击入口
+        if self.bar_update.is_some() {
+            let state = self.update_state.clone();
+            let (text, color) = match &state {
+                UpdateState::Idle | UpdateState::Checking => (
+                    i18n::t("title.update.checking").to_string(),
+                    theme::hex(pal.text3),
+                ),
+                UpdateState::Latest(tag) => (
+                    i18n::tf("title.update.latest", &[("v", tag.clone())]),
+                    theme::hex(pal.text3),
+                ),
+                UpdateState::Available(rel) => (
+                    i18n::tf("title.update.available", &[("v", rel.tag.clone())]),
+                    theme::hex(pal.success),
+                ),
+                UpdateState::Failed(_) => (
+                    i18n::t("title.update.failed").to_string(),
+                    theme::hex(pal.error),
+                ),
+            };
+            let mut hint = div()
+                .id("bar-update-hint")
+                .max_w(px(260.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(theme::scaled(11.5)))
+                .text_color(color)
+                .mr(px(6.0))
+                .child(SharedString::from(text));
+            match state {
+                // 有更新:点击直接打开下载页
+                UpdateState::Available(rel) => {
+                    let url = rel.url.clone();
+                    hint = hint
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                        .occlude()
+                        .hover(|s| s.underline())
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                                div()
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .child(i18n::t("about.update.open"))
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_v, _e, _w, _cx| {
+                            let _ = open::that(&url);
+                        }));
+                }
+                // 失败:悬停看完整原因(提示行限宽不收长错误)
+                UpdateState::Failed(err) => {
+                    let reason = i18n::tf("about.update.failed", &[("e", err.clone())]);
+                    hint = hint.tooltip(move |window, cx| {
+                        let reason = reason.clone();
+                        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                            div()
+                                .max_w(px(360.0))
+                                .text_size(px(theme::scaled(11.0)))
+                                .child(reason.clone())
+                        })
+                        .build(window, cx)
+                    });
+                }
+                _ => {}
+            }
+            bar.push(hint.into_any_element());
+        }
+        bar.push(
+            div()
+                .id("btn-update")
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .mr(px(2.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(theme::hex(pal.fill)))
+                .child(
+                    svg()
+                        .path("icons/cloud-download.svg")
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .text_color(if matches!(self.update_state, UpdateState::Available(_)) {
+                            theme::hex(pal.success)
+                        } else {
+                            theme::hex(pal.text2)
+                        }),
+                )
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                        div()
+                            .text_size(px(theme::scaled(11.0)))
+                            .child(i18n::t("title.update.tip"))
+                    })
+                    .build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_e, w, _cx| keep_titlebar_click(w))
+                .occlude()
+                .on_click(cx.listener(|v, _e, _w, cx| v.check_update_from_bar(cx)))
+                .into_any_element(),
+        );
         bar.push(
             div()
                 .id("btn-timeline")
@@ -15132,6 +15271,11 @@ fn update_failure_text(
     format!("HTTP {status}")
 }
 
+/// 标题栏更新提示的到期时间:「已是最新」3 秒后隐藏;有更新/失败保持显示
+fn bar_update_deadline(state: &UpdateState, now: Instant) -> Option<Instant> {
+    matches!(state, UpdateState::Latest(_)).then(|| now + Duration::from_secs(3))
+}
+
 /// 拆语义化版本:`v1.2.3-rc.1` → ([1, 2, 3], Some("rc.1"))
 fn split_version(s: &str) -> (Vec<u64>, Option<String>) {
     let s = s.trim().trim_start_matches(['v', 'V']);
@@ -16420,10 +16564,11 @@ fn toolbar_icon_btn(
 #[cfg(test)]
 mod tests {
     use super::{
-        ansi_row_highlights, bottom_distance, browse_start_dir, build_rows, elide_path,
-        http_auth_label, is_auth_error, looks_rate_limited, merge_row_highlights, pick_chip_style,
-        remote_join, remote_parent, retry_minutes, update_failure_text, validate_ssh,
-        validate_url_addr, version_newer, ChipStyle, FoldMark, Row,
+        ansi_row_highlights, bar_update_deadline, bottom_distance, browse_start_dir, build_rows,
+        elide_path, http_auth_label, is_auth_error, looks_rate_limited, merge_row_highlights,
+        pick_chip_style, remote_join, remote_parent, retry_minutes, update_failure_text,
+        validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark, Release, Row,
+        UpdateState,
     };
     use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};
     use crate::i18n;
@@ -16607,6 +16752,24 @@ mod tests {
         // 关闭跟随:不显示折叠标记
         let off = build_rows(&view, raw_of, inh_of, false, true, 3, &HashMap::new());
         assert_eq!(off, (0..6).map(row).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn bar_update_hint_hides_only_when_latest() {
+        // 「已是最新」3 秒后自动隐藏;有更新/失败/检查中保持显示
+        let now = Instant::now();
+        assert_eq!(
+            bar_update_deadline(&UpdateState::Latest("v0.7.6".into()), now),
+            Some(now + Duration::from_secs(3))
+        );
+        let rel = Release {
+            tag: "v0.8.0".into(),
+            url: String::new(),
+        };
+        assert!(bar_update_deadline(&UpdateState::Available(rel), now).is_none());
+        assert!(bar_update_deadline(&UpdateState::Failed("timeout".into()), now).is_none());
+        assert!(bar_update_deadline(&UpdateState::Checking, now).is_none());
+        assert!(bar_update_deadline(&UpdateState::Idle, now).is_none());
     }
 
     #[test]

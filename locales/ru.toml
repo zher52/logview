@@ -67,6 +67,13 @@
 "tab.close_others" = "Закрыть остальные"
 "tab.close.tip" = "Закрыть вкладку"
 
+# ---- title bar ----
+"title.update.tip" = "Проверить новую версию"
+"title.update.checking" = "Проверка обновлений…"
+"title.update.latest" = "У вас последняя версия ({v})"
+"title.update.available" = "Доступно обновление {v}"
+"title.update.failed" = "Не удалось проверить обновления"
+
 # ---- search ----
 "search.highlight" = "Подсветка"
 "search.filter" = "Фильтр"
