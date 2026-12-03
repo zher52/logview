@@ -191,8 +191,14 @@
 "ssh.proxy.placeholder" = "user@bastion:22 или ssh -W %h:%p bastion"
 "ssh.proxy.jump_hint" = "Несколько уровней через запятую: user@host:port,user2@host2; без имени — имя целевого пользователя"
 "ssh.proxy.command_hint" = "Выполняется локально, stdin/stdout — транспорт SSH; %h / %p / %r заменяются на хост, порт и пользователя"
+"ssh.proxy.add" = "Добавить прокси-хост"
+"ssh.proxy.jump_empty" = "Прокси-хосты не заданы; подключение идёт по списку"
+"ssh.proxy.jump_title" = "Настройка прокси-хоста"
+"ssh.proxy.jump_host_placeholder" = "Имя или IP прокси-хоста"
+"ssh.proxy.command_placeholder" = "ssh -W %h:%p bastion"
 "ssh.proxy.settings_placeholder" = "Пусто = напрямую; user@host[:port] = промежуточный хост; command:… = команда прокси"
 "validation.ssh_key_required" = "Выберите файл ключа"
+"validation.ssh_jump_host_required" = "Укажите прокси-хост"
 
 # ---- command ----
 "command.example" = "напр. adb logcat -v threadtime"

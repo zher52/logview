@@ -24,7 +24,7 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::i18n;
-use crate::source::{SshAuth, SshProxy};
+use crate::source::{JumpHost, SshAuth, SshProxy};
 
 /// 跳板机层层数上限:防环与失控递归
 const MAX_PROXY_HOPS: usize = 8;
@@ -341,9 +341,18 @@ fn proxy_digest(proxy: &SshProxy) -> String {
             h.update(b"command\0");
             h.update(command.as_bytes());
         }
-        SshProxy::Jump { spec } => {
+        SshProxy::Jump { spec, hosts } => {
             h.update(b"jump\0");
             h.update(spec.as_bytes());
+            // 每跳的认证材料也参与会话键,避免不同凭据误复用
+            for hop in hosts {
+                h.update(b"\0");
+                h.update(hop.host.as_bytes());
+                h.update(hop.port.to_be_bytes());
+                h.update(hop.user.as_bytes());
+                h.update([hop.remember as u8]);
+                h.update(auth_digest(&hop.auth).as_bytes());
+            }
         }
     }
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(h.finalize())
@@ -892,7 +901,7 @@ fn connect_transport(
     auth_ask: &mut Option<AuthAsk<'_>>,
     cached: &[Vec<String>],
 ) -> Result<(ssh2::Session, HostKeyDecision, Vec<Vec<String>>), String> {
-    let tcp = open_transport(target, &mut trust, timeout_ms, auth_ask, cached)?;
+    let tcp = open_transport(target, &mut trust, timeout_ms, auth_ask)?;
     let mut sess = ssh2::Session::new().map_err(|e| e.to_string())?;
     sess.set_tcp_stream(tcp);
     sess.set_timeout(timeout_ms);
@@ -937,13 +946,12 @@ fn open_transport(
     trust: &mut Trust<'_>,
     timeout_ms: u32,
     auth_ask: &mut Option<AuthAsk<'_>>,
-    cached: &[Vec<String>],
 ) -> Result<TcpStream, String> {
     match &target.proxy {
         SshProxy::None => connect_tcp(&target.host, target.port),
         SshProxy::Command { command } => proxy_command_transport(command, target),
-        SshProxy::Jump { spec } => {
-            jump_transport(spec, target, trust, timeout_ms, auth_ask, cached)
+        SshProxy::Jump { spec, hosts } => {
+            jump_transport(spec, hosts, target, trust, timeout_ms, auth_ask)
         }
     }
 }
@@ -1288,41 +1296,113 @@ fn expand_proxy_tokens(cmd: &str, host: &str, port: u16, user: &str) -> String {
 /// 跳板机:逐级握手认证,再经最后一级打开到目标的 direct-tcpip 通道
 fn jump_transport(
     spec: &str,
+    hosts: &[JumpHost],
     target: &SshTarget,
     trust: &mut Trust<'_>,
     timeout_ms: u32,
     auth_ask: &mut Option<AuthAsk<'_>>,
-    cached: &[Vec<String>],
 ) -> Result<TcpStream, String> {
-    let hops = parse_jump_spec(spec)?;
-    let mut parent: Option<ssh2::Session> = None;
-    for hop in &hops {
-        let user = hop.user.clone().unwrap_or_else(|| target.user.clone());
-        let tcp = match &parent {
-            Some(p) => tunnel_socket(p, &hop.host, hop.port)?,
-            None => connect_tcp(&hop.host, hop.port)?,
-        };
-        let sess = handshake_hop(tcp, &hop.host, hop.port, trust, timeout_ms)?;
-        // 跳板机优先用 agent/默认私钥;失败后回退到目标的密码类凭据
-        let mut none_ask: Option<AuthAsk<'_>> = None;
-        if authenticate(&sess, &user, &SshAuth::Auto, &hop.host, &mut none_ask, &[]).is_err() {
-            match shared_secret(&target.auth) {
-                Some(auth) => {
-                    authenticate(&sess, &user, &auth, &hop.host, &mut none_ask, &[])?;
-                }
-                None => {
-                    // 目标用的是「连接时才能输入」的键盘交互:跳板机也照此询问
-                    if matches!(&target.auth, SshAuth::KeyboardInteractive(s) if s.is_empty()) {
-                        // 跳板机的提示与目标不同,不能复用目标缓存的答案
-                        authenticate(&sess, &user, &target.auth, &hop.host, auth_ask, &[])?;
-                    } else {
-                        return Err(i18n::tf(
-                            "error.ssh.auth_tried",
-                            &[("methods", "agent, publickey".into())],
-                        ));
+    // 新数据用结构化列表;旧数据回退到 ProxyJump 文本
+    let plan: Vec<(String, u16, String, SshAuth)> = if hosts.is_empty() {
+        parse_jump_spec(spec)?
+            .into_iter()
+            .map(|h| {
+                (
+                    h.host,
+                    h.port,
+                    h.user.unwrap_or_else(|| target.user.clone()),
+                    SshAuth::Auto,
+                )
+            })
+            .collect()
+    } else {
+        if hosts.len() > MAX_PROXY_HOPS {
+            return Err(i18n::tf(
+                "error.ssh.proxy_too_many",
+                &[("max", MAX_PROXY_HOPS.to_string())],
+            ));
+        }
+        hosts
+            .iter()
+            .filter(|h| !h.host.trim().is_empty())
+            .map(|h| {
+                let host = h.host.clone();
+                let port = if h.port == 0 { 22 } else { h.port };
+                let user = if h.user.trim().is_empty() {
+                    target.user.clone()
+                } else {
+                    h.user.clone()
+                };
+                let mut auth = h.auth.clone();
+                // 记住的跳板机凭据只在钥匙串里,按跳取回后回填空字段
+                if h.remember {
+                    if let Ok(Some(sec)) =
+                        crate::secrets::load(&crate::secrets::ssh_key(&user, &host, port))
+                    {
+                        if matches!(auth, SshAuth::Auto) {
+                            if let Some(pw) = sec.password.clone() {
+                                auth = SshAuth::Password(pw);
+                            }
+                        } else {
+                            sec.apply_auth(&mut auth);
+                        }
                     }
                 }
+                (host, port, user, auth)
+            })
+            .collect()
+    };
+    if plan.is_empty() {
+        return Err(i18n::tf(
+            "error.ssh.proxy_spec",
+            &[("spec", spec.to_string())],
+        ));
+    }
+    let mut parent: Option<ssh2::Session> = None;
+    for (host, port, user, auth) in &plan {
+        let tcp = match &parent {
+            Some(p) => tunnel_socket(p, host, *port)?,
+            None => connect_tcp(host, *port)?,
+        };
+        let sess = handshake_hop(tcp, host, *port, trust, timeout_ms)?;
+        let mut none_ask: Option<AuthAsk<'_>> = None;
+        let mut last: Option<String> = None;
+        let mut ok = false;
+        // 先按该跳配置的认证方式;键盘交互会在连接时提示输入
+        if !matches!(auth, SshAuth::Auto) {
+            let r = if matches!(auth, SshAuth::KeyboardInteractive(_)) {
+                authenticate(&sess, user, auth, host, auth_ask, &[])
+            } else {
+                authenticate(&sess, user, auth, host, &mut none_ask, &[])
+            };
+            match r {
+                Ok(_) => ok = true,
+                Err(e) => last = Some(e),
             }
+        }
+        // 回退:agent / 默认私钥
+        if !ok {
+            match authenticate(&sess, user, &SshAuth::Auto, host, &mut none_ask, &[]) {
+                Ok(_) => ok = true,
+                Err(e) => last = Some(e),
+            }
+        }
+        // 再回退到目标的口令类凭据(旧行为)
+        if !ok {
+            if let Some(shared) = shared_secret(&target.auth) {
+                match authenticate(&sess, user, &shared, host, &mut none_ask, &[]) {
+                    Ok(_) => ok = true,
+                    Err(e) => last = Some(e),
+                }
+            }
+        }
+        if !ok {
+            return Err(last.unwrap_or_else(|| {
+                i18n::tf(
+                    "error.ssh.auth_tried",
+                    &[("methods", "agent, publickey".into())],
+                )
+            }));
         }
         parent = Some(sess);
     }
@@ -1344,14 +1424,14 @@ fn shared_secret(auth: &SshAuth) -> Option<SshAuth> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct JumpHop {
-    user: Option<String>,
-    host: String,
-    port: u16,
+pub(crate) struct JumpHop {
+    pub(crate) user: Option<String>,
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 /// 解析 OpenSSH ProxyJump 语法 `[user@]host[:port]`,逗号串联多级
-fn parse_jump_spec(spec: &str) -> Result<Vec<JumpHop>, String> {
+pub(crate) fn parse_jump_spec(spec: &str) -> Result<Vec<JumpHop>, String> {
     let mut hops = Vec::new();
     for part in spec.split(',') {
         let part = part.trim();
@@ -1766,6 +1846,7 @@ mod tests {
         let direct = target("pw");
         let jump = target("pw").with_proxy(SshProxy::Jump {
             spec: "bastion".into(),
+            hosts: Vec::new(),
         });
         let command = target("pw").with_proxy(SshProxy::Command {
             command: "ssh -W %h:%p bastion".into(),
@@ -1778,7 +1859,8 @@ mod tests {
             jump.key(),
             target("pw")
                 .with_proxy(SshProxy::Jump {
-                    spec: "bastion".into()
+                    spec: "bastion".into(),
+                    hosts: Vec::new()
                 })
                 .key()
         );

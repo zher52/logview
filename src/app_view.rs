@@ -47,7 +47,7 @@ use crate::links::{self, LinkKind};
 use crate::search::{self, Matcher, SearchState};
 use crate::secrets::{self, Secret};
 use crate::session::{AuthPromptInfo, RemoteEntry};
-use crate::source::{ExecTarget, SourceParams, SshAuth, SshProxy};
+use crate::source::{ExecTarget, JumpHost, SourceParams, SshAuth, SshProxy};
 use crate::store::{self, Recent, Settings};
 use crate::tail;
 use crate::tail::{Cmd, Msg};
@@ -1263,8 +1263,12 @@ struct SshForm {
     passphrase: Entity<InputState>,
     /// 连接代理:0=直连 1=跳板机 2=代理命令
     proxy: usize,
-    /// 跳板机地址([user@]host[:port])或代理命令
-    proxy_value: Entity<InputState>,
+    /// 代理命令(shell 片段,多行)
+    proxy_cmd: Entity<TextareaState>,
+    /// 跳板机列表(逐跳设置)
+    jump_hosts: Vec<JumpHost>,
+    /// 正在编辑的跳板机(覆盖在连接表单之上)
+    jump_form: Option<JumpForm>,
     /// 「记住连接」:凭据写入系统钥匙串,设置文件始终不存凭据
     remember: bool,
     /// 认证失败后重试的目标标签页 id(Some = 重新提交时替换该标签页内容)
@@ -1276,6 +1280,23 @@ struct SshForm {
     cmd: CmdFields,
     /// 远程路径浏览器(Some = 正在浏览服务器文件,表单内容保持不动)
     browse: Option<SshBrowse>,
+}
+
+/// 跳板机编辑弹窗:字段与主连接表单一致
+struct JumpForm {
+    /// Some = 编辑列表中的该项,None = 新增
+    edit: Option<usize>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    key_path: Entity<InputState>,
+    passphrase: Entity<InputState>,
+    auth: usize,
+    remember: bool,
+    /// 已记住的服务器(主机, 端口, 用户名)
+    servers: Vec<(String, u16, String)>,
+    err: Option<String>,
 }
 
 /// 表单里的认证方式 → 凭据
@@ -1294,15 +1315,46 @@ fn form_auth(f: &SshForm, cx: &Context<AppView>) -> SshAuth {
     }
 }
 
-/// 表单里的代理设置(空文本 = 直连)
+/// 表单里的代理设置
 fn form_proxy(f: &SshForm, cx: &Context<AppView>) -> SshProxy {
-    let text = f.proxy_value.read(cx).value().trim().to_string();
-    if f.proxy == 0 || text.is_empty() {
-        SshProxy::None
-    } else if f.proxy == 1 {
-        SshProxy::Jump { spec: text }
-    } else {
-        SshProxy::Command { command: text }
+    match f.proxy {
+        0 => SshProxy::None,
+        1 => {
+            let hosts: Vec<JumpHost> = f
+                .jump_hosts
+                .iter()
+                .filter(|h| !h.host.trim().is_empty())
+                .cloned()
+                .collect();
+            if hosts.is_empty() {
+                SshProxy::None
+            } else {
+                let spec = hosts
+                    .iter()
+                    .map(JumpHost::addr)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                SshProxy::Jump { spec, hosts }
+            }
+        }
+        _ => {
+            let command = f.proxy_cmd.read(cx).value().trim().to_string();
+            if command.is_empty() {
+                SshProxy::None
+            } else {
+                SshProxy::Command { command }
+            }
+        }
+    }
+}
+
+fn auth_label(auth: &SshAuth) -> String {
+    match auth {
+        SshAuth::Password(_) => i18n::t("ssh.auth.password").to_string(),
+        SshAuth::KeyboardInteractive(_) => i18n::t("ssh.auth.keyboard").to_string(),
+        SshAuth::KeyText { .. } | SshAuth::KeyFile { .. } => i18n::t("ssh.auth.key").to_string(),
+        SshAuth::Agent => "Agent".to_string(),
+        SshAuth::Auto => i18n::t("ssh.auth.auto").to_string(),
     }
 }
 
@@ -1321,14 +1373,6 @@ fn proxy_index(proxy: &SshProxy) -> usize {
         SshProxy::None => 0,
         SshProxy::Jump { .. } => 1,
         SshProxy::Command { .. } => 2,
-    }
-}
-
-fn proxy_text(proxy: &SshProxy) -> String {
-    match proxy {
-        SshProxy::None => String::new(),
-        SshProxy::Jump { spec } => spec.clone(),
-        SshProxy::Command { command } => command.clone(),
     }
 }
 
@@ -1370,9 +1414,34 @@ fn fill_form_proxy(
     cx: &mut Context<AppView>,
 ) {
     f.proxy = proxy_index(proxy);
-    let text = proxy_text(proxy);
-    f.proxy_value
-        .update(cx, |s, cx| s.set_value(text, window, cx));
+    match proxy {
+        SshProxy::None => {}
+        SshProxy::Command { command } => {
+            let light = !cx.theme().mode.is_dark();
+            f.proxy_cmd.update(cx, |s, cx| {
+                s.set_value(command.clone(), window, cx);
+                s.set_decorations(crate::code_input::shell_decorations(command, light), cx);
+            });
+        }
+        SshProxy::Jump { .. } => {
+            let mut list = proxy.jump_list();
+            let default_user = f.user.read(cx).value().trim().to_string();
+            // 勾选「记住」的跳板机:从钥匙串补回凭据
+            for h in &mut list {
+                if h.remember {
+                    let user = if h.user.trim().is_empty() {
+                        default_user.as_str()
+                    } else {
+                        h.user.as_str()
+                    };
+                    if let Ok(Some(sec)) = secrets::load(&secrets::ssh_key(user, &h.host, h.port)) {
+                        sec.apply_auth(&mut h.auth);
+                    }
+                }
+            }
+            f.jump_hosts = list;
+        }
+    }
 }
 
 /// 远程路径浏览:后台线程列举目录,结果经通道回传 UI
@@ -1421,6 +1490,7 @@ enum BrowseMsg {
 
 impl SshForm {
     fn new(window: &mut Window, cx: &mut Context<AppView>) -> SshForm {
+        let light = !cx.theme().mode.is_dark();
         // 密码默认掩码显示,由输入框右侧的眼睛按钮临时切换明文
         let mut mk = |ph: &'static str, masked: bool| {
             cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(masked))
@@ -1432,7 +1502,26 @@ impl SshForm {
         let path = mk("/var/log/app.log", false);
         let key_path = mk(i18n::t("ssh.key.path_placeholder"), false);
         let passphrase = mk(i18n::t("ssh.key.passphrase_placeholder"), true);
-        let proxy_value = mk(i18n::t("ssh.proxy.placeholder"), false);
+        let proxy_cmd = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .soft_wrap(false)
+                .placeholder(i18n::t("ssh.proxy.command_placeholder"))
+        });
+        // 代理命令框按 shell 片段着色:命令名/选项/变量/引号/注释分层显示
+        proxy_cmd.update(cx, |s, cx| {
+            s.set_decorations(crate::code_input::shell_decorations("", light), cx)
+        });
+        cx.subscribe(&proxy_cmd, |_v, e, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let light = !cx.theme().mode.is_dark();
+                e.update(cx, |s, cx| {
+                    let text = s.value().to_string();
+                    s.set_decorations(crate::code_input::shell_decorations(&text, light), cx);
+                });
+            }
+        })
+        .detach();
         port.update(cx, |s, cx| s.set_value("22", window, cx));
         SshForm {
             host,
@@ -1444,7 +1533,9 @@ impl SshForm {
             key_path,
             passphrase,
             proxy: 0,
-            proxy_value,
+            proxy_cmd,
+            jump_hosts: Vec::new(),
+            jump_form: None,
             remember: false,
             retry: None,
             err: None,
@@ -3238,8 +3329,41 @@ impl AppView {
         }
     }
 
+    /// 跳板机勾选「记住」时,凭据同样只进钥匙串(以跳自己的 user@host:port 为键)
+    fn remember_jump_secrets(params: &SourceParams) {
+        let (proxy, default_user) = match params {
+            SourceParams::Ssh { proxy, user, .. } => (proxy, user.as_str()),
+            SourceParams::Command {
+                target: ExecTarget::Ssh { proxy, user, .. },
+                ..
+            } => (proxy, user.as_str()),
+            _ => return,
+        };
+        let SshProxy::Jump { hosts, .. } = proxy else {
+            return;
+        };
+        for h in hosts {
+            if !h.remember {
+                continue;
+            }
+            let sec = Secret::from_auth(&h.auth);
+            if sec.is_empty() {
+                continue;
+            }
+            let user = if h.user.trim().is_empty() {
+                default_user
+            } else {
+                h.user.as_str()
+            };
+            let _ = secrets::save(&secrets::ssh_key(user, &h.host, h.port), &sec);
+        }
+    }
+
     /// 记录最近打开:设置文件里永远只存脱敏参数;勾选「记住连接」时把凭据写入系统钥匙串
     fn record_recent_opt(&mut self, params: SourceParams, remember: bool) {
+        if remember {
+            Self::remember_jump_secrets(&params);
+        }
         let secret = Secret::from_params(&params);
         let key = key_of_params(&params);
         let mut remembered = false;
@@ -6026,6 +6150,10 @@ impl AppView {
     fn ssh_set_auth(&mut self, auth: usize) {
         if let Dialog::Ssh(f) = &mut self.dialog {
             f.auth = auth;
+            // 键盘交互没有可保存的凭据
+            if auth == 1 {
+                f.remember = false;
+            }
             f.err = None;
         }
     }
@@ -6040,6 +6168,190 @@ impl AppView {
     fn ssh_toggle_remember(&mut self) {
         if let Dialog::Ssh(f) = &mut self.dialog {
             f.remember = !f.remember;
+        }
+    }
+
+    // ---- 跳板机列表编辑 ----
+
+    fn ssh_jump_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ssh_jump_open(None, window, cx);
+    }
+
+    fn ssh_jump_edit(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.ssh_jump_open(Some(idx), window, cx);
+    }
+
+    fn ssh_jump_open(&mut self, edit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let servers: Vec<(String, u16, String)> = self
+            .saved_ssh_servers()
+            .into_iter()
+            .map(|(_, host, port, user)| (host, port, user))
+            .collect();
+        let (default_user, existing) = {
+            let Dialog::Ssh(f) = &self.dialog else {
+                return;
+            };
+            (
+                f.user.read(cx).value().trim().to_string(),
+                edit.and_then(|i| f.jump_hosts.get(i).cloned()),
+            )
+        };
+        let mut mk = |ph: &'static str, masked: bool, value: String| {
+            let e = cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(masked));
+            if !value.is_empty() {
+                e.update(cx, |s, cx| s.set_value(value, window, cx));
+            }
+            e
+        };
+        let host = existing
+            .as_ref()
+            .map(|h| h.host.clone())
+            .unwrap_or_default();
+        let port = existing
+            .as_ref()
+            .map(|h| h.port.to_string())
+            .unwrap_or_else(|| "22".to_string());
+        let user = existing
+            .as_ref()
+            .map(|h| h.user.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(default_user);
+        let (auth, remember, password, key_path, passphrase) = existing
+            .as_ref()
+            .map(|h| {
+                (
+                    auth_index(&h.auth),
+                    h.remember,
+                    match &h.auth {
+                        SshAuth::Password(p) => p.clone(),
+                        _ => String::new(),
+                    },
+                    match &h.auth {
+                        SshAuth::KeyFile { path, .. } => path.clone(),
+                        _ => String::new(),
+                    },
+                    match &h.auth {
+                        SshAuth::KeyFile { passphrase, .. } => {
+                            passphrase.clone().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    },
+                )
+            })
+            .unwrap_or((4, false, String::new(), String::new(), String::new()));
+        let form = JumpForm {
+            edit,
+            host: mk(i18n::t("ssh.proxy.jump_host_placeholder"), false, host),
+            port: mk("22", false, port),
+            user: mk(i18n::t("ssh.username"), false, user),
+            password: mk(i18n::t("ssh.password"), true, password),
+            key_path: mk(i18n::t("ssh.key.path_placeholder"), false, key_path),
+            passphrase: mk(i18n::t("ssh.key.passphrase_placeholder"), true, passphrase),
+            auth,
+            remember,
+            servers,
+            err: None,
+        };
+        if let Dialog::Ssh(f) = &mut self.dialog {
+            f.jump_form = Some(form);
+        }
+    }
+
+    fn ssh_jump_set_auth(&mut self, auth: usize) {
+        if let Dialog::Ssh(f) = &mut self.dialog {
+            if let Some(j) = f.jump_form.as_mut() {
+                j.auth = auth;
+                if auth == 1 {
+                    j.remember = false;
+                }
+                j.err = None;
+            }
+        }
+    }
+
+    fn ssh_jump_toggle_remember(&mut self) {
+        if let Dialog::Ssh(f) = &mut self.dialog {
+            if let Some(j) = f.jump_form.as_mut() {
+                j.remember = !j.remember;
+            }
+        }
+    }
+
+    fn ssh_jump_pick(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Dialog::Ssh(f) = &mut self.dialog else {
+            return;
+        };
+        let Some(j) = f.jump_form.as_mut() else {
+            return;
+        };
+        let Some((host, port, user)) = j.servers.get(idx).cloned() else {
+            return;
+        };
+        j.host
+            .update(cx, |s, cx| s.set_value(host.clone(), window, cx));
+        j.port
+            .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
+        j.user
+            .update(cx, |s, cx| s.set_value(user.clone(), window, cx));
+        if let Ok(Some(sec)) = secrets::load(&secrets::ssh_key(&user, &host, port)) {
+            if let Some(pw) = sec.password {
+                j.password.update(cx, |s, cx| s.set_value(pw, window, cx));
+                j.remember = true;
+            }
+        }
+    }
+
+    fn ssh_jump_cancel(&mut self) {
+        if let Dialog::Ssh(f) = &mut self.dialog {
+            f.jump_form = None;
+        }
+    }
+
+    fn ssh_jump_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Dialog::Ssh(f) = &mut self.dialog else {
+            return;
+        };
+        let Some(j) = f.jump_form.take() else {
+            return;
+        };
+        let get = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
+        let host = get(&j.host);
+        if host.is_empty() {
+            let mut j = j;
+            j.err = Some(i18n::t("validation.ssh_jump_host_required").to_string());
+            f.jump_form = Some(j);
+            return;
+        }
+        let port = get(&j.port).parse().unwrap_or(22);
+        let user = get(&j.user);
+        let auth = match j.auth {
+            1 => SshAuth::KeyboardInteractive(String::new()),
+            2 => SshAuth::KeyFile {
+                path: get(&j.key_path),
+                passphrase: non_empty(get(&j.passphrase)),
+            },
+            3 => SshAuth::Agent,
+            4 => SshAuth::Auto,
+            _ => SshAuth::Password(get(&j.password)),
+        };
+        let item = JumpHost {
+            host,
+            port,
+            user,
+            auth,
+            remember: j.remember,
+        };
+        match j.edit {
+            Some(i) if i < f.jump_hosts.len() => f.jump_hosts[i] = item,
+            _ => f.jump_hosts.push(item),
+        }
+    }
+
+    fn ssh_jump_del(&mut self, idx: usize) {
+        if let Dialog::Ssh(f) = &mut self.dialog {
+            if idx < f.jump_hosts.len() {
+                f.jump_hosts.remove(idx);
+            }
         }
     }
 
@@ -6325,10 +6637,7 @@ impl AppView {
             .cloned();
         if let Dialog::Ssh(f) = &mut self.dialog {
             if let Some(h) = saved_host {
-                f.proxy = proxy_index(&h.proxy);
-                let ptext = proxy_text(&h.proxy);
-                f.proxy_value
-                    .update(cx, |s, cx| s.set_value(ptext, window, cx));
+                fill_form_proxy(f, &h.proxy, window, cx);
                 if !h.identity_file.is_empty() {
                     f.auth = 2;
                     f.key_path
@@ -7606,7 +7915,7 @@ impl AppView {
         let host_focus = f.host.read(cx).presentation().focus_handle().clone();
         let show_servers = host_focus.is_focused(window);
         let err = f.err.clone().map(|e| i18n::td(&e));
-        let (host_e, port_e, user_e, pass_e, path_e, key_e, phrase_e, proxy_e) = (
+        let (host_e, port_e, user_e, pass_e, path_e, key_e, phrase_e) = (
             f.host.clone(),
             f.port.clone(),
             f.user.clone(),
@@ -7614,8 +7923,9 @@ impl AppView {
             f.path.clone(),
             f.key_path.clone(),
             f.passphrase.clone(),
-            f.proxy_value.clone(),
         );
+        let proxy_cmd = f.proxy_cmd.clone();
+        let jump_hosts = f.jump_hosts.clone();
         let servers: Vec<(usize, String)> = if show_servers {
             self.saved_ssh_servers()
                 .into_iter()
@@ -7764,17 +8074,6 @@ impl AppView {
                     .into_any_element(),
             );
         }
-        // 键盘交互:连接时实时询问,不保存
-        if auth == 1 {
-            rows.push(
-                div()
-                    .px(px(2.0))
-                    .text_size(px(theme::scaled(12.0)))
-                    .text_color(theme::hex(pal.text3))
-                    .child(i18n::t("ssh.auth.keyboard_hint"))
-                    .into_any_element(),
-            );
-        }
         // 私钥文件 + 口令
         if auth == 2 {
             rows.push(
@@ -7803,8 +8102,8 @@ impl AppView {
                     .into_any_element(),
             );
         }
-        // Agent / 自动:无需输入,给出一条说明
-        if auth == 3 || auth == 4 {
+        // 键盘交互 / Agent / 自动:无需输入,说明与控件同列对齐
+        if auth == 1 || auth == 3 || auth == 4 {
             rows.push(
                 div()
                     .flex()
@@ -7815,7 +8114,9 @@ impl AppView {
                         div()
                             .text_size(px(theme::scaled(11.5)))
                             .text_color(theme::hex(pal.text3))
-                            .child(if auth == 4 {
+                            .child(if auth == 1 {
+                                i18n::t("ssh.auth.keyboard_hint")
+                            } else if auth == 4 {
                                 i18n::t("ssh.auth.auto_hint")
                             } else {
                                 i18n::t("ssh.auth.agent_hint")
@@ -7824,7 +8125,7 @@ impl AppView {
                     .into_any_element(),
             );
         }
-        // 连接代理:直连 / 跳板机 / 代理命令(选中后同一行填地址/命令)
+        // 连接代理:直连 / 跳板机 / 代理命令
         rows.push(
             div()
                 .flex()
@@ -7843,57 +8144,119 @@ impl AppView {
                     pal,
                     |v, i| v.ssh_set_proxy(i),
                 ))
-                .child(if proxy == 0 {
-                    div().flex_1().into_any_element()
-                } else {
-                    div()
-                        .flex_1()
-                        .child(Input::new(&proxy_e).small())
-                        .into_any_element()
-                })
                 .into_any_element(),
         );
-        if proxy != 0 {
+        if proxy == 1 {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pl(px(96.0))
+                    .child(
+                        host_btn(
+                            SharedString::from("jump-add"),
+                            i18n::t("ssh.proxy.add"),
+                            false,
+                            pal,
+                        )
+                        .on_click(cx.listener(|v, _e, w, cx| v.ssh_jump_add(w, cx))),
+                    )
+                    .into_any_element(),
+            );
+            if jump_hosts.is_empty() {
+                rows.push(
+                    div()
+                        .pl(px(96.0))
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::t("ssh.proxy.jump_empty"))
+                        .into_any_element(),
+                );
+            }
+            for (i, h) in jump_hosts.iter().enumerate() {
+                let addr = h.addr();
+                let auth = auth_label(&h.auth);
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pl(px(96.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(theme::scaled(12.0)))
+                                .child(format!("{addr}  ·  {auth}")),
+                        )
+                        .child(
+                            host_btn(
+                                SharedString::from(format!("jump-edit-{i}")),
+                                i18n::t("common.edit"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |v, _e, w, cx| v.ssh_jump_edit(i, w, cx))),
+                        )
+                        .child(
+                            host_btn(
+                                SharedString::from(format!("jump-del-{i}")),
+                                i18n::t("common.delete"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |v, _e, _w, _cx| v.ssh_jump_del(i))),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if proxy == 2 {
+            rows.push(
+                div()
+                    .pl(px(96.0))
+                    .pr(px(4.0))
+                    .child(Textarea::new(&proxy_cmd).small().w_full())
+                    .into_any_element(),
+            );
             rows.push(
                 div()
                     .pl(px(96.0))
                     .text_size(px(theme::scaled(11.0)))
                     .text_color(theme::hex(pal.text3))
-                    .child(if proxy == 1 {
-                        i18n::t("ssh.proxy.jump_hint")
-                    } else {
-                        i18n::t("ssh.proxy.command_hint")
-                    })
+                    .child(i18n::t("ssh.proxy.command_hint"))
                     .into_any_element(),
             );
         }
-        // 记住连接
-        rows.push(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().w(px(88.0)).flex_shrink_0())
-                .child(
-                    switch_el("ssh-remember", remember, pal)
-                        .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_toggle_remember())),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::scaled(12.0)))
-                        .text_color(if secrets::available() {
-                            theme::hex(pal.text2)
-                        } else {
-                            theme::hex(pal.warning)
-                        })
-                        .child(if secrets::available() {
-                            i18n::t("ssh.remember.keychain")
-                        } else {
-                            i18n::t("ssh.remember.memory")
-                        }),
-                )
-                .into_any_element(),
-        );
+        // 记住连接(键盘交互的应答不落盘,没有可记住的内容)
+        if auth != 1 {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(88.0)).flex_shrink_0())
+                    .child(
+                        switch_el("ssh-remember", remember, pal)
+                            .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_toggle_remember())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(if secrets::available() {
+                                theme::hex(pal.text2)
+                            } else {
+                                theme::hex(pal.warning)
+                            })
+                            .child(if secrets::available() {
+                                i18n::t("ssh.remember.keychain")
+                            } else {
+                                i18n::t("ssh.remember.memory")
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
         rows.push(
             div()
                 .flex()
@@ -8619,6 +8982,226 @@ impl AppView {
             None
         };
         let _ = f.responder.send(answers);
+    }
+
+    /// 跳板机编辑弹层(叠加在 SSH 表单之上)
+    fn render_jump_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Dialog::Ssh(f) = &self.dialog else {
+            return None;
+        };
+        let j = f.jump_form.as_ref()?;
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let ui_font = self.ui_font(cx);
+        let auth = j.auth;
+        let remember = j.remember;
+        let err = j.err.clone();
+        let servers = j.servers.clone();
+        let (host_e, port_e, user_e, pass_e, key_e, phrase_e) = (
+            j.host.clone(),
+            j.port.clone(),
+            j.user.clone(),
+            j.password.clone(),
+            j.key_path.clone(),
+            j.passphrase.clone(),
+        );
+        let label = |text: &'static str| {
+            div()
+                .w(px(88.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(theme::scaled(12.0)))
+                .text_color(theme::hex(pal.text2))
+                .child(text)
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .py(px(14.0))
+            .max_w(px(560.0));
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(label(i18n::t("source.server")))
+                .child(div().flex_1().child(Input::new(&host_e).small()))
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .text_right()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(pal.text2))
+                        .child(i18n::t("ssh.port")),
+                )
+                .child(div().w(px(90.0)).child(Input::new(&port_e).small())),
+        );
+        if !servers.is_empty() {
+            let mut picks = div().flex().flex_wrap().gap(px(4.0)).pl(px(96.0));
+            for (i, (h, p, u)) in servers.iter().take(6).enumerate() {
+                picks = picks.child(
+                    div()
+                        .id(SharedString::from(format!("jump-srv-{i}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(theme::hex(pal.border))
+                        .text_size(px(theme::scaled(11.0)))
+                        .child(format!("{u}@{h}:{p}"))
+                        .on_click(cx.listener(move |v, _e, w, cx| v.ssh_jump_pick(i, w, cx))),
+                );
+            }
+            body = body.child(picks);
+        }
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(label(i18n::t("ssh.username")))
+                .child(div().flex_1().child(Input::new(&user_e).small())),
+        );
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(label(i18n::t("http.auth")))
+                .child(segmented(
+                    cx,
+                    "jump-auth",
+                    &[
+                        i18n::t("ssh.auth.password"),
+                        i18n::t("ssh.auth.keyboard"),
+                        i18n::t("ssh.auth.key"),
+                        "Agent",
+                        i18n::t("ssh.auth.auto"),
+                    ],
+                    auth,
+                    pal,
+                    |v, i| v.ssh_jump_set_auth(i),
+                )),
+        );
+        if auth == 0 {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(label(i18n::t("ssh.password")))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&pass_e)
+                                .small()
+                                .content_type(InputContentType::Password)
+                                .mask_toggle(),
+                        ),
+                    ),
+            );
+        }
+        if auth == 2 {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(label(i18n::t("ssh.key.path")))
+                    .child(div().flex_1().child(Input::new(&key_e).small())),
+            );
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(label(i18n::t("ssh.key.passphrase")))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&phrase_e)
+                                .small()
+                                .content_type(InputContentType::Password)
+                                .mask_toggle(),
+                        ),
+                    ),
+            );
+        }
+        if auth == 1 || auth == 3 || auth == 4 {
+            let hint = if auth == 1 {
+                i18n::t("ssh.auth.keyboard_hint")
+            } else if auth == 4 {
+                i18n::t("ssh.auth.auto_hint")
+            } else {
+                i18n::t("ssh.auth.agent_hint")
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(88.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(hint),
+                    ),
+            );
+        }
+        if auth != 1 {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(88.0)).flex_shrink_0())
+                    .child(
+                        switch_el("jump-remember", remember, pal)
+                            .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_jump_toggle_remember())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(theme::hex(pal.text2))
+                            .child(i18n::t("ssh.remember.keychain")),
+                    ),
+            );
+        }
+        if let Some(e) = err {
+            body = body.child(
+                div()
+                    .pl(px(96.0))
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.error))
+                    .child(e),
+            );
+        }
+        let header = dlg_header(
+            i18n::t("ssh.proxy.jump_title"),
+            pal,
+            cx.listener(|v, _e, _w, _cx| v.ssh_jump_cancel()),
+        );
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .child(
+                dlg_btn("jump-cancel", i18n::t("common.cancel"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, _cx| v.ssh_jump_cancel())),
+            )
+            .child(
+                dlg_btn("jump-save", i18n::t("common.save"), true, pal)
+                    .on_click(cx.listener(|v, _e, w, cx| v.ssh_jump_save(w, cx))),
+            );
+        Some(dlg_shell_w(
+            "dlg-jump", 580.0, header, body, footer, pal, ui_font,
+        ))
     }
 
     /// 回传主机密钥决定并关闭弹窗
@@ -15384,6 +15967,7 @@ impl AppView {
             .child(body)
             .children(self.render_dialog(window, cx))
             .children(self.render_auth_dialog(cx))
+            .children(self.render_jump_dialog(cx))
             .children(self.render_config_menu(cx))
             // 复制等操作的短提示:贴着鼠标位置上方出现
             .children(toast_el)

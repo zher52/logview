@@ -48,6 +48,49 @@ fn non_empty_opt(v: &Option<String>) -> Option<String> {
 }
 
 impl Secret {
+    /// 单个认证方式对应的可保存秘密
+    pub fn from_auth(auth: &SshAuth) -> Secret {
+        match auth {
+            SshAuth::Password(pw) => Secret {
+                password: non_empty(pw),
+                ..Secret::default()
+            },
+            SshAuth::KeyboardInteractive(_) => Secret::default(),
+            SshAuth::KeyText { passphrase, .. } | SshAuth::KeyFile { passphrase, .. } => Secret {
+                passphrase: non_empty_opt(passphrase),
+                ..Secret::default()
+            },
+            SshAuth::Agent | SshAuth::Auto => Secret::default(),
+        }
+    }
+
+    /// 把保存的秘密回填到单个认证方式
+    pub fn apply_auth(&self, auth: &mut SshAuth) -> bool {
+        match auth {
+            SshAuth::Password(pw) => match &self.password {
+                Some(v) if pw.is_empty() => {
+                    *pw = v.clone();
+                    true
+                }
+                _ => false,
+            },
+            SshAuth::KeyboardInteractive(_) => false,
+            SshAuth::KeyText { passphrase, .. } | SshAuth::KeyFile { passphrase, .. } => {
+                if passphrase.as_deref().is_some_and(|s| !s.is_empty()) {
+                    return false;
+                }
+                match &self.passphrase {
+                    Some(v) if !v.is_empty() => {
+                        *passphrase = Some(v.clone());
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            SshAuth::Agent | SshAuth::Auto => false,
+        }
+    }
+
     /// 从源参数中提取可写入钥匙串的秘密(私钥正文等无法保存的内容被忽略)
     pub fn from_params(p: &SourceParams) -> Secret {
         match p {

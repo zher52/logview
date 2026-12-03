@@ -118,7 +118,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - SSH 连接握手后比对 `~/.ssh/known_hosts`：**密钥不一致直接拒绝**；未知主机弹出指纹确认（TOFU），可选仅本次信任或写入 `known_hosts`。
 - 会话复用走 `session::acquire`：同一「用户@主机:端口 + 凭据摘要」只建一条连接，多标签共享；最后一句柄释放后保留 30 秒，由清扫线程断开。共享会话工作在非阻塞模式，SFTP 与命令通道遇 `EAGAIN` 重试；连接失效后下一次操作按需重连，代次（`next_generation`）递增以忽略旧通道的迟到错误。
 - 认证统一走 `session::authenticate`：密码被拒时自动用同一口令重试 keyboard-interactive；`SshAuth::Auto` 依次尝试 ssh-agent 与 `~/.ssh/id_*`（跳板机默认用它）。键盘交互（`SshAuth::KeyboardInteractive("")`）不保存口令：连接时经 `ConnAsk::auth` 回调把 `AuthPromptInfo` 送到 UI，逐项输入后回传，仅本次会话内存缓存供复连；不要写入钥匙串。需要新增认证方式时同时更新 `sanitized()`/`has_secret()`/`scrub_auth()` 与钥匙串映射（`Secret`）。
-- 连接代理由 `SshProxy` 描述：`Jump{spec}` 按 `[user@]host[:port]` 逐级握手后经 `direct-tcpip` 转发，`Command{command}` 在本地执行并以 stdin/stdout 作传输；两者都通过本地回环 TCP 对把「非 socket」传输接给 libssh2，跳板机泵线程单线程非阻塞轮询，避免并发使用同一会话。代理配置参与会话复用键，改动后旧连接不会被误复用。
+- 连接代理由 `SshProxy` 描述：`Jump{spec,hosts}` 优先用结构化列表逐跳握手，旧数据回退到 `spec` 的 `[user@]host[:port]` 文本；`Command{command}` 在本地执行并以 stdin/stdout 作传输；两者都通过本地回环 TCP 对把「非 socket」传输接给 libssh2，跳板机泵线程单线程非阻塞轮询，避免并发使用同一会话。每跳可单独配置认证方式与「记住」，凭据只进系统钥匙串（`Secret::from_auth`），连接时按需取回。代理命令框用 `code_input::shell_decorations` 做轻量 shell 着色（命令名 / 选项 / 变量 / 引号 / 注释 / 重定向），只负责颜色，不改编辑行为。代理配置参与会话复用键，改动后旧连接不会被误复用。
 
 ### 7. UI 与主题
 

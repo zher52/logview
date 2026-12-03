@@ -191,8 +191,14 @@
 "ssh.proxy.placeholder" = "user@bastion:22 or ssh -W %h:%p bastion"
 "ssh.proxy.jump_hint" = "Chain hops with commas: user@host:port,user2@host2; the target username is used when omitted"
 "ssh.proxy.command_hint" = "Runs locally with stdin/stdout as the SSH transport; %h / %p / %r expand to the target host, port and user"
+"ssh.proxy.add" = "Add jump host"
+"ssh.proxy.jump_empty" = "No jump hosts; connections go through the list in order"
+"ssh.proxy.jump_title" = "Jump host settings"
+"ssh.proxy.jump_host_placeholder" = "Jump host name or IP"
+"ssh.proxy.command_placeholder" = "ssh -W %h:%p bastion"
 "ssh.proxy.settings_placeholder" = "Empty = direct; user@host[:port] = jump host; command:… = proxy command"
 "validation.ssh_key_required" = "Select a key file"
+"validation.ssh_jump_host_required" = "Enter a jump host"
 
 # ---- command ----
 "command.example" = "e.g. adb logcat -v threadtime"

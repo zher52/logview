@@ -191,8 +191,14 @@
 "ssh.proxy.placeholder" = "user@bastion:22 或 ssh -W %h:%p bastion"
 "ssh.proxy.jump_hint" = "跳板机地址可串联多级:user@host:port,user2@host2;未写用户名时沿用目标用户名"
 "ssh.proxy.command_hint" = "在本机执行,stdin/stdout 作为 SSH 传输;%h / %p / %r 会替换为目标主机、端口、用户名"
+"ssh.proxy.add" = "添加跳板机"
+"ssh.proxy.jump_empty" = "未配置跳板机,按列表顺序逐跳连接"
+"ssh.proxy.jump_title" = "跳板机设置"
+"ssh.proxy.jump_host_placeholder" = "跳板机主机名或 IP"
+"ssh.proxy.command_placeholder" = "ssh -W %h:%p bastion"
 "ssh.proxy.settings_placeholder" = "空 = 直连;user@host[:port] = 跳板机;command:… = 代理命令"
 "validation.ssh_key_required" = "请选择私钥文件"
+"validation.ssh_jump_host_required" = "请填写跳板机主机"
 
 # ---- command ----
 "command.example" = "例如 adb logcat -v threadtime"

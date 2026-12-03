@@ -41,8 +41,56 @@ pub enum SshAuth {
     Auto,
 }
 
+/// 跳板机列表项:每跳独立的主机、端口、用户名与认证方式
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct JumpHost {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default = "default_jump_auth")]
+    pub auth: SshAuth,
+    /// 勾选后该跳的凭据写入系统钥匙串
+    #[serde(default)]
+    pub remember: bool,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_jump_auth() -> SshAuth {
+    SshAuth::Auto
+}
+
+// 调试输出不包含凭据
+impl std::fmt::Debug for JumpHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JumpHost")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("remember", &self.remember)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JumpHost {
+    /// 列表/摘要里的地址形式
+    pub fn addr(&self) -> String {
+        let user = if self.user.is_empty() { "" } else { &self.user };
+        if user.is_empty() {
+            format!("{}:{}", self.host, self.port)
+        } else {
+            format!("{user}@{}:{}", self.host, self.port)
+        }
+    }
+}
+
 /// SSH 连接代理:直连 / 跳板机 / 代理命令
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SshProxy {
     /// 直连目标主机
@@ -54,10 +102,12 @@ pub enum SshProxy {
         #[serde(default)]
         command: String,
     },
-    /// 跳板机:OpenSSH ProxyJump 语法 `[user@]host[:port]`,可用逗号串联多级
+    /// 跳板机:结构化列表(每跳可单独认证);`spec` 兼容旧数据与设置页文本
     Jump {
         #[serde(default)]
         spec: String,
+        #[serde(default)]
+        hosts: Vec<JumpHost>,
     },
 }
 
@@ -79,7 +129,27 @@ impl SshProxy {
         } else {
             Self::Jump {
                 spec: t.to_string(),
+                hosts: Vec::new(),
             }
+        }
+    }
+
+    /// 结构化的跳板机列表;旧数据只有 `spec` 时按 ProxyJump 语法拆分
+    pub fn jump_list(&self) -> Vec<JumpHost> {
+        match self {
+            Self::Jump { spec, hosts } if !hosts.is_empty() => hosts.clone(),
+            Self::Jump { spec, .. } => crate::session::parse_jump_spec(spec)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| JumpHost {
+                    host: h.host,
+                    port: h.port,
+                    user: h.user.unwrap_or_default(),
+                    auth: SshAuth::Auto,
+                    remember: false,
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -88,7 +158,17 @@ impl SshProxy {
         match self {
             Self::None => String::new(),
             Self::Command { command } => format!("command:{command}"),
-            Self::Jump { spec } => spec.clone(),
+            Self::Jump { spec, hosts } => {
+                if hosts.is_empty() {
+                    spec.clone()
+                } else {
+                    hosts
+                        .iter()
+                        .map(JumpHost::addr)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            }
         }
     }
 }
@@ -146,6 +226,20 @@ impl ExecTarget {
         match self {
             Self::Local => None,
             Self::Ssh { auth, .. } => Some(auth),
+        }
+    }
+
+    pub fn proxy_mut(&mut self) -> Option<&mut SshProxy> {
+        match self {
+            Self::Local => None,
+            Self::Ssh { proxy, .. } => Some(proxy),
+        }
+    }
+
+    pub fn proxy(&self) -> Option<&SshProxy> {
+        match self {
+            Self::Local => None,
+            Self::Ssh { proxy, .. } => Some(proxy),
         }
     }
 }
@@ -319,7 +413,10 @@ impl SourceParams {
     pub fn sanitized(&self) -> Self {
         let mut c = self.clone();
         match &mut c {
-            Self::Ssh { auth, .. } => scrub_auth(auth),
+            Self::Ssh { auth, proxy, .. } => {
+                scrub_auth(auth);
+                scrub_proxy(proxy);
+            }
             Self::Http {
                 password,
                 token,
@@ -334,6 +431,9 @@ impl SourceParams {
                 if let Some(auth) = target.auth_mut() {
                     scrub_auth(auth);
                 }
+                if let Some(proxy) = target.proxy_mut() {
+                    scrub_proxy(proxy);
+                }
             }
             Self::Local { .. } => {}
         }
@@ -343,7 +443,7 @@ impl SourceParams {
     /// 是否含有真实凭据材料(用于判断是否需要写入钥匙串)
     pub fn has_secret(&self) -> bool {
         match self {
-            Self::Ssh { auth, .. } => auth_has_secret(auth),
+            Self::Ssh { auth, proxy, .. } => auth_has_secret(auth) || proxy_has_secret(proxy),
             Self::Http {
                 password,
                 token,
@@ -354,7 +454,10 @@ impl SourceParams {
                     || token.as_ref().is_some_and(|t| !t.is_empty())
                     || header_value.as_ref().is_some_and(|v| !v.is_empty())
             }
-            Self::Command { target, .. } => target.auth().is_some_and(auth_has_secret),
+            Self::Command { target, .. } => {
+                target.auth().is_some_and(auth_has_secret)
+                    || target.proxy().is_some_and(proxy_has_secret)
+            }
             Self::Local { .. } => false,
         }
     }
@@ -1016,6 +1119,23 @@ fn auth_has_secret(auth: &SshAuth) -> bool {
     }
 }
 
+fn proxy_has_secret(proxy: &SshProxy) -> bool {
+    match proxy {
+        SshProxy::Jump { hosts, .. } => {
+            hosts.iter().any(|h| h.remember && auth_has_secret(&h.auth))
+        }
+        _ => false,
+    }
+}
+
+fn scrub_proxy(proxy: &mut SshProxy) {
+    if let SshProxy::Jump { hosts, .. } = proxy {
+        for h in hosts {
+            scrub_auth(&mut h.auth);
+        }
+    }
+}
+
 fn scrub_auth(auth: &mut SshAuth) {
     match auth {
         SshAuth::Password(p) | SshAuth::KeyboardInteractive(p) => *p = String::new(),
@@ -1207,6 +1327,7 @@ mod tests {
             auth: SshAuth::KeyboardInteractive("otp-123".into()),
             proxy: SshProxy::Jump {
                 spec: "bastion".into(),
+                hosts: Vec::new(),
             },
             path: "/a.log".into(),
         };
@@ -1220,7 +1341,8 @@ mod tests {
                 assert_eq!(
                     proxy,
                     SshProxy::Jump {
-                        spec: "bastion".into()
+                        spec: "bastion".into(),
+                        hosts: Vec::new(),
                     }
                 );
             }

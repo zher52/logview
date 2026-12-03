@@ -192,6 +192,7 @@ fn proxy_from_config(val: &str, jump: bool) -> SshProxy {
     if jump {
         SshProxy::Jump {
             spec: v.to_string(),
+            hosts: Vec::new(),
         }
     } else {
         SshProxy::Command {
@@ -347,7 +348,8 @@ Host direct
         assert_eq!(
             list[0].proxy,
             SshProxy::Jump {
-                spec: "ops@bastion:2222".into()
+                spec: "ops@bastion:2222".into(),
+                hosts: Vec::new()
             }
         );
         assert!(list[0].identity_file.ends_with(".ssh/id_ed25519"));
@@ -366,7 +368,8 @@ Host direct
         assert_eq!(
             SshProxy::parse_text("user@bastion:22"),
             SshProxy::Jump {
-                spec: "user@bastion:22".into()
+                spec: "user@bastion:22".into(),
+                hosts: Vec::new()
             }
         );
         assert_eq!(
@@ -383,6 +386,7 @@ Host direct
         );
         let jump = SshProxy::Jump {
             spec: "a@b:22".into(),
+            hosts: Vec::new(),
         };
         assert_eq!(SshProxy::parse_text(&jump.as_text()), jump);
     }
