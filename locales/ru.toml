@@ -291,6 +291,7 @@
 "status.polling" = "Опрос каждые {ms} мс"
 "status.reanalyzing" = "Повторный анализ уровней…"
 "status.no_follow" = "Источник не поддерживает автодополнение"
+"status.encoding_hint" = "Нажмите, чтобы сменить кодировку"
 
 # ---- toolbar ----
 "toolbar.load_all.confirm" = "Загрузить всё с начала (большие файлы могут занять время)"

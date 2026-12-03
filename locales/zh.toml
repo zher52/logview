@@ -291,6 +291,7 @@
 "status.polling" = "轮询 {ms}ms"
 "status.reanalyzing" = "重新分析级别中…"
 "status.no_follow" = "该源不支持自动跟随"
+"status.encoding_hint" = "点击切换编码"
 
 # ---- toolbar ----
 "toolbar.load_all.confirm" = "从头加载全部(大文件可能耗时较久)"

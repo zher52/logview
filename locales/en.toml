@@ -291,6 +291,7 @@
 "status.polling" = "Polling every {ms} ms"
 "status.reanalyzing" = "Re-analyzing levels…"
 "status.no_follow" = "This source does not support auto-follow"
+"status.encoding_hint" = "Click to switch encoding"
 
 # ---- toolbar ----
 "toolbar.load_all.confirm" = "Load all from the start (may take a while for large files)"

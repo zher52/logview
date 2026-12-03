@@ -428,7 +428,9 @@ fn worker(
                 }
                 continue;
             }
-            Err(_) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            // UI 已释放(关窗口/退出):接收端没了就不再继续轮询来源
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         }
 
         if paused {
@@ -1257,6 +1259,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(detected.as_deref(), Some("GB18030"), "应识别编码");
         assert!(text.contains("第一行中文日志"), "应解码中文: {text:?}");
+    }
+
+    #[test]
+    fn file_worker_exits_after_ui_dropped() {
+        // 关窗/退出时 UI 先释放接收端:worker 必须在 channel 断开后退出,不能继续轮询来源
+        let dir = temp_dir("exit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        std::fs::write(&path, b"one\n").unwrap();
+        let params = crate::source::SourceParams::Local {
+            path: path.display().to_string(),
+        };
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (msg_tx, msg_rx) = crossbeam_channel::unbounded();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            worker(params, None, 50, 1 << 20, 1 << 20, None, cmd_rx, msg_tx);
+            let _ = done_tx.send(());
+        });
+        // 模拟窗口关闭:命令、消息两端都已释放
+        drop(cmd_tx);
+        drop(msg_rx);
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "UI 释放后 worker 仍未退出"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

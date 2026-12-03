@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- macOS 关闭主窗口后进程不退出：gpui 在 macOS 默认「关最后一个窗口不退应用」，而菜单栏又被本应用整体替换、退出项没有 ⌘Q 绑定，窗口关掉后只能从菜单退出。现在关闭最后一个窗口即退出，主菜单补上 ⌘Q（其他平台 Ctrl+Q），并为 `Tab` 增加 Drop 兜底发送 `Stop`、文件 worker 在 UI 通道断开时立即结束轮询，避免残留 worker 继续读取来源；聚合到时间线的 worker 由成员共享，Drop 时不会误停。
 - Windows：主窗口左右两侧与下边框补齐缩放命中带。自绘标题栏下 gpui-pre-windows 只为上边生成了约 8px 的 `WM_NCHITTEST` 缩放区，左右边只剩系统默认的 1px 边缘，表现为「只能调高度、不能调宽度」；现在按 DPI 为左/右/下三边补上 `HTLEFT`/`HTRIGHT`/`HTBOTTOM` 等命中，上边与上角仍走 GPUI 原有逻辑（`src/win_resize.rs`）。
 
 ## [0.7.6] - 2026-12-02
