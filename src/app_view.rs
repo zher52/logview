@@ -14805,6 +14805,15 @@ impl AppView {
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
             // 代码块着色用的配色跟随当前主题
             crate::code::set_highlight_palette(crate::code::CodePalette::from_theme(pal));
+            // 自愈:组件层主题同步(Theme::sync_base → install_text_view_defaults)会
+            // 重装全局 TextViewDefaults 并把代码块高亮器清成 None(其安装被
+            // tree-sitter/syntect feature 门控,本项目未启用)。检测缺失即补装。
+            if !cx
+                .try_global::<gpui_kit::base::TextViewDefaults>()
+                .is_some_and(|d| d.has_code_block_highlighter())
+            {
+                crate::code::install_code_block_highlighter(cx);
+            }
             Some(
                 div()
                     .flex_1()

@@ -576,24 +576,32 @@ pub fn set_highlight_palette(palette: CodePalette) {
     }
 }
 
+/// 围栏代码块着色入口:按语言标签解析 + 当前主题配色产出样式区间
+///
+/// 供 Text View 实例级(`with_code_block_highlighter`)注入使用。
+pub fn highlight_code_block(cb: &CodeBlock) -> Vec<(Range<usize>, HighlightStyle)> {
+    let Some(lang) = cb.lang().as_deref().and_then(lang_for_tag) else {
+        return Vec::new();
+    };
+    let palette = hl_palette()
+        .read()
+        .map(|p| *p)
+        .unwrap_or_else(|e| *e.into_inner());
+    highlight_text(lang, &cb.code(), palette)
+}
+
 /// 安装全局 Text View 默认项:围栏代码块按语言着色
 ///
-/// base 只提供全局注入点(`TextViewDefaults`),组件层不再单独挂 highlighter。
+/// 注意:组件层的 `Theme::sync_base` 会在每次主题推送时重装全局
+/// `TextViewDefaults`(且其代码块高亮器被 tree-sitter/syntect feature 门控,
+/// 本项目未启用,重装后即为 None)。全局安装只作首帧兜底,
+/// 真正的保障是预览标签用 `TextView::with_code_block_highlighter` 实例级注入。
 pub fn install_code_block_highlighter(cx: &mut gpui_kit::App) {
     let _ = HL_PALETTE.set(std::sync::RwLock::new(CodePalette::from_theme(
         crate::theme::palette(false),
     )));
     gpui_kit::base::TextViewDefaults::new()
-        .with_code_block_highlighter(|cb: &CodeBlock| {
-            let Some(lang) = cb.lang().as_deref().and_then(lang_for_tag) else {
-                return Vec::new();
-            };
-            let palette = hl_palette()
-                .read()
-                .map(|p| *p)
-                .unwrap_or_else(|e| *e.into_inner());
-            highlight_text(lang, &cb.code(), palette)
-        })
+        .with_code_block_highlighter(highlight_code_block)
         .install(cx);
 }
 
@@ -999,6 +1007,24 @@ mod tests {
             ps1.row(0)
         );
         assert!(!ps1.row(1).is_empty(), "PowerShell 函数应有任意着色");
+    }
+
+    /// Markdown 预览围栏着色入口:代码块对象 + 语言标签 → 非空样式区间
+    #[test]
+    fn code_block_highlighter_colors_fenced_sql() {
+        let cb = CodeBlock::from_code("SELECT 1; -- 备注", Some("sql"));
+        let spans = highlight_code_block(&cb);
+        assert!(!spans.is_empty(), "围栏代码块应着色");
+        assert!(spans.iter().all(|(_, st)| st.color.is_some()));
+    }
+
+    /// 未知语言的围栏返回空区间(按纯文本),不 panic
+    #[test]
+    fn code_block_highlighter_ignores_unknown_language() {
+        let cb = CodeBlock::from_code("plain text", Some("no-such-lang"));
+        assert!(highlight_code_block(&cb).is_empty());
+        let cb = CodeBlock::from_code("plain text", Option::<&str>::None);
+        assert!(highlight_code_block(&cb).is_empty());
     }
 
     /// syntect 升级的核心收益:块注释跨行延续(旧逐行实现做不到)
