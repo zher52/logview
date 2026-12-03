@@ -30,7 +30,7 @@ mod timestamps;
 mod win_resize;
 
 use app_view::AppView;
-use gpui_kit::{px, size, AppContext as _, WindowOptions};
+use gpui_kit::{px, size, AppContext as _, WindowBounds, WindowOptions};
 
 /// 全局分配器:突发分配后更快把空闲页还给系统(见 Cargo.toml 依赖说明)
 #[global_allocator]
@@ -44,6 +44,21 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     Some(std::sync::Arc::new(
         image::load_from_memory(png).ok()?.to_rgba8(),
     ))
+}
+
+/// 初始窗口尺寸(逻辑像素):沿用 gpui 的默认 1536×864,不随需求改动
+const DEFAULT_WINDOW_WIDTH: f32 = 1536.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 864.0;
+/// 初始窗口宽/高最多占当前显示器宽/高的比例
+const MAX_INITIAL_SCREEN_RATIO: f32 = 0.75;
+
+/// 计算初始窗口尺寸:保持默认 1536×864,但不超过屏幕宽/高的 75%。
+/// 小屏(如 1280×720)上按比例收缩,避免窗口超出屏幕。
+fn initial_window_size(screen: (f32, f32)) -> (f32, f32) {
+    (
+        DEFAULT_WINDOW_WIDTH.min(screen.0 * MAX_INITIAL_SCREEN_RATIO),
+        DEFAULT_WINDOW_HEIGHT.min(screen.1 * MAX_INITIAL_SCREEN_RATIO),
+    )
 }
 
 /// 应用展示名(Bundle / 菜单栏 / 窗口标题 / 任务栏一致使用)
@@ -77,7 +92,20 @@ fn main() {
             // 窗口标题(任务栏 / Mission Control / 窗口菜单):不设置时为空
             let mut titlebar = gpui_kit::component::TitleBar::title_bar_options();
             titlebar.title = Some(crate::i18n::t("app.name").into());
+            // 初始窗口:默认尺寸,但不超过主显示器宽/高的 75%,居中打开
+            let display = cx.primary_display();
+            let screen = display
+                .as_ref()
+                .map(|display| {
+                    let bounds = display.bounds().size;
+                    (f32::from(bounds.width), f32::from(bounds.height))
+                })
+                .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+            let (width, height) = initial_window_size(screen);
             let options = WindowOptions {
+                // 仅限制打开时的初始尺寸;最小尺寸与缩放行为保持不变
+                window_bounds: display
+                    .map(|_| WindowBounds::centered(None, size(px(width), px(height)), cx)),
                 window_min_size: Some(size(px(960.0), px(600.0))),
                 titlebar: Some(titlebar),
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -106,4 +134,27 @@ fn main() {
             #[cfg(feature = "devtools")]
             gpui_devtools::init(cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_default_on_large_screen() {
+        assert_eq!(initial_window_size((2560.0, 1440.0)), (1536.0, 864.0));
+    }
+
+    #[test]
+    fn caps_to_75_percent_on_small_screen() {
+        assert_eq!(initial_window_size((1280.0, 720.0)), (960.0, 540.0));
+    }
+
+    #[test]
+    fn caps_width_and_height_independently() {
+        // 宽屏但矮屏:只压缩高度
+        assert_eq!(initial_window_size((5120.0, 800.0)), (1536.0, 600.0));
+        // 窄屏但高屏:只压缩宽度
+        assert_eq!(initial_window_size((1000.0, 2000.0)), (750.0, 864.0));
+    }
 }
