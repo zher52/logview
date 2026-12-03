@@ -13781,6 +13781,14 @@ impl AppView {
                     v.select_row(li as usize, e.modifiers.shift, e.modifiers.platform, w, cx);
                 }),
             );
+            // 右键也要有明确的行的目标:命中行不在选区时先选它;
+            // 已在多行选区内则保留选区,避免右键破坏用户刚做的选择
+            row = row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _e: &MouseDownEvent, w, cx| {
+                    v.select_row_for_context(li as usize, w, cx);
+                }),
+            );
             // 来源色标(仅时间线):同一来源的行用同一颜色,配合来源条辨认
             if show_src && line.level != SEP {
                 let idx = line.src as usize;
@@ -13941,7 +13949,11 @@ impl AppView {
             let menu_links = line_links;
             let menu_mono = mono.clone();
             let this = entity.clone();
-            let row = row.context_menu(move |menu, window, _cx| {
+            let this_copy = this.clone();
+            let row = row.context_menu(move |menu, window, cx| {
+                // 打开菜单时就冻结拖选文本:左键按下菜单项会先清空窗口级选区,
+                // 等 on_click 再读只能拿到空串。
+                let dragged = gpui_kit::base::TextSelection::selected_text(window, cx);
                 let mut menu = menu.min_w(px(230.0));
 
                 // 指针在链接上时精确命中;否则回退到本行的链接列表(最多 3 个)
@@ -14012,14 +14024,21 @@ impl AppView {
                     },
                 ))
                 .item(
-                    PopupMenuItem::new(i18n::t("links.copy_selection")).on_click(
-                        |_, window, cx| {
-                            let sel = gpui_kit::base::TextSelection::selected_text(window, cx);
-                            if !sel.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                    PopupMenuItem::new(i18n::t("links.copy_selection")).on_click({
+                        // 外层菜单 builder 是 Fn,实体句柄要按次克隆后再 move 进点击回调
+                        let this_copy = this_copy.clone();
+                        move |_, _, cx| {
+                            // 优先复制右键时已经拖选的文本;没有拖选时复制行选区
+                            let text = if dragged.is_empty() {
+                                this_copy.read(cx).selected_text().unwrap_or_default()
+                            } else {
+                                dragged.clone()
+                            };
+                            if !text.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
-                        },
-                    ),
+                        }
+                    }),
                 )
                 .separator()
                 .item(
@@ -14490,24 +14509,30 @@ impl AppView {
         cx.notify();
     }
 
-    /// 复制选中行的文本(⌘C);未选中时不动作
-    fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = self.tabs.get(self.active) else {
+    /// 当前活动标签选中行的文本;无选区时返回 None
+    fn selected_text(&self) -> Option<String> {
+        self.tabs.get(self.active).and_then(Tab::selected_text)
+    }
+
+    /// 右键命中的行若不在当前选区内,先把它设为单行选区;
+    /// 已在选区内则保留现有多行选择,避免右键破坏用户的选区
+    fn select_row_for_context(&mut self, li: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.active_tab_mut() else {
             return;
         };
-        let Some((a, b)) = t.sel_range() else { return };
-        let text = t
-            .store
-            .lines
-            .get(a..=b)
-            .map(|rows| {
-                rows.iter()
-                    .map(|l| l.text.as_ref())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        if !text.is_empty() {
+        if t.sel_range().is_some_and(|(a, b)| li >= a && li <= b) {
+            return;
+        }
+        t.sel_anchor = Some(li);
+        t.sel_focus = Some(li);
+        let h = self.focus_handle.clone();
+        window.focus(&h, cx);
+        cx.notify();
+    }
+
+    /// 复制选中行的文本(⌘C);未选中时不动作
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -16257,6 +16282,18 @@ impl Tab {
         Some(if a <= b { (a, b) } else { (b, a) })
     }
 
+    /// 选中行范围(闭区间)拼接文本;无选区、越界或全空时返回 None
+    fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.sel_range()?;
+        let rows = self.store.lines.get(a..=b)?;
+        let text = rows
+            .iter()
+            .map(|l| l.text.as_ref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
     /// 检索是否处于激活状态(有查询词且编译成功)
     fn query_active(&self) -> bool {
         !self.query.is_empty() && self.matcher.is_some()
@@ -17852,6 +17889,27 @@ mod tests {
             std::sync::Arc::ptr_eq(&a.engine, &b.engine),
             "级别引擎应共享"
         );
+    }
+
+    #[test]
+    fn selected_rows_text_joins_rows_and_handles_bounds() {
+        // 右键/⌘C 复制共用同一段选区拼接:闭区间、支持反向拖选、越界不 panic
+        let s = crate::store::Settings::default();
+        let mut shared = super::SharedEngines::new(&s);
+        let mut tab = super::Tab::blank(&s, 0, &mut shared);
+        let engine = tab.engine.clone();
+        tab.store
+            .push_bytes(b"one\ntwo\nthree\n", &engine, None, None, 0);
+        assert_eq!(tab.selected_text(), None);
+        tab.sel_anchor = Some(0);
+        tab.sel_focus = Some(1);
+        assert_eq!(tab.selected_text().as_deref(), Some("one\ntwo"));
+        tab.sel_anchor = Some(1);
+        tab.sel_focus = Some(0);
+        assert_eq!(tab.selected_text().as_deref(), Some("one\ntwo"));
+        tab.sel_anchor = Some(2);
+        tab.sel_focus = Some(9);
+        assert_eq!(tab.selected_text(), None);
     }
 
     #[test]
