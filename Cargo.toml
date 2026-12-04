@@ -49,7 +49,7 @@ syntect = { version = "5.3", default-features = false, features = ["parsing", "d
 two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 # 字符编码:Mozilla 的编码实现(Firefox 同款)与配套探测器,worker 流式解码为 UTF-8
 encoding_rs = "0.8"
-chardetng = "0.1"
+chardetng = "1.0"
 
 # ssh2 → libssh2 在 macOS 上默认链接系统/Homebrew 的 OpenSSL,产物会依赖
 # /usr/local/opt/openssl@X 这类绝对路径(用户机器上没有就打不开);跨架构构建也找不到对应
