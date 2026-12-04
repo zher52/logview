@@ -52,6 +52,29 @@ pub struct ResolveSpec {
     pub argv: Vec<String>,
 }
 
+/// 字典映射命令:执行 `argv`,stdout 每行「键 值」(空白分隔)构建查表;
+/// `key` 是扩展列配置 id,该列提取值经字典映射后展示(如 pid→包名)。
+/// 与 resolve 一样每次打开/重连都重新求值。
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct MapSpec {
+    pub key: String,
+    pub argv: Vec<String>,
+}
+
+/// 解析映射命令输出:每行取前两个 token 作 (键, 值);格式不足的行跳过
+pub fn parse_map_output(out: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for line in out.lines() {
+        let mut toks = line.split_whitespace();
+        if let (Some(k), Some(v)) = (toks.next(), toks.next()) {
+            if !k.is_empty() && !v.is_empty() {
+                pairs.push((k.to_string(), v.to_string()));
+            }
+        }
+    }
+    pairs
+}
+
 /// 一条命令预设
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct CommandPreset {
@@ -70,6 +93,12 @@ pub struct CommandPreset {
     /// 打开前需要先执行的取值命令(仅本机)
     #[serde(default)]
     pub resolve: Vec<ResolveSpec>,
+    /// 打开后自动启用的扩展列配置 id
+    #[serde(default)]
+    pub column_config_ids: Vec<String>,
+    /// 字典映射命令:列 id → argv,输出「键 值」行(仅本机)
+    #[serde(default)]
+    pub map_specs: Vec<MapSpec>,
     /// 打开后自动启用的级别配置 id(如 Android logcat 格式)
     #[serde(default)]
     pub level_config_id: Option<String>,
@@ -95,6 +124,8 @@ fn yes() -> bool {
 pub struct CommandPlan {
     pub argv: Vec<String>,
     pub resolve: Vec<ResolveSpec>,
+    /// 字典映射命令(已按字段展开;每次打开/重连由 worker 执行并上报)
+    pub maps: Vec<MapSpec>,
     /// 自定义命令的原文(SSH 时不加引号,允许管道/重定向)
     pub raw: bool,
 }
@@ -125,6 +156,8 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             optional: true,
             suggest: None,
         }],
+        column_config_ids: Vec::new(),
+        map_specs: Vec::new(),
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
         builtin: true,
@@ -191,6 +224,8 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             ],
         }],
         level_config_id: Some("builtin-android-logcat".into()),
+        column_config_ids: Vec::new(),
+        map_specs: Vec::new(),
         builtin: true,
         favorite: false,
         disabled: false,
@@ -231,6 +266,8 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         ],
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
+        column_config_ids: Vec::new(),
+        map_specs: Vec::new(),
         builtin: true,
         favorite: false,
         disabled: false,
@@ -254,6 +291,8 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         }],
         resolve: Vec::new(),
         level_config_id: None,
+        column_config_ids: Vec::new(),
+        map_specs: Vec::new(),
         builtin: true,
         favorite: false,
         disabled: false,
@@ -284,6 +323,8 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         }],
         resolve: Vec::new(),
         level_config_id: None,
+        column_config_ids: Vec::new(),
+        map_specs: Vec::new(),
         builtin: true,
         favorite: false,
         disabled: false,
@@ -312,6 +353,8 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         }],
         resolve: Vec::new(),
         level_config_id: None,
+        column_config_ids: Vec::new(),
+        map_specs: Vec::new(),
         builtin: true,
         favorite: false,
         disabled: false,
@@ -340,6 +383,8 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         }],
         resolve: Vec::new(),
         level_config_id: None,
+        column_config_ids: Vec::new(),
+        map_specs: Vec::new(),
         builtin: true,
         favorite: false,
         disabled: false,
@@ -423,9 +468,18 @@ pub fn plan(
             argv: expand_argv(&r.argv, values),
         })
         .collect();
+    let maps = preset
+        .map_specs
+        .iter()
+        .map(|m| MapSpec {
+            key: m.key.clone(),
+            argv: expand_argv(&m.argv, values),
+        })
+        .collect();
     Ok(CommandPlan {
         argv,
         resolve,
+        maps,
         raw: false,
     })
 }
@@ -786,6 +840,8 @@ mod tests {
             fields: Vec::new(),
             resolve: Vec::new(),
             level_config_id: None,
+            column_config_ids: Vec::new(),
+            map_specs: Vec::new(),
             builtin: false,
             favorite: false,
             disabled: false,
@@ -814,6 +870,8 @@ mod tests {
                 fields: Vec::new(),
                 resolve: Vec::new(),
                 level_config_id: None,
+                column_config_ids: Vec::new(),
+                map_specs: Vec::new(),
                 builtin: false,
                 favorite: false,
                 disabled: false,
@@ -828,6 +886,8 @@ mod tests {
                 fields: Vec::new(),
                 resolve: Vec::new(),
                 level_config_id: None,
+                column_config_ids: Vec::new(),
+                map_specs: Vec::new(),
                 builtin: false,
                 favorite: false,
                 disabled: false,
@@ -971,6 +1031,8 @@ mod tests {
             fields: Vec::new(),
             resolve: Vec::new(),
             level_config_id: None,
+            column_config_ids: Vec::new(),
+            map_specs: Vec::new(),
             builtin: false,
             favorite: false,
             disabled: false,

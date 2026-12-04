@@ -8,10 +8,14 @@
 
 use crate::ansi::{self, AnsiSpan};
 use crate::level::{Engine, LEVEL_COUNT, NONE, SEP};
-use crate::timestamps::Stamper;
+use crate::timestamps::{Stamper, TS_END_NONE};
 
 /// `at`/`ts` 的哨兵值:表示「无时间」(真实 Unix 毫秒不会取到 i64::MIN)
 pub const NONE_TS: i64 = i64::MIN;
+
+/// 行的扩展列提取结果:`(列序号, start, end)`,列序号是标签启用列表的下标,
+/// start/end 相对行文本的字节偏移;按列序号升序,未命中的列不出现
+pub type FieldSpans = Box<[(u8, u32, u32)]>;
 
 #[derive(Clone)]
 pub struct Line {
@@ -32,6 +36,9 @@ pub struct Line {
     pub est: bool,
     /// 来源序号(合并视图用于着色与回溯;单源视图恒为 0)
     pub src: u8,
+    /// 行内时间戳原文的结束字节偏移(表格视图剥离消息列前缀用);
+    /// 无可剥离时间戳时为 `TS_END_NONE`
+    pub ts_end: u32,
 }
 
 impl Line {
@@ -97,17 +104,19 @@ impl LineSplitter {
     }
 }
 
-/// 给一行做标注:ANSI 剥离、级别判定与继承、时间戳(含继承)计算
+/// 给一行做标注:ANSI 剥离、级别判定与继承、时间戳(含继承)计算、扩展列提取
 ///
-/// `prev`:同一日志源上一条已知级别(跨批次/跨块维持,保证续行继承不受其他源干扰)
+/// `prev`:同一日志源上一条已知级别(跨批次/跨块维持,保证续行继承不受其他源干扰)。
+/// 返回 `(行, 扩展列提取结果)`;未启用扩展列时提取结果为空(零分配)。
 pub fn annotate(
     text: String,
     engine: &Engine,
+    cols: &crate::columns::Engine,
     stamp: Option<&mut Stamper>,
     at: Option<i64>,
     src: u8,
     prev: &mut u8,
-) -> Line {
+) -> (Line, FieldSpans) {
     let (text, ansi) = match ansi::parse(&text) {
         Some(parsed) => (parsed.text, parsed.spans.into_boxed_slice()),
         None => (text, Box::default()),
@@ -122,20 +131,20 @@ pub fn annotate(
         *prev = level;
         level
     };
-    let (ts, est) = match stamp {
+    let (ts, est, ts_end) = match stamp {
         Some(st) => {
             if at.is_some() {
                 // 实时读到的批次:接收时间作为「本行没有可继承值」时的兜底
                 st.set_fallback(at);
             }
-            match st.stamp(&text) {
-                Some((ms, est)) => (ms, est),
-                None => (NONE_TS, false),
-            }
+            let (ms, est, end) = st.stamp_end(&text);
+            (ms, est, end)
         }
-        None => (NONE_TS, false),
+        None => (NONE_TS, false, TS_END_NONE),
     };
-    Line {
+    let mut spans = Vec::new();
+    cols.extract(&text, &mut spans);
+    let line = Line {
         text: text.into_boxed_str(),
         ansi,
         level,
@@ -144,7 +153,9 @@ pub fn annotate(
         ts,
         est,
         src,
-    }
+        ts_end,
+    };
+    (line, spans.into_boxed_slice())
 }
 
 /// 合并排序键:时间优先,同毫秒按来源号;分隔行永远排在最后(轮换提示贴着当前末尾)
@@ -175,6 +186,9 @@ pub struct LineStore {
     pub bytes_loaded: u64,
     pub total_size: u64,
     pub dropped: u64,
+    /// 扩展列提取结果,与 `lines` 平行(同一操作序列同步增删);
+    /// 未启用扩展列的标签恒为空 Vec,零额外分配
+    pub fields: Vec<FieldSpans>,
     splitter: LineSplitter,
 }
 
@@ -192,6 +206,7 @@ impl LineStore {
             bytes_loaded: 0,
             total_size: 0,
             dropped: 0,
+            fields: Vec::new(),
             splitter: LineSplitter::new(),
         }
     }
@@ -202,6 +217,7 @@ impl LineStore {
         self.follow_counts = [0; 7];
         self.src_counts.clear();
         self.src_follow.clear();
+        self.fields.clear();
         self.splitter.clear();
         self.text_bytes = 0;
         self.bytes_loaded = 0;
@@ -217,6 +233,7 @@ impl LineStore {
         &mut self,
         data: &[u8],
         engine: &Engine,
+        cols: &crate::columns::Engine,
         at: Option<i64>,
         stamp: Option<&mut Stamper>,
         src: u8,
@@ -231,12 +248,14 @@ impl LineStore {
         let mut prev = self.last_level();
         let mut stamp = stamp;
         for text in texts {
-            let line = annotate(text, engine, stamp.as_deref_mut(), at, src, &mut prev);
+            let (line, fields) =
+                annotate(text, engine, cols, stamp.as_deref_mut(), at, src, &mut prev);
             self.counts[line.level as usize] += 1;
             self.follow_counts[line.inherit as usize] += 1;
             self.bump_src(line.src, line.level, line.inherit);
             self.text_bytes += line.text.len() as u64;
             self.lines.push(line);
+            self.fields.push(fields);
         }
         let added = self.lines.len() - start;
         self.bytes_loaded += data.len() as u64;
@@ -263,37 +282,56 @@ impl LineStore {
 
     /// 把一批已标注的行按 (时间, 来源) 有序并入(时间线合并用)
     ///
-    /// 返回插入起点;等于原长度表示追加在末尾(调用方可走增量维护),
+    /// `spans` 与 `block` 一一对应,随行同位置并入。返回插入起点;
+    /// 等于原长度表示追加在末尾(调用方可走增量维护),
     /// 小于原长度表示历史行插到了中间(行下标整体位移,调用方需全量重建派生视图)。
-    pub fn insert_block(&mut self, mut block: Vec<Line>) -> usize {
+    pub fn insert_block(&mut self, block: Vec<Line>, spans: Vec<FieldSpans>) -> usize {
         if block.is_empty() {
             return self.lines.len();
         }
-        // 块内先按时间稳定排序(同一时刻保留源内原始顺序)
-        block.sort_by_key(|l| l.ts);
+        debug_assert!(spans.is_empty() || spans.len() == block.len());
+        // 未带提取结果的调用方(测试/无扩展列)按全空处理
+        let spans = if spans.len() == block.len() {
+            spans
+        } else {
+            vec![Box::default(); block.len()]
+        };
+        // 块内先按时间稳定排序(同一时刻保留源内原始顺序);行与提取结果一起排
+        let mut block: Vec<(Line, FieldSpans)> = block.into_iter().zip(spans).collect();
+        block.sort_by_key(|(l, _)| l.ts);
         let len = self.lines.len();
-        if len == 0 || sort_key(&self.lines[len - 1]) <= sort_key(&block[0]) {
-            self.lines.extend(block);
+        if len == 0 || sort_key(&self.lines[len - 1]) <= sort_key(&block[0].0) {
+            self.lines.extend(block.into_iter().map(|(l, f)| {
+                self.fields.push(f);
+                l
+            }));
             self.recount();
             self.enforce_cap();
             return len;
         }
-        // 中间插入:切出后缀,与块归并后接回
+        // 中间插入:切出行与提取结果的后缀,与块归并后接回
         let start = self
             .lines
-            .partition_point(|l| sort_key(l) <= sort_key(&block[0]));
+            .partition_point(|l| sort_key(l) <= sort_key(&block[0].0));
         let rest = self.lines.split_off(start);
-        let mut tail = rest.into_iter().peekable();
+        let rest_fields = self.fields.split_off(start);
+        let mut tail = rest.into_iter().zip(rest_fields).peekable();
         let mut add = block.into_iter().peekable();
-        while let (Some(t), Some(b)) = (tail.peek(), add.peek()) {
-            if sort_key(t) <= sort_key(b) {
-                self.lines.push(tail.next().unwrap());
+        loop {
+            let take_tail = match (tail.peek(), add.peek()) {
+                (Some((t, _)), Some((b, _))) => sort_key(t) <= sort_key(b),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let (l, f) = if take_tail {
+                tail.next().unwrap()
             } else {
-                self.lines.push(add.next().unwrap());
-            }
+                add.next().unwrap()
+            };
+            self.fields.push(f);
+            self.lines.push(l);
         }
-        self.lines.extend(tail);
-        self.lines.extend(add);
         self.recount();
         self.enforce_cap();
         start
@@ -302,26 +340,47 @@ impl LineStore {
     /// 接管另一个标签的一批行:先把来源号改成 `src`,再按时间有序并入
     ///
     /// 聚合已打开标签时用(行与 worker 直接搬过来,不重新读取来源)。
-    pub fn adopt_block(&mut self, mut block: Vec<Line>, src: u8) -> usize {
+    pub fn adopt_block(&mut self, block: Vec<Line>, spans: Vec<FieldSpans>, src: u8) -> usize {
+        let mut block = block;
         for l in &mut block {
             l.src = src;
         }
-        self.insert_block(block)
+        self.insert_block(block, spans)
     }
 
     /// 丢掉某个来源的全部行(该源重新加载历史时用)
     pub fn retain_src(&mut self, src: u8) {
-        self.lines.retain(|l| l.src != src);
+        let mut kept = Vec::with_capacity(self.lines.len());
+        for (l, f) in self.lines.drain(..).zip(self.fields.drain(..)) {
+            if l.src != src {
+                kept.push((l, f));
+            }
+        }
+        self.fields.reserve(kept.len());
+        self.lines.reserve(kept.len());
+        for (l, f) in kept {
+            self.fields.push(f);
+            self.lines.push(l);
+        }
         self.recount();
     }
 
     /// 移除一个来源并重排剩余来源的序号(时间线里删掉一个成员时用)
     pub fn remove_source(&mut self, src: u8) {
-        self.lines.retain(|l| l.src != src);
-        for l in &mut self.lines {
+        let mut kept = Vec::with_capacity(self.lines.len());
+        for (l, f) in self.lines.drain(..).zip(self.fields.drain(..)) {
+            if l.src != src {
+                kept.push((l, f));
+            }
+        }
+        self.fields.reserve(kept.len());
+        self.lines.reserve(kept.len());
+        for (mut l, f) in kept {
             if l.src != u8::MAX && l.src > src {
                 l.src -= 1;
             }
+            self.fields.push(f);
+            self.lines.push(l);
         }
         self.recount();
     }
@@ -332,10 +391,11 @@ impl LineStore {
         data: &[u8],
         offset: u64,
         engine: &Engine,
+        cols: &crate::columns::Engine,
         stamp: Option<&mut Stamper>,
     ) {
         self.clear();
-        self.push_bytes(data, engine, None, stamp, 0);
+        self.push_bytes(data, engine, cols, None, stamp, 0);
         self.bytes_loaded = offset;
     }
 
@@ -431,6 +491,7 @@ impl LineStore {
         if cut == 0 {
             return;
         }
+        self.fields.drain(..cut);
         for l in self.lines.drain(..cut) {
             self.text_bytes = self.text_bytes.saturating_sub(l.text.len() as u64);
             if (l.level as usize) < 7 {
@@ -471,12 +532,20 @@ impl LineStore {
             ts: NONE_TS,
             est: false,
             src: u8::MAX,
+            ts_end: TS_END_NONE,
         });
+        self.fields.push(Box::default());
         self.enforce_cap();
     }
 
-    /// 全量重新判定级别(配置变更时,分帧调用由 App 驱动)
-    pub fn relevel_range(&mut self, engine: &Engine, start: usize, end: usize) -> usize {
+    /// 全量重新判定级别并重提取扩展列(配置变更时,分帧调用由 App 驱动)
+    pub fn relevel_range(
+        &mut self,
+        engine: &Engine,
+        cols: &crate::columns::Engine,
+        start: usize,
+        end: usize,
+    ) -> usize {
         let end = end.min(self.lines.len());
         // 从区间前一行取已知级别(分隔行之后重新开始,与 annotate 一致)
         let mut prev = start
@@ -528,6 +597,14 @@ impl LineStore {
                 l.inherit = inherit;
             }
         }
+        // 同帧重提取扩展列(列配置/启用集变化时与新引擎对齐);行文本不变,直接覆盖
+        if !cols.is_empty() {
+            let mut buf: Vec<(u8, u32, u32)> = Vec::new();
+            for i in start..end {
+                cols.extract(&self.lines[i].text, &mut buf);
+                self.fields[i] = buf.to_vec().into_boxed_slice();
+            }
+        }
         self.rebuild_src_counts();
         end
     }
@@ -536,12 +613,14 @@ impl LineStore {
         self.lines.len()
     }
 
-    /// 行存储常驻内存估算:结构体数组 + 每行文本 + 样式区间(不含派生视图与分配器开销)
+    /// 行存储常驻内存估算:结构体数组 + 每行文本 + 样式区间 + 扩展列提取
+    /// (不含派生视图与分配器开销)
     pub fn heap_bytes(&self) -> usize {
         let mut total = self.lines.capacity() * std::mem::size_of::<Line>();
-        for l in &self.lines {
+        for (l, f) in self.lines.iter().zip(self.fields.iter()) {
             total += l.text.len();
             total += l.ansi.len() * std::mem::size_of::<AnsiSpan>();
+            total += f.len() * 12;
         }
         total
     }
@@ -577,6 +656,10 @@ mod tests {
         crate::code::no_level_engine()
     }
 
+    fn nc() -> crate::columns::Engine {
+        crate::columns::Engine::compile(&[], &[])
+    }
+
     fn plain_stamper() -> Stamper {
         Stamper::new(test_engine(), Some(1_700_000_000_000), 0)
     }
@@ -590,16 +673,17 @@ mod tests {
         st.push_bytes(
             b"a\nb\n",
             &eng,
+            &nc(),
             Some(1_700_000_000_000),
             Some(&mut stamp),
             0,
         );
-        st.push_bytes(b"c\n", &eng, None, Some(&mut stamp), 0);
+        st.push_bytes(b"c\n", &eng, &nc(), None, Some(&mut stamp), 0);
         assert_eq!(st.lines[0].at_ms(), Some(1_700_000_000_000));
         assert_eq!(st.lines[1].at_ms(), Some(1_700_000_000_000));
         assert_eq!(st.lines[2].at_ms(), None);
         // reset_with / 分隔行一律不带接收时间
-        st.reset_with(b"d\n", 0, &eng, None);
+        st.reset_with(b"d\n", 0, &eng, &nc(), None);
         st.insert_separator(crate::i18n::t("banner.rotation_short"));
         assert_eq!(st.lines[0].at_ms(), None);
         assert_eq!(st.lines[1].at_ms(), None);
@@ -611,8 +695,8 @@ mod tests {
         let cfg = crate::level::builtin_configs();
         let eng = crate::level::Engine::compile_ids(&cfg, &["builtin-words".to_string()]);
         let mut st = LineStore::new(100);
-        st.push_bytes(b"ERROR a\nINFO b\n", &eng, None, None, 0);
-        st.push_bytes(b"ERROR c\n  stack\nWARN d\n", &eng, None, None, 1);
+        st.push_bytes(b"ERROR a\nINFO b\n", &eng, &nc(), None, None, 0);
+        st.push_bytes(b"ERROR c\n  stack\nWARN d\n", &eng, &nc(), None, None, 1);
 
         let all = st.counts_of(&[true, true], false);
         assert_eq!(all[crate::level::ERROR as usize], 2);
@@ -638,10 +722,10 @@ mod tests {
         let cfg = crate::level::builtin_configs();
         let eng = crate::level::Engine::compile_ids(&cfg, &["builtin-words".to_string()]);
         let mut src = LineStore::new(100);
-        src.push_bytes(b"ERROR a\nINFO b\n", &eng, None, None, 0);
+        src.push_bytes(b"ERROR a\nINFO b\n", &eng, &nc(), None, None, 0);
         let block = std::mem::take(&mut src.lines);
         let mut st = LineStore::new(100);
-        st.adopt_block(block, 1);
+        st.adopt_block(block, Vec::new(), 1);
         let only1 = st.counts_of(&[false, true], false);
         assert_eq!(only1[crate::level::ERROR as usize], 1);
         assert_eq!(only1[crate::level::INFO as usize], 1);
@@ -659,12 +743,13 @@ mod tests {
         st.push_bytes(
             b"ERROR boom\n  at a\n  at b\nINFO ok\n  detail\n",
             &eng,
+            &nc(),
             None,
             None,
             0,
         );
         st.insert_separator("rotated");
-        st.push_bytes(b"  orphan\n", &eng, None, None, 0);
+        st.push_bytes(b"  orphan\n", &eng, &nc(), None, None, 0);
 
         let inh: Vec<u8> = st.lines.iter().map(|l| l.inherit).collect();
         assert_eq!(
@@ -698,7 +783,7 @@ mod tests {
         };
         let eng2 = crate::level::Engine::compile_ids(&[only_info], &["test-info".to_string()]);
         let n = st.lines.len();
-        st.relevel_range(&eng2, 0, n);
+        st.relevel_range(&eng2, &nc(), 0, n);
         assert_eq!(st.follow_counts[crate::level::ERROR as usize], 0);
         assert_eq!(st.follow_counts[crate::level::INFO as usize], 2);
         assert_eq!(
@@ -713,7 +798,7 @@ mod tests {
         let cfg = crate::level::builtin_configs();
         let eng = crate::level::Engine::compile_ids(&cfg, &["builtin-words".to_string()]);
         let mut st = LineStore::new(10);
-        st.push_bytes(b"\x1b[31mERROR\x1b[0m boom\n", &eng, None, None, 0);
+        st.push_bytes(b"\x1b[31mERROR\x1b[0m boom\n", &eng, &nc(), None, None, 0);
 
         assert_eq!(&*st.lines[0].text, "ERROR boom");
         assert_eq!(st.lines[0].level, crate::level::ERROR);
@@ -743,16 +828,20 @@ mod tests {
             ts,
             est: false,
             src,
+            ts_end: TS_END_NONE,
         };
         // 源 0 先来两批
-        assert_eq!(st.insert_block(vec![mk(10, "a", 0), mk(20, "b", 0)]), 0);
+        assert_eq!(
+            st.insert_block(vec![mk(10, "a", 0), mk(20, "b", 0)], Vec::new()),
+            0
+        );
         // 源 1 的行插到中间
-        let pos = st.insert_block(vec![mk(15, "c", 1)]);
+        let pos = st.insert_block(vec![mk(15, "c", 1)], Vec::new());
         assert_eq!(pos, 1);
         let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["a", "c", "b"]);
         // 同一毫秒按来源号排,保证确定性
-        st.insert_block(vec![mk(20, "d", 1)]);
+        st.insert_block(vec![mk(20, "d", 1)], Vec::new());
         let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["a", "c", "b", "d"]);
         assert_eq!(st.counts[NONE as usize], 4);
@@ -770,10 +859,11 @@ mod tests {
             ts,
             est: false,
             src: 0,
+            ts_end: TS_END_NONE,
         };
-        st.insert_block(vec![line(100, "a")]);
+        st.insert_block(vec![line(100, "a")], Vec::new());
         st.insert_separator("rotated");
-        st.insert_block(vec![line(90, "late")]);
+        st.insert_block(vec![line(90, "late")], Vec::new());
         let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["late", "a", "rotated"]);
     }
@@ -791,9 +881,10 @@ mod tests {
             ts,
             est: false,
             src,
+            ts_end: TS_END_NONE,
         };
-        st.adopt_block(vec![line(10, "a1", 0), line(30, "a2", 0)], 0);
-        st.adopt_block(vec![line(20, "b1", 9), line(25, "b2", 9)], 1);
+        st.adopt_block(vec![line(10, "a1", 0), line(30, "a2", 0)], Vec::new(), 0);
+        st.adopt_block(vec![line(20, "b1", 9), line(25, "b2", 9)], Vec::new(), 1);
         let texts: Vec<&str> = st.lines.iter().map(|l| l.text.as_ref()).collect();
         assert_eq!(texts, vec!["a1", "b1", "b2", "a2"]);
         assert!(st.lines.iter().all(|l| l.src <= 1));
@@ -812,8 +903,9 @@ mod tests {
             ts: 1,
             est: false,
             src,
+            ts_end: TS_END_NONE,
         };
-        st.insert_block(vec![line("a", 0), line("b", 1)]);
+        st.insert_block(vec![line("a", 0), line("b", 1)], Vec::new());
         st.retain_src(1);
         assert_eq!(st.len(), 1);
         assert_eq!(st.counts[INFO as usize], 1);
@@ -833,42 +925,50 @@ mod tests {
             annotate(
                 "2026-11-25T09:30:03Z ERROR boom".to_string(),
                 &eng,
+                &nc(),
                 Some(&mut a),
                 None,
                 0,
                 &mut pa,
-            ),
+            )
+            .0,
             annotate(
                 "  at Foo.java:42".to_string(),
                 &eng,
+                &nc(),
                 Some(&mut a),
                 None,
                 0,
                 &mut pa,
-            ),
+            )
+            .0,
         ];
-        st.insert_block(std::mem::take(&mut block_a));
+        st.insert_block(std::mem::take(&mut block_a), Vec::new());
 
         let block_b = vec![
             annotate(
                 "2026-11-25T09:30:01Z INFO started".to_string(),
                 &eng,
+                &nc(),
                 Some(&mut b),
                 None,
                 1,
                 &mut pb,
-            ),
+            )
+            .0,
             annotate(
                 "2026-11-25T09:30:05Z INFO ready".to_string(),
                 &eng,
+                &nc(),
                 Some(&mut b),
                 None,
                 1,
                 &mut pb,
-            ),
+            )
+            .0,
         ];
         // 源 1 的历史整体晚到:插到源 0 的时间前面/中间
-        assert_eq!(st.insert_block(block_b), 0);
+        assert_eq!(st.insert_block(block_b, Vec::new()), 0);
 
         let texts: Vec<(&str, u8)> = st.lines.iter().map(|l| (l.text.as_ref(), l.src)).collect();
         assert_eq!(texts[0].1, 1);
@@ -884,10 +984,81 @@ mod tests {
 
     #[test]
     fn line_struct_stays_slim() {
-        // 内存优化的回归锚点:Line 56B(哨兵时间 + Box<str>),AnsiSpan 20B(打包样式)。
-        // 若改动字段导致体积回升,请确认收益并同步更新此断言。
+        // 内存优化的回归锚点:Line 56B(Box<str> + 哨兵时间;ts_end 恰好填进原对齐空隙),
+        // AnsiSpan 20B(打包样式)。若改动字段导致体积回升,请确认收益并同步更新此断言。
         assert_eq!(std::mem::size_of::<Line>(), 56);
         assert_eq!(std::mem::size_of::<crate::ansi::AnsiSpan>(), 20);
+    }
+
+    #[test]
+    fn ts_end_marks_the_raw_timestamp_prefix() {
+        // 表格视图剥离的依据:有行内时间戳时记录结束偏移,续行/无时间行不剥离
+        let eng = no_engine();
+        let mut st = LineStore::new(100);
+        let mut stamp = plain_stamper();
+        st.push_bytes(
+            b"2026-11-25T09:30:01Z hello\nno stamp here\n",
+            &eng,
+            &nc(),
+            None,
+            Some(&mut stamp),
+            0,
+        );
+        assert_eq!(st.lines[0].ts_end, 20);
+        assert_eq!(st.lines[1].ts_end, crate::timestamps::TS_END_NONE);
+        // 分隔行同样没有可剥离前缀
+        st.insert_separator("rotated");
+        assert_eq!(st.lines[2].ts_end, crate::timestamps::TS_END_NONE);
+    }
+
+    #[test]
+    fn field_spans_stay_parallel_across_operations() {
+        // 扩展列提取结果与行平行:追加、并入、环形丢弃、按源清理后都不错位
+        let cfgs = vec![crate::columns::ColumnConfig {
+            id: "pid".into(),
+            name: "pid".into(),
+            regex: r"pid=(?<v>\d+)".into(),
+            enabled: true,
+        }];
+        let cols = crate::columns::Engine::compile(&cfgs, &["pid".to_string()]);
+        let eng = no_engine();
+        let mut st = LineStore::new(100);
+        st.push_bytes(b"pid=1 a\nplain\npid=2 b\n", &eng, &cols, None, None, 0);
+        assert_eq!(st.fields.len(), 3);
+        assert_eq!(st.fields[0].as_ref(), [(0u8, 4u32, 5u32)]);
+        assert!(st.fields[1].is_empty());
+
+        // 中间插入块:提取结果随行同位置并入(全部无时间时按原有顺序追加在尾部)
+        let mut prev = NONE;
+        let (l, f) = annotate(
+            "pid=9 mid".to_string(),
+            &eng,
+            &cols,
+            None,
+            None,
+            1,
+            &mut prev,
+        );
+        st.insert_block(vec![l], vec![f]);
+        let mid = st
+            .lines
+            .iter()
+            .position(|l| l.text.as_ref() == "pid=9 mid")
+            .unwrap();
+        assert_eq!(st.fields[mid].as_ref(), [(0u8, 4u32, 5u32)]);
+        assert_eq!(st.fields.len(), st.lines.len());
+
+        // 环形丢弃:平行表同步缩短
+        st.max_lines = 2;
+        st.push_bytes(b"pid=3 c\n", &eng, &cols, None, None, 0);
+        assert_eq!(st.fields.len(), st.lines.len());
+        assert!(st.fields.iter().all(|f| f.len() == 1));
+
+        // 按源清理:行与提取结果一起消失
+        st.retain_src(0);
+        assert_eq!(st.fields.len(), st.lines.len());
+        st.clear();
+        assert!(st.fields.is_empty());
     }
 
     #[test]
@@ -896,7 +1067,7 @@ mod tests {
         let eng = no_engine();
         let mut st = LineStore::new(1000);
         st.max_bytes = 8;
-        st.push_bytes(b"aaaa\nbbbb\ncccc\n", &eng, None, None, 0);
+        st.push_bytes(b"aaaa\nbbbb\ncccc\n", &eng, &nc(), None, None, 0);
         assert_eq!(st.len(), 2, "12B 文本超出 8B 预算,应从头丢弃到只剩 2 行");
         assert_eq!(st.dropped, 1);
         assert!(st.text_bytes <= 8);
@@ -904,7 +1075,7 @@ mod tests {
         // 行数上限仍然同时生效
         st.max_bytes = 0;
         st.max_lines = 1;
-        st.push_bytes(b"dddd\n", &eng, None, None, 0);
+        st.push_bytes(b"dddd\n", &eng, &nc(), None, None, 0);
         assert!(st.len() <= 1);
     }
 
@@ -913,7 +1084,7 @@ mod tests {
         let eng = no_engine();
         let mut st = LineStore::new(100);
         assert_eq!(st.heap_bytes(), 0);
-        st.push_bytes(b"hello\n", &eng, None, None, 0);
+        st.push_bytes(b"hello\n", &eng, &nc(), None, None, 0);
         let expect = std::mem::size_of::<Line>() * st.lines.capacity() + 5;
         assert_eq!(st.heap_bytes(), expect);
     }

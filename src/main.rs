@@ -10,6 +10,7 @@ mod app_view;
 mod assets;
 mod code;
 mod code_input;
+mod columns;
 mod command;
 mod encoding;
 mod i18n;

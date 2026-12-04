@@ -33,8 +33,9 @@ use gpui_kit::{
     div, point, px, svg, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId,
     Entity, ExternalPaths, FocusHandle, Focusable as _, HighlightStyle, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, SharedUri,
-    Size, Stateful, StatefulInteractiveElement as _, Styled as _, TextRun, UnderlineStyle, Window,
+    MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString,
+    SharedUri, Size, Stateful, StatefulInteractiveElement as _, Styled as _, TextRun,
+    UnderlineStyle, Window,
 };
 use gpui_kit::{AnyElement, ClipboardItem, PathPromptOptions};
 
@@ -427,6 +428,40 @@ pub struct Tab {
     ts: Arc<TsEngine>,
     /// 本标签时间戳的锚点(本地文件 mtime;其余为打开时刻)
     anchor_ms: i64,
+    /// 表格视图(新标签默认取设置 `table_view`;代码/JSON 标签强制经典)
+    table: bool,
+    /// 本标签启用的扩展列 id(有序;提取结果的列序号即此列表下标)
+    enabled_cols: Vec<String>,
+    /// 已见过的扩展列配置 id(新增配置按设置默认值补齐,已见过的保持标签页选择)
+    known_col_ids: Vec<String>,
+    /// 扩展列提取引擎(设置/启用集变更时重编译)
+    col_engine: crate::columns::Engine,
+    /// 消息列过滤(表格表头入口;隐藏不匹配的行,与检索高亮互不影响)
+    msg_filter: Option<MsgFilter>,
+    /// 扩展列值过滤:列 id → 条件;过滤激活时无提取值的行默认隐藏
+    col_filters: BTreeMap<String, ColFilter>,
+    /// 字典映射(pid→包名 等):(来源号, 列 id)→ 键值表;
+    /// worker 每次打开/重连命令时执行映射命令并上报
+    dictionary: BTreeMap<(u8, String), BTreeMap<String, String>>,
+}
+
+/// 消息列过滤状态(表格视图)
+struct MsgFilter {
+    /// 原始输入(popover 回显)
+    query: String,
+    /// 编译后的匹配器(文本/正则 × 大小写,与检索同一套语义)
+    matcher: Matcher,
+    /// 大小写开关回显
+    case_sensitive: bool,
+}
+
+/// 扩展列值过滤状态(表格视图)
+#[derive(Default)]
+struct ColFilter {
+    /// Some(集合) = 只显示这些值(映射后的显示值);None = 该列未过滤
+    selected: Option<std::collections::HashSet<String>>,
+    /// 无提取值的行是否保留(默认 false:过滤激活即隐藏)
+    include_missing: bool,
 }
 
 /// 代码文件标签页的状态
@@ -476,6 +511,40 @@ impl Tab {
 
     fn all_config_ids(settings: &Settings) -> Vec<String> {
         settings.configs.iter().map(|c| c.id.clone()).collect()
+    }
+
+    /// 空的扩展列引擎(代码/JSON 标签与测试用;提取恒为空)
+    fn no_cols() -> crate::columns::Engine {
+        crate::columns::Engine::compile(&[], &[])
+    }
+
+    /// 新建标签页时的扩展列启用集合(快照设置里的全局默认值)
+    fn default_enabled_cols(settings: &Settings) -> Vec<String> {
+        settings
+            .column_configs
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// 命令源按预设声明需要启用的扩展列 id
+    fn command_column_configs(settings: &Settings, params: &SourceParams) -> Vec<String> {
+        let SourceParams::Command { preset, .. } = params else {
+            return Vec::new();
+        };
+        preset
+            .as_deref()
+            .and_then(|id| command::find(&settings.command_presets, id))
+            .map(|p| p.column_config_ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// 用最新设置重建扩展列引擎(设置里的列被删除时同步收敛启用集)
+    fn recompile_cols(&mut self, configs: &[crate::columns::ColumnConfig]) {
+        self.enabled_cols
+            .retain(|id| configs.iter().any(|c| &c.id == id));
+        self.col_engine = crate::columns::Engine::compile(configs, &self.enabled_cols);
     }
 
     /// 命令源按条件需要启用的级别配置 id(预设声明 + argv 含 logcat 的启发式)
@@ -551,6 +620,14 @@ impl Tab {
             Some(anchor_ms),
             crate::timestamps::local_offset_secs(),
         );
+        // 扩展列:全局默认启用集 + 预设声明的列(与级别配置的启用逻辑一致)
+        let mut enabled_cols = Self::default_enabled_cols(settings);
+        for id in Self::command_column_configs(settings, &params) {
+            if !enabled_cols.contains(&id) {
+                enabled_cols.push(id);
+            }
+        }
+        let col_engine = crate::columns::Engine::compile(&settings.column_configs, &enabled_cols);
         Tab {
             id: 0,
             title,
@@ -609,6 +686,17 @@ impl Tab {
             time_to: None,
             ts,
             anchor_ms,
+            table: settings.table_view,
+            enabled_cols,
+            known_col_ids: settings
+                .column_configs
+                .iter()
+                .map(|c| c.id.clone())
+                .collect(),
+            col_engine,
+            msg_filter: None,
+            col_filters: BTreeMap::new(),
+            dictionary: BTreeMap::new(),
         }
     }
 
@@ -680,6 +768,20 @@ impl Tab {
             time_to: None,
             ts,
             anchor_ms: crate::timestamps::now_ms(),
+            table: settings.table_view,
+            enabled_cols: Self::default_enabled_cols(settings),
+            known_col_ids: settings
+                .column_configs
+                .iter()
+                .map(|c| c.id.clone())
+                .collect(),
+            col_engine: crate::columns::Engine::compile(
+                &settings.column_configs,
+                &Self::default_enabled_cols(settings),
+            ),
+            msg_filter: None,
+            col_filters: BTreeMap::new(),
+            dictionary: BTreeMap::new(),
         }
     }
 
@@ -718,7 +820,7 @@ impl Tab {
         t.follow = false;
         t.no_follow = true;
         t.store
-            .push_bytes(text.as_bytes(), &t.engine, None, None, 0);
+            .push_bytes(text.as_bytes(), &t.engine, &t.col_engine, None, None, 0);
         t.rebuild_view();
         t.rebuild_matched();
         t
@@ -749,6 +851,7 @@ impl Tab {
         t.store.push_bytes(
             text.as_bytes(),
             &crate::code::no_level_engine(),
+            &Tab::no_cols(),
             None,
             None,
             0,
@@ -842,7 +945,7 @@ impl Tab {
         self.view.clear();
         self.view.reserve(self.store.lines.len());
         for i in 0..self.store.lines.len() {
-            if self.passes(&self.store.lines[i]) {
+            if self.passes(i) {
                 self.view.push(i as u32);
             }
         }
@@ -864,7 +967,7 @@ impl Tab {
                     // 关掉的来源既不出现在视图里,也不进入检索命中集
                     self.matcher.as_ref().is_some_and(|m| m.matches(&line.text))
                         && self.member_on(line.src),
-                    self.passes(line),
+                    self.passes(i),
                 )
             };
             if hit {
@@ -1032,8 +1135,9 @@ impl Tab {
         }
     }
 
-    /// 行是否可见:分隔行恒显;隐藏级别与过滤模式叠加
-    fn passes(&self, line: &crate::lines::Line) -> bool {
+    /// 行是否可见:分隔行恒显;隐藏级别、时间区间、检索过滤与表格列过滤叠加
+    fn passes(&self, i: usize) -> bool {
+        let line = &self.store.lines[i];
         // 时间线来源开关:关闭的来源暂不参与合并视图(数据仍在)
         if !self.member_on(line.src) {
             return false;
@@ -1056,8 +1160,52 @@ impl Tab {
                 return false;
             }
         }
-        if self.filter_mode {
-            return self.matcher.as_ref().is_none_or(|m| m.matches(&line.text));
+        if self.filter_mode && !self.matcher.as_ref().is_none_or(|m| m.matches(&line.text)) {
+            return false;
+        }
+        // 表格视图:消息列过滤(剥离时间戳后的显示文本,所见即所滤)
+        if let Some(f) = &self.msg_filter {
+            let off = if line.ts_end != crate::timestamps::TS_END_NONE {
+                line.ts_end as usize
+            } else {
+                0
+            };
+            if !f.matcher.matches(&line.text[off..]) {
+                return false;
+            }
+        }
+        // 表格视图:扩展列值过滤;过滤激活时无提取值的行默认隐藏
+        for (id, f) in &self.col_filters {
+            let Some(sel) = &f.selected else {
+                continue;
+            };
+            let idx = match self.enabled_cols.iter().position(|c| c == id) {
+                Some(i) => i as u8,
+                None => return f.include_missing,
+            };
+            let shown = self.store.fields.get(i).and_then(|spans| {
+                spans.iter().find(|(c, _, _)| *c == idx).map(|(_, s, e)| {
+                    let raw = &line.text[*s as usize..*e as usize];
+                    // 字典列:映射后的显示值参与过滤(如按包名筛)
+                    self.dictionary
+                        .get(&(line.src, id.clone()))
+                        .and_then(|m| m.get(raw))
+                        .cloned()
+                        .unwrap_or_else(|| raw.to_string())
+                })
+            });
+            match shown {
+                Some(v) => {
+                    if !sel.contains(&v) {
+                        return false;
+                    }
+                }
+                None => {
+                    if !f.include_missing {
+                        return false;
+                    }
+                }
+            }
         }
         true
     }
@@ -1114,16 +1262,10 @@ impl Tab {
             let Some(st) = chains.get_mut(line.src as usize) else {
                 continue;
             };
-            match st.stamp(&line.text) {
-                Some((ms, est)) => {
-                    line.ts = ms;
-                    line.est = est;
-                }
-                None => {
-                    line.ts = crate::lines::NONE_TS;
-                    line.est = false;
-                }
-            }
+            let (ms, est, end) = st.stamp_end(&line.text);
+            line.ts = ms;
+            line.est = est;
+            line.ts_end = end;
         }
         if let Some(members) = &mut self.timeline {
             for (k, m) in members.iter_mut().enumerate() {
@@ -1144,6 +1286,21 @@ impl Tab {
     }
 
     /// 设置里的配置列表变化后,按 id 对齐本标签页的启用集合
+    /// 扩展列配置变更后收敛启用集并重编译(同 reconcile_configs 语义)
+    fn reconcile_cols(&mut self, configs: &[crate::columns::ColumnConfig]) {
+        let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+        self.enabled_cols.retain(|id| ids.contains(&id.as_str()));
+        // 新增的配置使用设置里的默认启用值(已见过的配置保持标签页自己的选择)
+        for c in configs {
+            if !self.known_col_ids.iter().any(|k| k == &c.id) && c.enabled {
+                self.enabled_cols.push(c.id.clone());
+            }
+        }
+        self.known_col_ids = configs.iter().map(|c| c.id.clone()).collect();
+        self.recompile_cols(configs);
+        self.relevel = Some(0);
+    }
+
     fn reconcile_configs(&mut self, configs: &[LevelConfig], rev: u64, shared: &mut SharedEngines) {
         let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         self.enabled_ids.retain(|id| ids.contains(&id.as_str()));
@@ -1234,6 +1391,26 @@ fn build_rows(
 // ---- 对话框状态 ----
 
 /// 顶部弹层种类(手绘模态,不依赖组件弹窗)
+/// 表格视图列过滤弹层的目标(标签 id 定位,弹层期间切标签不受影响)
+#[derive(Clone)]
+struct ColMenu {
+    tab: u64,
+    key: String,
+    x: f32,
+    y: f32,
+    /// 消息列弹层的匹配开关(应用时生效)
+    regex: bool,
+    cs: bool,
+}
+
+/// 列宽拖拽状态:起点横坐标与拖拽前列宽
+#[derive(Clone)]
+struct ColResize {
+    key: String,
+    start_x: f32,
+    start_w: f32,
+}
+
 enum Dialog {
     None,
     Ssh(SshForm),
@@ -1795,6 +1972,14 @@ struct SettingsDialog {
     ts_bad: Vec<bool>,
     /// 格式校验失败的说明
     ts_err: Option<String>,
+    // —— 扩展列配置编辑 ——
+    /// 选中的扩展列下标
+    col_sel: usize,
+    /// 选中列的名称与提取正则输入框
+    col_name: Entity<InputState>,
+    col_regex: Entity<TextareaState>,
+    /// 正则校验失败说明
+    col_err: Option<String>,
     /// 保存/恢复等操作的提示
     ts_notice: Option<String>,
     /// 正则着色装饰基于哪个主题生成(None = 尚未生成,主题切换后据此重算)
@@ -1863,6 +2048,10 @@ struct SettingsDialog {
     p_resolve: Vec<PresetResolveEdit>,
     /// 打开后自动启用的级别配置 id(None = 不指定)
     p_level_cfg: Option<String>,
+    /// 扩展列引用勾选(保存时写回 preset.column_config_ids)
+    p_cols: Vec<String>,
+    /// 字典映射命令编辑行(保存时写回 preset.map_specs)
+    p_maps: Vec<PresetMapEdit>,
     p_err: Option<String>,
     p_notice: Option<String>,
     // —— 设置页滚动句柄:新增条目后把新项滚进可视区域 ——
@@ -1919,6 +2108,14 @@ struct PresetResolveEdit {
     argv: Entity<TextareaState>,
 }
 
+/// 字典映射命令编辑行:目标列 id + argv(每行一个参数)
+#[derive(Clone)]
+struct PresetMapEdit {
+    /// 选中的扩展列配置 id
+    key: String,
+    argv: Entity<TextareaState>,
+}
+
 /// 取色器的写回目标
 #[derive(Clone, Copy)]
 enum PickTarget {
@@ -1951,8 +2148,8 @@ enum SetField {
 
 /// 虚拟列表行尺寸缓存
 struct RowsCache {
-    /// (tab_id, 可见行数, 视图代次, 换行, 可用宽度)
-    key: (u64, usize, u64, bool, f32),
+    /// (tab_id, 可见行数, 视图代次, 换行, 可用宽度, 表格视图)
+    key: (u64, usize, u64, bool, f32, bool),
     /// 构建 sizes 时已测量的高度数:自动换行测量推进时只补算新增区间,不整帧重建
     measured: usize,
     sizes: Rc<Vec<Size<Pixels>>>,
@@ -1961,14 +2158,14 @@ struct RowsCache {
 impl RowsCache {
     fn new() -> Self {
         Self {
-            key: (0, usize::MAX, 0, false, 0.0),
+            key: (0, usize::MAX, 0, false, 0.0, false),
             measured: 0,
             sizes: Rc::new(Vec::new()),
         }
     }
 
     fn invalidate(&mut self) {
-        self.key = (0, usize::MAX, 0, false, 0.0);
+        self.key = (0, usize::MAX, 0, false, 0.0, false);
         self.measured = 0;
     }
 }
@@ -2034,9 +2231,228 @@ const SRC_W: f32 = 26.0;
 /// 折叠图标列宽(px):开启「跟随上一条级别」时所有行统一预留,避免文本左右跳
 const FOLD_W: f32 = 16.0;
 
+/// 表格视图:行号列默认宽
+const LINE_W: f32 = 52.0;
+/// 表格视图:级别徽标列默认宽
+const LEVEL_W: f32 = 46.0;
+/// 表格视图:扩展列默认宽
+const EXT_W: f32 = 120.0;
+/// 表格视图:表头高度
+const HEADER_H: f32 = 26.0;
+
+/// 表格视图的一列:渲染、表头与列宽计算共用同一份
+struct ColumnSpec {
+    /// 列宽(0 = flex 占满剩余空间,仅消息列)
+    width: f32,
+    /// 持久化用的列 id(None = 不持久化,如折叠列)
+    key: Option<String>,
+    /// 表头文案(折叠列/经典模式无表头)
+    title: Option<SharedString>,
+    /// 表头是否提供过滤入口
+    filter: bool,
+}
+
+impl AppView {
+    /// 当前标签页的列清单(表格视图)。经典模式返回 None(沿用既有常量布局)。
+    ///
+    /// 与 row_sizes 的 gutter 计算、表头渲染共用,列宽取设置里的持久化值。
+    fn table_cols(&self) -> Option<(Vec<ColumnSpec>, f32)> {
+        let t = self
+            .tabs
+            .get(self.active.min(self.tabs.len().saturating_sub(1)))?;
+        if !t.table {
+            return None;
+        }
+        let is_timeline = t.timeline.as_ref().is_some_and(|m| !m.is_empty());
+        let show_ts = (self.settings.show_timestamps && t.params.is_some()) || is_timeline;
+        let mut cols = Vec::new();
+        // 左右内边距 + 已累计的列宽(消息列 flex 不计)
+        let mut gutter = 24.0f32;
+        let mut push = |spec: ColumnSpec, w: f32, gutter: &mut f32| {
+            if spec.width > 0.0 {
+                *gutter += w;
+            }
+            cols.push(spec);
+        };
+        if t.follow_level && t.params.is_some() && t.code.is_none() {
+            push(
+                ColumnSpec {
+                    width: FOLD_W,
+                    key: None,
+                    title: None,
+                    filter: false,
+                },
+                FOLD_W,
+                &mut gutter,
+            );
+        }
+        if is_timeline {
+            push(
+                ColumnSpec {
+                    width: SRC_W,
+                    key: Some("src".into()),
+                    title: Some(SharedString::from(i18n::t("table.col.src"))),
+                    filter: true,
+                },
+                SRC_W,
+                &mut gutter,
+            );
+        }
+        if show_ts {
+            let w = self.col_width("time", TS_W);
+            push(
+                ColumnSpec {
+                    width: w,
+                    key: Some("time".into()),
+                    title: Some(SharedString::from(i18n::t("table.col.time"))),
+                    filter: true,
+                },
+                w,
+                &mut gutter,
+            );
+        }
+        if self.settings.show_line_numbers {
+            let w = self.col_width("line", LINE_W);
+            push(
+                ColumnSpec {
+                    width: w,
+                    key: Some("line".into()),
+                    title: Some(SharedString::from(i18n::t("table.col.line"))),
+                    filter: false,
+                },
+                w,
+                &mut gutter,
+            );
+        }
+        {
+            let w = self.col_width("level", LEVEL_W);
+            push(
+                ColumnSpec {
+                    width: w,
+                    key: Some("level".into()),
+                    title: Some(SharedString::from(i18n::t("configs.level"))),
+                    filter: true,
+                },
+                w,
+                &mut gutter,
+            );
+        }
+        // 扩展列:列序号即启用列表下标;被删除/关闭的配置自然不出现
+        for (idx, id) in t.enabled_cols.iter().enumerate() {
+            if !t.col_engine.has_col(idx as u8) {
+                continue;
+            }
+            let name = self
+                .settings
+                .column_configs
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| i18n::td(&c.name))
+                .unwrap_or_else(|| id.clone());
+            let w = self.col_width(id, EXT_W);
+            push(
+                ColumnSpec {
+                    width: w,
+                    key: Some(id.clone()),
+                    title: Some(SharedString::from(name)),
+                    filter: true,
+                },
+                w,
+                &mut gutter,
+            );
+        }
+        push(
+            ColumnSpec {
+                width: 0.0,
+                key: Some("message".into()),
+                title: Some(SharedString::from(i18n::t("table.col.message"))),
+                filter: true,
+            },
+            0.0,
+            &mut gutter,
+        );
+        Some((cols, gutter))
+    }
+
+    /// 列宽:设置持久化值优先,缺省回落内置默认
+    fn col_width(&self, key: &str, default: f32) -> f32 {
+        let w = self
+            .settings
+            .table_col_widths
+            .get(key)
+            .copied()
+            .unwrap_or(default);
+        if w < 32.0 {
+            32.0
+        } else {
+            w.min(800.0)
+        }
+    }
+
+    /// 消息列的显示投影起点(表格视图剥离行首时间戳原文)
+    fn message_offset(t: &Tab, line: &crate::lines::Line) -> usize {
+        if t.table && line.ts_end != crate::timestamps::TS_END_NONE {
+            line.ts_end as usize
+        } else {
+            0
+        }
+    }
+}
+
+/// 把按原文计算的高亮区间平移并裁剪进显示坐标系(表格视图剥离时间戳前缀后)
+fn project_ranges(
+    ranges: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    off: usize,
+    len: usize,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    if off == 0 {
+        return ranges;
+    }
+    ranges
+        .into_iter()
+        .filter_map(|(r, st)| {
+            let end = r.end.min(len + off);
+            if end <= off {
+                return None;
+            }
+            Some(((r.start.saturating_sub(off))..(end - off), st))
+        })
+        .collect()
+}
+
+/// 链接区间同样平移;完全落在前缀里的链接(如时间戳内的路径)被丢弃
+fn project_links(links: &[links::Link], off: usize, len: usize) -> Vec<links::Link> {
+    if off == 0 {
+        return links.to_vec();
+    }
+    links
+        .iter()
+        .filter_map(|l| {
+            let end = l.end.min(len + off);
+            if end <= off {
+                return None;
+            }
+            let mut l = l.clone();
+            l.start = l.start.saturating_sub(off);
+            l.end = end - off;
+            Some(l)
+        })
+        .collect()
+}
+
 fn is_hex_color(s: &str) -> bool {
     let t = s.trim().trim_start_matches('#');
     t.len() == 6 && t.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 值过滤勾选行的元素 id(FNV-1a 足够;只要求同一弹层内稳定且互异)
+fn simple_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// 为选中配置重建规则输入框(切换配置/增删规则后调用);文本改动防抖重判级别
@@ -2459,6 +2875,14 @@ pub struct AppView {
     config_menu: Option<(f32, f32)>,
     /// 状态栏编码切换菜单的弹出位置(窗口坐标)
     encoding_menu: Option<(f32, f32)>,
+    /// 表格视图列过滤弹层:(标签 id, 列 key, 弹出位置)
+    col_menu: Option<ColMenu>,
+    /// 表格视图列宽拖拽中的状态(拖拽期间渲染全窗覆盖层接鼠标移动)
+    col_resize: Option<ColResize>,
+    /// 列过滤弹层里消息列的输入框状态(弹层关闭即丢弃)
+    col_menu_input: Option<Entity<InputState>>,
+    /// 打开弹层时聚合的扩展列值清单(值, 行数) + 无值行数
+    col_menu_values: Option<(Vec<(String, u64)>, u64)>,
     /// 设置版本号:变更后驱动各标签重编译引擎
     settings_rev: u64,
     /// 跨标签共享的编译产物(时间戳引擎 + 级别引擎缓存)
@@ -2541,6 +2965,10 @@ impl AppView {
             pending_menu: None,
             config_menu: None,
             encoding_menu: None,
+            col_menu: None,
+            col_resize: None,
+            col_menu_input: None,
+            col_menu_values: None,
             settings_rev: 0,
             engines,
             cred_notice,
@@ -2884,6 +3312,7 @@ impl AppView {
             // 级别继承链从原标签最后一条已知级别接上(时间继承链直接沿用 Stamper)
             let prev_level = t.store.last_level();
             let lines = std::mem::take(&mut t.store.lines);
+            let fields = std::mem::take(&mut t.store.fields);
             // 未成行的残行交给成员自己的切行器,避免尾部半行丢失
             let mut splitter = LineSplitter::new();
             splitter.adopt(t.store.take_partial());
@@ -2911,7 +3340,7 @@ impl AppView {
             });
             // worker 已交给时间线成员，原标签 Drop 时不要 Stop
             t.worker_handed_off = true;
-            tl.store.adopt_block(lines, src);
+            tl.store.adopt_block(lines, fields, src);
             for id in &t.enabled_ids {
                 if !enabled.contains(id) {
                     enabled.push(id.clone());
@@ -3531,6 +3960,10 @@ impl AppView {
         }
     }
 
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
     fn active_tab_mut(&mut self) -> Option<&mut Tab> {
         self.tabs.get_mut(self.active)
     }
@@ -3667,6 +4100,17 @@ impl AppView {
             ts_bad: Vec::new(),
             ts_unlock: false,
             ts_err: None,
+            col_sel: 0,
+            col_name: mk(String::new(), window, cx),
+            col_regex: cx.new(|cx| {
+                let mut st = TextareaState::new(window, cx)
+                    .rows(1)
+                    .soft_wrap(false)
+                    .submit_on_enter(true);
+                st.set_value(String::new(), window, cx);
+                st
+            }),
+            col_err: None,
             ts_notice: None,
             deco_light: None,
             poll_ms: mkn(s.poll_ms.to_string(), 100.0, Some(200.0), None, window, cx),
@@ -3767,6 +4211,8 @@ impl AppView {
             p_fields: Vec::new(),
             p_resolve: Vec::new(),
             p_level_cfg: None,
+            p_cols: Vec::new(),
+            p_maps: Vec::new(),
             p_err: None,
             p_notice: None,
             page: ScrollHandle::new(),
@@ -3953,6 +4399,7 @@ impl AppView {
             tab.apply_display_settings(follow, fold_default, fold_lines);
             if configs_changed {
                 tab.reconcile_configs(&self.settings.configs, self.settings_rev, &mut self.engines);
+                tab.reconcile_cols(&self.settings.column_configs);
             }
         }
         self.rows_cache.invalidate();
@@ -5868,6 +6315,8 @@ impl AppView {
             d.p_fields.clear();
             d.p_resolve.clear();
             d.p_level_cfg = None;
+            d.p_cols.clear();
+            d.p_maps.clear();
             // 编辑卡在列表下方:滚到页底让新卡进入可视区,内容从顶部开始
             d.preset_page.scroll_to_bottom();
             d.preset_editor.set_offset(point(px(0.0), px(0.0)));
@@ -5916,6 +6365,14 @@ impl AppView {
                 argv: new_argv(&r.argv, window, cx),
             })
             .collect();
+        let maps: Vec<PresetMapEdit> = p
+            .map_specs
+            .iter()
+            .map(|m| PresetMapEdit {
+                key: m.key.clone(),
+                argv: new_argv(&m.argv, window, cx),
+            })
+            .collect();
         if let Some(d) = self.settings_panel.as_mut() {
             d.preset_edit = Some(PresetEdit::Existing(i));
             d.p_err = None;
@@ -5929,6 +6386,8 @@ impl AppView {
             d.p_fields = fields;
             d.p_resolve = resolve;
             d.p_level_cfg = p.level_config_id.clone();
+            d.p_cols = p.column_config_ids.clone();
+            d.p_maps = maps;
         }
         cx.notify();
     }
@@ -6001,6 +6460,46 @@ impl AppView {
         cx.notify();
     }
 
+    /// 预设编辑:新增一条字典映射命令(默认目标列取第一个扩展列)
+    fn preset_map_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self
+            .settings
+            .column_configs
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        let row = PresetMapEdit {
+            key,
+            argv: new_argv(&[], window, cx),
+        };
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.p_maps.push(row);
+            d.preset_editor.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn preset_map_remove(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            if i < d.p_maps.len() {
+                d.p_maps.remove(i);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 切换预设对扩展列的引用勾选
+    fn preset_toggle_column(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            if let Some(pos) = d.p_cols.iter().position(|x| x == id) {
+                d.p_cols.remove(pos);
+            } else {
+                d.p_cols.push(id.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     fn preset_edit_cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(d) = self.settings_panel.as_mut() {
             d.preset_edit = None;
@@ -6011,7 +6510,7 @@ impl AppView {
 
     /// 保存当前编辑项:只改名称/argv/执行方式,字段与取值命令等高级项保持不变
     fn preset_save(&mut self, cx: &mut Context<Self>) {
-        let Some((name, argv, local, ssh, edit, fields, resolve, level_cfg)) =
+        let Some((name, argv, local, ssh, edit, fields, resolve, level_cfg, cols, maps)) =
             self.settings_panel.as_ref().map(|d| {
                 let mut fields: Vec<crate::command::PresetField> = Vec::new();
                 for f in &d.p_fields {
@@ -6055,6 +6554,15 @@ impl AppView {
                     }
                     resolve.push(crate::command::ResolveSpec { key, argv });
                 }
+                let maps: Vec<crate::command::MapSpec> = d
+                    .p_maps
+                    .iter()
+                    .map(|m| crate::command::MapSpec {
+                        key: m.key.clone(),
+                        argv: crate::command::argv_from_text(&m.argv.read(cx).value()),
+                    })
+                    .filter(|m| !m.argv.is_empty() && !m.key.is_empty())
+                    .collect();
                 (
                     d.p_name.read(cx).value().trim().to_string(),
                     crate::command::argv_from_text(&d.p_argv.read(cx).value()),
@@ -6064,6 +6572,8 @@ impl AppView {
                     fields,
                     resolve,
                     d.p_level_cfg.clone(),
+                    d.p_cols.clone(),
+                    maps,
                 )
             })
         else {
@@ -6083,6 +6593,8 @@ impl AppView {
             argv: Vec::new(),
             fields: Vec::new(),
             resolve: Vec::new(),
+            column_config_ids: Vec::new(),
+            map_specs: Vec::new(),
             level_config_id: None,
             builtin: false,
             favorite: false,
@@ -6096,6 +6608,22 @@ impl AppView {
         preset.fields = fields;
         preset.resolve = resolve;
         preset.level_config_id = level_cfg;
+        // 扩展列引用与字典映射:目标列必须真实存在,避免打开后无提取引擎
+        let valid_cols: Vec<String> = self
+            .settings
+            .column_configs
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        preset.column_config_ids = cols
+            .into_iter()
+            .filter(|id| valid_cols.contains(id))
+            .collect();
+        let valid_ids: Vec<String> = preset.column_config_ids.clone();
+        preset.map_specs = maps
+            .into_iter()
+            .filter(|m| valid_ids.contains(&m.key))
+            .collect();
         // 字段 key 必须唯一,否则展开 ${key} 会有歧义
         let mut seen = std::collections::HashSet::new();
         if preset.fields.iter().any(|f| !seen.insert(f.key.clone())) {
@@ -9892,6 +10420,1035 @@ impl AppView {
         )
     }
 
+    // —— 表格视图:表头 / 列过滤弹层 / 列宽拖拽 ——
+
+    /// 表头是否处于过滤激活态(漏斗常亮)
+    fn col_filter_active(&self, key: &str) -> bool {
+        let Some(t) = self.active_tab() else {
+            return false;
+        };
+        match key {
+            "level" => t.hidden.iter().any(|h| *h),
+            "time" => t.time_from.is_some() || t.time_to.is_some(),
+            "src" => t
+                .timeline
+                .as_ref()
+                .is_some_and(|m| m.iter().any(|x| !x.enabled)),
+            "message" => t.msg_filter.is_some(),
+            id => t.col_filters.get(id).is_some_and(|f| f.selected.is_some()),
+        }
+    }
+
+    /// 表格视图表头:与 render_rows 共用列清单与宽度;漏斗点开列过滤弹层
+    fn render_table_header(
+        &mut self,
+        pal: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (cols, _) = self.table_cols()?;
+        let mut header = div()
+            .h(px(HEADER_H))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(12.0))
+            .bg(theme::hex(pal.bg_bar))
+            .border_b_1()
+            .border_color(theme::hex(pal.split))
+            .text_size(px(theme::scaled(11.0)))
+            .text_color(theme::hex(pal.text3));
+        for c in cols {
+            let Some(key) = c.key.clone() else {
+                // 折叠 gutter:无表头、无交互
+                header = header.child(div().w(px(c.width)).flex_shrink_0().h_full());
+                continue;
+            };
+            let base = if c.width == 0.0 {
+                div().flex_1().min_w(px(0.0))
+            } else {
+                div().w(px(c.width)).flex_shrink_0()
+            };
+            let active = self.col_filter_active(&key);
+            let cell = base
+                .h(px(HEADER_H))
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(c.title.clone().unwrap_or_default()),
+                );
+            let mut cell = if c.filter {
+                let tip = SharedString::from(i18n::t("table.filter"));
+                let key2 = key.clone();
+                cell.child(
+                    div()
+                        .id(SharedString::from(format!("col-filter-{}", key)))
+                        .cursor(CursorStyle::PointingHand)
+                        .flex_shrink_0()
+                        .p(px(2.0))
+                        .rounded(px(3.0))
+                        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                        .tooltip(move |window, cx| {
+                            let tip = tip.clone();
+                            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                                div().text_size(px(theme::scaled(11.0))).child(tip.clone())
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+                            let pos = e.position();
+                            let (x, y) = (f32::from(pos.x), f32::from(pos.y) + 4.0);
+                            v.open_col_menu(&key2, x, y, w, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/funnel.svg")
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .text_color(if active {
+                                    theme::hex(pal.primary)
+                                } else {
+                                    theme::hex(pal.text3)
+                                }),
+                        ),
+                )
+            } else {
+                cell
+            };
+            // 拖拽把手:右缘 6px 热区(flex 的消息列不调宽)
+            if c.width > 0.0 {
+                let resize_key = key.clone();
+                let w0 = c.width;
+                cell = cell.child(
+                    div()
+                        .id(SharedString::from(format!("col-resize-{}", key)))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .w(px(6.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                let x = f32::from(e.position.x);
+                                v.begin_col_resize(&resize_key, x, w0);
+                            }),
+                        ),
+                );
+            }
+            header = header.child(cell);
+        }
+        Some(header.into_any_element())
+    }
+
+    /// 打开列过滤弹层:聚合扩展列的当前可见值清单(按出现次数降序,截断 200)
+    fn open_col_menu(
+        &mut self,
+        key: &str,
+        x: f32,
+        y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.active_tab() else {
+            return;
+        };
+        let tab_id = t.id;
+        // 先在局部算好聚合结果与输入框初值,再写回自身字段(避免借用冲突)
+        let mut values_opt: Option<(Vec<(String, u64)>, u64)> = None;
+        if let Some(idx) = t.enabled_cols.iter().position(|c| c == key) {
+            let idx = idx as u8;
+            let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+            let mut missing = 0u64;
+            for &li in t.view.iter() {
+                let Some(line) = t.store.lines.get(li as usize) else {
+                    continue;
+                };
+                let val = t.store.fields.get(li as usize).and_then(|sp| {
+                    sp.iter().find(|(c, _, _)| *c == idx).map(|(_, s, e)| {
+                        let raw = &line.text[*s as usize..*e as usize];
+                        t.dictionary
+                            .get(&(line.src, key.to_string()))
+                            .and_then(|m| m.get(raw))
+                            .cloned()
+                            .unwrap_or_else(|| raw.to_string())
+                    })
+                });
+                match val {
+                    Some(v) => *counts.entry(v).or_insert(0) += 1,
+                    None => missing += 1,
+                }
+            }
+            let mut list: Vec<(String, u64)> = counts.into_iter().collect();
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            list.truncate(200);
+            values_opt = Some((list, missing));
+        }
+        let (regex, cs) = t
+            .msg_filter
+            .as_ref()
+            .map(|f| match &f.matcher {
+                Matcher::Re { .. } => (true, f.case_sensitive),
+                Matcher::Text { cs, .. } => (false, *cs),
+            })
+            .unwrap_or((false, false));
+        self.col_menu_input = Some(cx.new(|icx| {
+            let mut st = InputState::new(window, icx)
+                .placeholder(SharedString::from(i18n::t("table.filter_message_ph")));
+            if let Some(f) = &t.msg_filter {
+                st.set_value(f.query.clone(), window, icx);
+            }
+            st
+        }));
+        // 贴右缘时往回收,保证弹层完整可见(弹层宽约 220–260)
+        let max_x = f32::from(window.viewport_size().width).max(280.0) - 280.0;
+        self.col_menu = Some(ColMenu {
+            tab: tab_id,
+            key: key.to_string(),
+            x: x.min(max_x),
+            y,
+            regex,
+            cs,
+        });
+        self.col_menu_values = values_opt;
+    }
+
+    fn close_col_menu(&mut self) {
+        self.col_menu = None;
+        self.col_menu_input = None;
+        self.col_menu_values = None;
+    }
+
+    fn menu_title(&self, pal: &'static Palette, text: &str) -> AnyElement {
+        let text = text.to_string();
+        div()
+            .px(px(6.0))
+            .py(px(2.0))
+            .text_size(px(theme::scaled(11.0)))
+            .text_color(theme::hex(pal.text3))
+            .child(text)
+            .into_any_element()
+    }
+
+    /// 列过滤弹层(级别/时间/来源/消息/扩展列值),各项与既有过滤状态同步
+    fn render_col_menu(
+        &mut self,
+        pal: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.col_menu.clone()?;
+        let ti = self.tabs.iter().position(|t| t.id == menu.tab)?;
+        let key = menu.key.clone();
+        let t = &self.tabs[ti];
+
+        // 勾选行:勾选框 + 文案 + 计数;点击回调经 listener 走实体方法
+        type ColToggle = Box<dyn Fn(&mut AppView, &mut Context<AppView>) + 'static>;
+        fn item_check(
+            label: String,
+            on: bool,
+            id: String,
+            pal: &'static Palette,
+            count: Option<u64>,
+            cx: &mut Context<AppView>,
+            toggle: ColToggle,
+        ) -> AnyElement {
+            let mut row = div()
+                .id(SharedString::from(id))
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(if on {
+                            theme::hex(pal.primary)
+                        } else {
+                            theme::hex(pal.border)
+                        })
+                        .bg(if on {
+                            theme::hex(pal.primary)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_size(px(10.0))
+                        .text_color(theme::hex(pal.on_primary))
+                        .child(if on { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(if on {
+                            theme::hex(pal.text1)
+                        } else {
+                            theme::hex(pal.text3)
+                        })
+                        .child(label),
+                );
+            if let Some(n) = count {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(theme::scaled(10.5)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(format!("{n}")),
+                );
+            }
+            row.on_click(cx.listener(move |v, _e, _w, cx| (toggle)(v, cx)))
+                .into_any_element()
+        }
+
+        let clear_btn = |id: &'static str, pal: &'static Palette| {
+            div()
+                .id(id)
+                .cursor(CursorStyle::PointingHand)
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .text_size(px(theme::scaled(11.5)))
+                .text_color(theme::hex(pal.text3))
+                .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                .child(i18n::t("table.filter_clear"))
+        };
+
+        let mut panel = div()
+            .id("col-menu-panel")
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .min_w(px(220.0))
+            .max_h(px(380.0))
+            .overflow_hidden();
+        let mut has_clear = false;
+
+        match key.as_str() {
+            "level" => {
+                panel = panel.child(self.menu_title(pal, i18n::t("configs.level")));
+                let names = crate::level::level_names();
+                let counts = t.counts();
+                for i in 0..LEVEL_COUNT {
+                    let on = !t.hidden[i];
+                    panel = panel.child(item_check(
+                        names[i].to_string(),
+                        on,
+                        format!("lv-{i}"),
+                        pal,
+                        Some(counts[i]),
+                        cx,
+                        Box::new(move |v, _cx| v.toggle_hidden(i)),
+                    ));
+                }
+                has_clear = true;
+                panel = panel.child(clear_btn("lv-clear", pal).on_click(cx.listener(
+                    |v, _e, _w, _cx| {
+                        if let Some(t) = v.active_tab_mut() {
+                            t.hidden = [false; LEVEL_COUNT];
+                            t.rebuild_view();
+                        }
+                        v.close_col_menu();
+                    },
+                )));
+            }
+            "time" => {
+                panel = panel
+                    .child(self.menu_title(pal, i18n::t("table.col.time")))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(i18n::t("table.filter_time_hint")),
+                    )
+                    .child(
+                        div()
+                            .id("time-open-btn")
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(pal.primary))
+                            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                            .child(i18n::t("table.filter_time_open"))
+                            .on_click(cx.listener(|v, _e, w, cx| {
+                                v.close_col_menu();
+                                v.open_time_dialog(w, cx);
+                            })),
+                    );
+                has_clear = t.time_from.is_some() || t.time_to.is_some();
+                if has_clear {
+                    panel = panel.child(clear_btn("time-clear", pal).on_click(cx.listener(
+                        |v, _e, _w, _cx| {
+                            if let Some(t) = v.active_tab_mut() {
+                                t.time_from = None;
+                                t.time_to = None;
+                                t.rebuild_view();
+                            }
+                            v.close_col_menu();
+                        },
+                    )));
+                }
+            }
+            "src" => {
+                panel = panel.child(self.menu_title(pal, i18n::t("table.col.src")));
+                let members: Vec<(usize, bool, String)> = t
+                    .timeline
+                    .as_ref()
+                    .map(|m| {
+                        m.iter()
+                            .enumerate()
+                            .map(|(k, x)| (k, x.enabled, x.label.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (k, on, label) in members {
+                    panel = panel.child(item_check(
+                        i18n::td(&label),
+                        on,
+                        format!("src-{k}"),
+                        pal,
+                        None,
+                        cx,
+                        Box::new(move |v, cx| v.toggle_timeline_member_active(k, cx)),
+                    ));
+                }
+            }
+            "message" => {
+                let regex = menu.regex;
+                let cs = menu.cs;
+                let cur = t.msg_filter.is_some();
+                panel = panel.child(self.menu_title(pal, i18n::t("table.col.message")));
+                if let Some(input) = self.col_menu_input.clone() {
+                    panel = panel.child(Input::new(&input).small().w(px(200.0)).cleanable(true));
+                }
+                panel = panel
+                    .child(item_check(
+                        i18n::t("search.regex").to_string(),
+                        regex,
+                        "msg-regex".into(),
+                        pal,
+                        None,
+                        cx,
+                        Box::new(|v, _cx| v.flip_col_menu_msg_kind()),
+                    ))
+                    .child(item_check(
+                        i18n::t("search.case").to_string(),
+                        cs,
+                        "msg-case".into(),
+                        pal,
+                        None,
+                        cx,
+                        Box::new(|v, _cx| v.flip_col_menu_msg_case()),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("msg-apply")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(theme::scaled(11.5)))
+                                    .text_color(theme::hex(pal.primary))
+                                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                                    .child(i18n::t("common.apply"))
+                                    .on_click(cx.listener(|v, _e, _w, cx| {
+                                        v.apply_col_msg_filter(cx);
+                                    })),
+                            )
+                            .children(cur.then(|| {
+                                div()
+                                    .id("msg-clear")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(theme::scaled(11.5)))
+                                    .text_color(theme::hex(pal.text3))
+                                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                                    .child(i18n::t("table.filter_clear"))
+                                    .on_click(cx.listener(|v, _e, _w, _cx| {
+                                        if let Some(t) = v.active_tab_mut() {
+                                            t.msg_filter = None;
+                                            t.rebuild_view();
+                                        }
+                                        v.close_col_menu();
+                                    }))
+                            })),
+                    );
+            }
+            id if t.enabled_cols.iter().any(|c| c == id) => {
+                let name = self
+                    .settings
+                    .column_configs
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| i18n::td(&c.name))
+                    .unwrap_or_else(|| id.to_string());
+                panel = panel.child(self.menu_title(pal, &name));
+                let selected = t.col_filters.get(id).and_then(|f| f.selected.clone());
+                let include_missing = t
+                    .col_filters
+                    .get(id)
+                    .map(|f| f.include_missing)
+                    .unwrap_or(false);
+                if let Some((values, missing)) = self.col_menu_values.clone() {
+                    for (val, n) in values {
+                        let on = selected.as_ref().is_none_or(|s| s.contains(&val));
+                        let v = val.clone();
+                        let id2 = id.to_string();
+                        panel = panel.child(item_check(
+                            v.clone(),
+                            on,
+                            format!("val-{}", simple_hash(&v)),
+                            pal,
+                            Some(n),
+                            cx,
+                            Box::new(move |x, _cx| x.toggle_col_value(&id2, v.clone())),
+                        ));
+                    }
+                    if missing > 0 {
+                        let id2 = id.to_string();
+                        panel = panel.child(item_check(
+                            i18n::t("table.filter_missing").to_string(),
+                            include_missing,
+                            "val-missing".into(),
+                            pal,
+                            Some(missing),
+                            cx,
+                            Box::new(move |x, _cx| x.toggle_col_missing(&id2)),
+                        ));
+                    }
+                }
+                has_clear = selected.is_some();
+                if has_clear {
+                    let id2 = id.to_string();
+                    panel = panel.child(clear_btn("val-clear", pal).on_click(cx.listener(
+                        move |v, _e, _w, _cx| {
+                            if let Some(t) = v.active_tab_mut() {
+                                t.col_filters.remove(&id2);
+                                t.rebuild_view();
+                            }
+                            v.close_col_menu();
+                        },
+                    )));
+                }
+            }
+            _ => return None,
+        }
+        let _ = has_clear;
+
+        Some(
+            div()
+                .id("col-menu-overlay")
+                .absolute()
+                .inset_0()
+                .on_click(cx.listener(|v, _e, _w, _cx| v.close_col_menu()))
+                .child(
+                    div()
+                        .id("col-menu")
+                        .absolute()
+                        .left(px(menu.x))
+                        .top(px(menu.y))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme::hex(pal.border))
+                        .bg(theme::hex(pal.bg_elevated))
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(panel),
+                ),
+        )
+        .map(|d| d.into_any_element())
+    }
+
+    /// 消息过滤弹层:切换正则/大小写(重开时生效于「应用」)
+    fn flip_col_menu_msg_kind(&mut self) {
+        if let Some(m) = &mut self.col_menu {
+            m.regex = !m.regex;
+        }
+    }
+
+    fn flip_col_menu_msg_case(&mut self) {
+        if let Some(m) = &mut self.col_menu {
+            m.cs = !m.cs;
+        }
+    }
+
+    // —— 列宽拖拽 ——
+
+    fn begin_col_resize(&mut self, key: &str, start_x: f32, start_w: f32) {
+        self.col_resize = Some(ColResize {
+            key: key.to_string(),
+            start_x,
+            start_w,
+        });
+    }
+
+    /// 拖拽中的全窗覆盖层:接住鼠标移动实时调宽,松手防抖落盘
+    fn render_col_resize_overlay(
+        &mut self,
+        pal: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.col_resize.as_ref()?;
+        let _ = pal;
+        Some(
+            div()
+                .id("col-resize-overlay")
+                .absolute()
+                .inset_0()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _w, cx| {
+                    let Some(r) = v.col_resize.clone() else {
+                        return;
+                    };
+                    let new_w = r.start_w + (f32::from(e.position.x) - r.start_x);
+                    let new_w = new_w.clamp(32.0, 800.0);
+                    if v.col_width(&r.key, 0.0) != new_w {
+                        v.settings.table_col_widths.insert(r.key.clone(), new_w);
+                        v.rows_cache.invalidate();
+                        if let Some(t) = v.active_tab_mut() {
+                            t.heights.clear();
+                            t.heights_w = 0.0;
+                        }
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|v, _e, _w, cx| {
+                        if v.col_resize.take().is_some() {
+                            v.schedule_save(cx);
+                        }
+                    }),
+                ),
+        )
+        .map(|d| d.into_any_element())
+    }
+
+    // —— 表格过滤处理器 ——
+
+    /// 应用消息列过滤(表格视图):与检索同一套匹配语义,按显示文本判定
+    fn apply_col_msg_filter(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.col_menu.clone() else {
+            return;
+        };
+        let query = self
+            .col_menu_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let matcher = if query.is_empty() {
+            None
+        } else {
+            search::compile(&search::SearchState {
+                query: query.clone(),
+                regex: menu.regex,
+                case_sensitive: menu.cs,
+            })
+            .ok()
+            .flatten()
+        };
+        if let Some(t) = self.active_tab_mut() {
+            t.msg_filter = matcher.map(|m| MsgFilter {
+                query,
+                matcher: m,
+                case_sensitive: menu.cs,
+            });
+            t.rebuild_view();
+        }
+        self.close_col_menu();
+        cx.notify();
+    }
+
+    /// 切换扩展列值过滤的勾选项
+    fn toggle_col_value(&mut self, key: &str, val: String) {
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        let f = t.col_filters.entry(key.to_string()).or_default();
+        match &mut f.selected {
+            None => {
+                let mut set = std::collections::HashSet::new();
+                set.insert(val);
+                f.selected = Some(set);
+            }
+            Some(set) => {
+                if !set.remove(&val) {
+                    set.insert(val);
+                }
+                if set.is_empty() {
+                    f.selected = None;
+                }
+            }
+        }
+        if f.selected.is_none() && !f.include_missing {
+            t.col_filters.remove(key);
+        }
+        t.rebuild_view();
+    }
+
+    /// 切换「保留无值行」
+    fn toggle_col_missing(&mut self, key: &str) {
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        let f = t.col_filters.entry(key.to_string()).or_default();
+        f.include_missing = !f.include_missing;
+        if f.selected.is_none() && !f.include_missing {
+            t.col_filters.remove(key);
+        }
+        t.rebuild_view();
+    }
+
+    /// 切换时间线成员参与状态(列过滤弹层入口;与来源条同一状态)
+    fn toggle_timeline_member_active(&mut self, k: usize, cx: &mut Context<Self>) {
+        let ti = self.active.min(self.tabs.len().saturating_sub(1));
+        self.toggle_timeline_member(ti, k, cx);
+    }
+
+    /// 切换当前标签的表格/经典视图
+    fn toggle_table_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.active_tab_mut() {
+            if t.code.is_none() {
+                t.table = !t.table;
+                t.heights.clear();
+                t.heights_w = 0.0;
+            }
+        }
+        self.rows_cache.invalidate();
+        cx.notify();
+    }
+
+    // —— 设置页:扩展列配置编辑 ——
+
+    /// 用设置里选中列的内容重建编辑输入框
+    fn col_editor_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.settings_panel.as_mut() else {
+            return;
+        };
+        let cur = self
+            .settings
+            .column_configs
+            .get(d.col_sel)
+            .cloned()
+            .unwrap_or(crate::columns::ColumnConfig {
+                id: String::new(),
+                name: String::new(),
+                regex: String::new(),
+                enabled: true,
+            });
+        let (name, regex) = (cur.name.clone(), cur.regex.clone());
+        d.col_name
+            .update(cx, |st, cx| st.set_value(name, window, cx));
+        d.col_regex
+            .update(cx, |st, cx| st.set_value(regex, window, cx));
+        d.col_err = None;
+    }
+
+    fn select_column(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.settings_panel.as_mut() else {
+            return;
+        };
+        d.col_sel = i;
+        self.col_editor_reload(window, cx);
+    }
+
+    fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = format!(
+            "col-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        self.settings
+            .column_configs
+            .push(crate::columns::ColumnConfig {
+                id: id.clone(),
+                name: i18n::t("columns.new_name").to_string(),
+                regex: String::new(),
+                enabled: true,
+            });
+        let i = self.settings.column_configs.len() - 1;
+        self.settings_apply(true, cx);
+        let Some(d) = self.settings_panel.as_mut() else {
+            return;
+        };
+        d.col_sel = i;
+        self.col_editor_reload(window, cx);
+        cx.notify();
+    }
+
+    fn del_column(&mut self, cx: &mut Context<Self>) {
+        let sel = self.settings_panel.as_ref().map(|d| d.col_sel).unwrap_or(0);
+        if sel < self.settings.column_configs.len() {
+            self.settings.column_configs.remove(sel);
+            let n = self.settings.column_configs.len();
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.col_sel = sel.min(n.saturating_sub(1));
+            }
+            self.settings_apply(true, cx);
+            cx.notify();
+        }
+    }
+
+    /// 保存选中列的名称与正则(正则非法时红字提示,不落盘)
+    fn save_column(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.settings_panel.as_ref() else {
+            return;
+        };
+        let sel = d.col_sel;
+        let name = d.col_name.read(cx).value().trim().to_string();
+        let regex = d.col_regex.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.col_err = Some(i18n::t("columns.name_required").to_string());
+            }
+            return;
+        }
+        if let Err(e) = crate::columns::validate_regex(&regex) {
+            if let Some(d) = self.settings_panel.as_mut() {
+                d.col_err = Some(i18n::tf("columns.regex_bad", &[("e", e)]));
+            }
+            return;
+        }
+        if let Some(c) = self.settings.column_configs.get_mut(sel) {
+            c.name = name;
+            c.regex = regex;
+        }
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.col_err = None;
+        }
+        self.settings_apply(true, cx);
+        cx.notify();
+    }
+
+    fn toggle_column_enabled(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(c) = self.settings.column_configs.get_mut(i) {
+            c.enabled = !c.enabled;
+            self.settings_apply(true, cx);
+            cx.notify();
+        }
+    }
+
+    /// 「分析配置」页底部的扩展列编辑区:列表(点选)+ 名称/正则 + 保存/删除
+    fn render_columns_editor(
+        &mut self,
+        pal: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = self.log_font(cx);
+        let sel = self.settings_panel.as_ref().map(|d| d.col_sel).unwrap_or(0);
+        let cols: Vec<(String, bool, String)> = self
+            .settings
+            .column_configs
+            .iter()
+            .map(|c| (i18n::td(&c.name), c.enabled, c.id.clone()))
+            .collect();
+        let mut rows = Vec::new();
+        for (i, (name, enabled, id)) in cols.iter().enumerate() {
+            let on = i == sel;
+            let sw = switch_el(SharedString::from(format!("col-on-{id}")), *enabled, pal)
+                .on_click(cx.listener(move |v, _e, _w, cx| v.toggle_column_enabled(i, cx)));
+            let used = self
+                .settings
+                .command_presets
+                .iter()
+                .filter(|p| p.column_config_ids.contains(id))
+                .count();
+            let mut row = div()
+                .id(SharedString::from(format!("col-item-{i}")))
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .border_b_1()
+                .border_color(theme::hex(pal.split))
+                .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                .bg(if on {
+                    theme::hex(pal.fill)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(theme::scaled(12.0)))
+                        .text_color(theme::hex(if on { pal.text1 } else { pal.text2 }))
+                        .child(name.clone()),
+                )
+                .children((used > 0).then(|| {
+                    div()
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(theme::hex(pal.fill))
+                        .text_size(px(theme::scaled(10.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::tf("columns.used_by", &[("n", used.to_string())]))
+                }))
+                .child(div().w(px(36.0)).child(sw))
+                .child(
+                    panel_icon_btn(
+                        SharedString::from(format!("col-del-{id}")),
+                        "icons/delete.svg",
+                        SharedString::from(i18n::t("columns.del.tip")),
+                        pal,
+                    )
+                    .on_click(cx.listener(move |v, _e, _w, cx| v.del_column(cx))),
+                )
+                .on_click(cx.listener(move |v, _e, w, cx| v.select_column(i, w, cx)));
+            let _ = &mut row;
+            rows.push(row.into_any_element());
+        }
+        let add_btn = panel_icon_btn(
+            "col-add",
+            "icons/config-new.svg",
+            SharedString::from(i18n::t("columns.add.tip")),
+            pal,
+        )
+        .on_click(cx.listener(|v, _e, w, cx| v.add_column(w, cx)));
+
+        let has = self.settings.column_configs.get(sel).is_some();
+        let mut editor = div().flex().flex_col().gap(px(8.0));
+        if has {
+            let d = self.settings_panel.as_ref().unwrap();
+            editor = editor
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .text_size(px(theme::scaled(11.5)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(i18n::t("columns.name")),
+                        )
+                        .child(Input::new(&d.col_name).small().w(px(220.0))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .pt(px(5.0))
+                                .text_size(px(theme::scaled(11.5)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(i18n::t("columns.regex")),
+                        )
+                        .child(
+                            Textarea::new(&d.col_regex)
+                                .small()
+                                .w(px(420.0))
+                                .font_family(mono)
+                                .text_size(px(theme::scaled(12.0))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("col-save")
+                                .cursor(CursorStyle::PointingHand)
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(theme::hex(pal.primary))
+                                .text_size(px(theme::scaled(11.5)))
+                                .text_color(theme::hex(pal.on_primary))
+                                .hover(|s| s.opacity(0.9))
+                                .child(i18n::t("common.save"))
+                                .on_click(cx.listener(|v, _e, _w, cx| v.save_column(cx))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::scaled(10.5)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(i18n::t("columns.hint")),
+                        ),
+                );
+            if let Some(e) = &self.settings_panel.as_ref().unwrap().col_err {
+                editor = editor.child(
+                    div()
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(pal.error))
+                        .child(e.clone()),
+                );
+            }
+        } else {
+            editor = editor.child(
+                div()
+                    .text_size(px(theme::scaled(11.5)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("columns.empty")),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(settings_group(
+                "columns-editor",
+                i18n::t("columns.title"),
+                Some(add_btn.into_any_element()),
+                rows,
+                ScrollHandle::new(),
+                pal,
+            ))
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pb(px(14.0))
+                    .bg(theme::hex(pal.bg_bar))
+                    .border_1()
+                    .border_color(theme::hex(pal.split))
+                    .rounded(px(8.0))
+                    .child(editor),
+            )
+            .into_any_element()
+    }
+
     /// 空白标签页:VS Code 式欢迎页(内嵌「打开日志源」表单 + 最近打开)
     fn render_welcome(&self, ti: usize, cx: &mut Context<Self>) -> AnyElement {
         let light = !cx.theme().mode.is_dark();
@@ -12381,6 +13938,8 @@ impl AppView {
         let mut field_rows: Vec<AnyElement> = Vec::new();
         let mut resolve_rows: Vec<AnyElement> = Vec::new();
         let mut cfg_chips: Vec<AnyElement> = Vec::new();
+        let p_cols: Vec<String> = d.p_cols.clone();
+        let p_maps: Vec<PresetMapEdit> = d.p_maps.clone();
         if preset_edit_sel.is_some() {
             // 外层 d 即 settings_panel,不再重复借用
             {
@@ -12647,6 +14206,170 @@ impl AppView {
                         .children(cfg_chips)
                         .into_any_element(),
                 ));
+
+            // —— 扩展列引用 + 字典映射命令 ——
+            let mut col_rows: Vec<AnyElement> = Vec::new();
+            for (i, c) in self.settings.column_configs.iter().enumerate() {
+                let id = c.id.clone();
+                let on = p_cols.iter().any(|x| x == &id);
+                col_rows.push(
+                    div()
+                        .id(SharedString::from(format!("pcol-{i}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(if on {
+                            theme::hex(pal.primary)
+                        } else {
+                            theme::hex(pal.border)
+                        })
+                        .bg(if on {
+                            theme::hexa(pal.primary, 0.10)
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(if on {
+                            theme::hex(pal.primary)
+                        } else {
+                            theme::hex(pal.text2)
+                        })
+                        .child(if on { "✓ " } else { "" })
+                        .child(i18n::td(&c.name))
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |v, _e, _w, cx| v.preset_toggle_column(&id, cx)
+                        }))
+                        .into_any_element(),
+                );
+            }
+            let mut map_rows: Vec<AnyElement> = Vec::new();
+            let col_options: Vec<String> = self
+                .settings
+                .column_configs
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            for (mi, m) in p_maps.iter().enumerate() {
+                let mut chips = div().flex().flex_wrap().gap(px(4.0));
+                for cid in &col_options {
+                    let name = self
+                        .settings
+                        .column_configs
+                        .iter()
+                        .find(|c| c.id == *cid)
+                        .map(|c| i18n::td(&c.name))
+                        .unwrap_or_else(|| cid.clone());
+                    let on = &m.key == cid;
+                    chips = chips.child(
+                        div()
+                            .id(SharedString::from(format!("pmap-key-{mi}-{cid}")))
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(if on {
+                                theme::hexa(pal.primary, 0.12)
+                            } else {
+                                theme::hex(pal.fill)
+                            })
+                            .text_size(px(theme::scaled(10.5)))
+                            .text_color(if on {
+                                theme::hex(pal.primary)
+                            } else {
+                                theme::hex(pal.text3)
+                            })
+                            .child(name)
+                            .on_click(cx.listener({
+                                let cid = cid.clone();
+                                move |v, _e, _w, _cx| {
+                                    if let Some(d) = v.settings_panel.as_mut() {
+                                        if let Some(m) = d.p_maps.get_mut(mi) {
+                                            m.key = cid.clone();
+                                        }
+                                    }
+                                    _cx.notify();
+                                }
+                            })),
+                    );
+                }
+                map_rows.push(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .w(px(150.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(theme::scaled(10.5)))
+                                        .text_color(theme::hex(pal.text3))
+                                        .child(i18n::t("presets.map.target")),
+                                )
+                                .child(chips),
+                        )
+                        .child(Textarea::new(&m.argv).small().w(px(280.0)))
+                        .child(
+                            panel_icon_btn(
+                                SharedString::from(format!("pmap-del-{mi}")),
+                                "icons/delete.svg",
+                                SharedString::from(i18n::t("presets.map.del")),
+                                pal,
+                            )
+                            .on_click(
+                                cx.listener(move |v, _e, _w, cx| v.preset_map_remove(mi, cx)),
+                            ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            ed_box = ed_box
+                .child(settings_row(
+                    pal,
+                    i18n::t("presets.columns"),
+                    Some(i18n::t("presets.columns.desc").into()),
+                    div()
+                        .w(px(520.0))
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(col_rows)
+                        .into_any_element(),
+                ))
+                .child(settings_row(
+                    pal,
+                    i18n::t("presets.map"),
+                    Some(i18n::t("presets.map.desc").into()),
+                    div()
+                        .w(px(520.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(map_rows)
+                        .child(
+                            div().flex().justify_end().child(
+                                panel_icon_btn(
+                                    "preset-map-add",
+                                    "icons/config-new.svg",
+                                    SharedString::from(i18n::t("presets.map.add")),
+                                    pal,
+                                )
+                                .on_click(cx.listener(|v, _e, w, cx| v.preset_map_add(w, cx))),
+                            ),
+                        )
+                        .into_any_element(),
+                ));
             if let Some(e) = p_err {
                 ed_box = ed_box.child(
                     div()
@@ -12813,7 +14536,15 @@ impl AppView {
             .into_any_element();
 
         let body: AnyElement = if tab_sel == 2 && !searching {
-            config_page
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(config_page)
+                .child(self.render_columns_editor(pal, cx))
+                .into_any_element()
         } else if tab_sel == 3 && !searching {
             ts_page
         } else if tab_sel == 4 && !searching {
@@ -13320,7 +15051,9 @@ impl AppView {
         let Tab {
             timeline,
             engine,
+            col_engine,
             store,
+            dictionary: tab_dictionary,
             ..
         } = tab;
         let Some(members) = timeline.as_mut() else {
@@ -13345,9 +15078,10 @@ impl AppView {
                         member.err = None;
                         member.note = None;
                         member.done = false;
-                        let block = parse_member_block(member, engine, &data, at, src);
+                        let (block, spans) =
+                            parse_member_block(member, engine, col_engine, &data, at, src);
                         if !block.is_empty() {
-                            let pos = store.insert_block(block);
+                            let pos = store.insert_block(block, spans);
                             if pos < len_before {
                                 resync = true;
                             }
@@ -13369,9 +15103,10 @@ impl AppView {
                         member.done = true;
                         // 该源的历史整体替换:先抽掉旧行,再按新内容并入
                         store.retain_src(src);
-                        let block = parse_member_block(member, engine, &data, None, src);
+                        let (block, spans) =
+                            parse_member_block(member, engine, col_engine, &data, None, src);
                         if !block.is_empty() {
-                            store.insert_block(block);
+                            store.insert_block(block, spans);
                         }
                         resync = true;
                     }
@@ -13388,6 +15123,11 @@ impl AppView {
                         member.done = true;
                     }
                     Msg::EncodingDetected { name } => member.encoding = name,
+                    Msg::Map { key, pairs } => {
+                        let dict = tab_dictionary.entry((src, key)).or_default();
+                        dict.clear();
+                        dict.extend(pairs);
+                    }
                     Msg::Exited { code, retry_in } => {
                         let note = match (code, retry_in) {
                             (Some(c), Some(s)) => i18n::tf(
@@ -13452,9 +15192,9 @@ impl AppView {
         // 分帧重判定:每个标签最多 RELEVEL_CHUNK 行,期间状态栏提示
         for tab in self.tabs.iter_mut() {
             let Some(next) = tab.relevel else { continue };
-            let end = tab
-                .store
-                .relevel_range(&tab.engine, next, next + RELEVEL_CHUNK);
+            let end =
+                tab.store
+                    .relevel_range(&tab.engine, &tab.col_engine, next, next + RELEVEL_CHUNK);
             if end >= tab.store.len() {
                 tab.relevel = None;
                 tab.rebuild_matched();
@@ -13497,8 +15237,14 @@ impl AppView {
                             let dropped_before = tab.store.dropped;
                             tab.exit_note = None;
                             let len_before = tab.store.len();
-                            tab.store
-                                .push_bytes(&data, &tab.engine, at, Some(&mut tab.stamp), 0);
+                            tab.store.push_bytes(
+                                &data,
+                                &tab.engine,
+                                &tab.col_engine,
+                                at,
+                                Some(&mut tab.stamp),
+                                0,
+                            );
                             tab.store.bytes_loaded = offset;
                             tab.store.set_total(size);
                             tab.err = None;
@@ -13513,8 +15259,13 @@ impl AppView {
                         }
                         Msg::Replace { data, offset, size } => {
                             tab.stamp.reset(None);
-                            tab.store
-                                .reset_with(&data, offset, &tab.engine, Some(&mut tab.stamp));
+                            tab.store.reset_with(
+                                &data,
+                                offset,
+                                &tab.engine,
+                                &tab.col_engine,
+                                Some(&mut tab.stamp),
+                            );
                             tab.store.set_total(size);
                             tab.err = None;
                             tab.pending_new = 0;
@@ -13552,6 +15303,11 @@ impl AppView {
                         Msg::Complete => tab.loading = None,
                         Msg::NoFollow => tab.no_follow = true,
                         Msg::EncodingDetected { name } => tab.encoding = name,
+                        Msg::Map { key, pairs } => {
+                            let dict = tab.dictionary.entry((0, key)).or_default();
+                            dict.clear();
+                            dict.extend(pairs);
+                        }
                         Msg::Exited { code, retry_in } => {
                             let note = match (code, retry_in) {
                                 (Some(c), Some(s)) => i18n::tf(
@@ -13723,11 +15479,16 @@ impl AppView {
                 window.viewport_size().width
             }
         };
-        let gutter = px(24.0)
-            + if show_fold { px(FOLD_W) } else { px(0.0) }
-            + if show_ln { px(52.0) } else { px(0.0) }
-            + if show_ts { px(TS_W) } else { px(0.0) }
-            + if show_src { px(SRC_W) } else { px(0.0) };
+        // 表格视图的列宽来自设置(含扩展列),与表头/行渲染同一份
+        let gutter = if let Some((_, g)) = self.table_cols() {
+            px(g)
+        } else {
+            px(24.0)
+                + if show_fold { px(FOLD_W) } else { px(0.0) }
+                + if show_ln { px(52.0) } else { px(0.0) }
+                + if show_ts { px(TS_W) } else { px(0.0) }
+                + if show_src { px(SRC_W) } else { px(0.0) }
+        };
         let wrap_w = f32::from((viewport_w - gutter).max(px(120.0)));
         let row_h = theme::row_h();
         let font_size = theme::log_scaled(13.0);
@@ -13748,8 +15509,11 @@ impl AppView {
                 let font = gpui_kit::font(mono.clone());
                 while tab.heights.len() < len && budget > 0 {
                     let i = tab.heights.len();
-                    let text = tab.store.lines[i].text.clone();
-                    let h = measure_row_height(window, &text, &font, font_size, row_h, wrap_w);
+                    // 表格视图按剥离时间戳后的显示文本测量
+                    let line = &tab.store.lines[i];
+                    let off = AppView::message_offset(tab, line);
+                    let text = &line.text[off..];
+                    let h = measure_row_height(window, text, &font, font_size, row_h, wrap_w);
                     tab.heights.push(h);
                     budget -= 1;
                 }
@@ -13760,7 +15524,8 @@ impl AppView {
         }
 
         let tab = &self.tabs[ti];
-        let key = (key_tab, n, gen, wrap, wrap_w);
+        // 表格/经典切换会改变行显示内容(时间戳剥离),必须区分
+        let key = (key_tab, n, gen, wrap, wrap_w, tab.table);
         let measured_now = tab.heights.len();
         if self.rows_cache.key != key || measured_now < self.rows_cache.measured {
             // 结构变化(换标签/开关换行/重建视图/宽度变化/高度被截断):整表重建
@@ -13772,8 +15537,10 @@ impl AppView {
                     None => continue,
                 };
                 let height = if wrap {
+                    let line = &tab.store.lines[li];
+                    let off = AppView::message_offset(tab, line);
                     tab.heights.get(li).copied().unwrap_or_else(|| {
-                        estimate_row_height(&tab.store.lines[li].text, wrap_w, char_w, row_h)
+                        estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
                     })
                 } else {
                     row_h
@@ -13805,8 +15572,10 @@ impl AppView {
                     Some(l) => l as usize,
                     None => continue,
                 };
+                let line = &tab.store.lines[li];
+                let off = AppView::message_offset(tab, line);
                 let height = tab.heights.get(li).copied().unwrap_or_else(|| {
-                    estimate_row_height(&tab.store.lines[li].text, wrap_w, char_w, row_h)
+                    estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
                 });
                 sizes_rc.push(Size {
                     width: px(0.0),
@@ -13863,6 +15632,31 @@ impl AppView {
         let sizes = self.rows_cache.sizes.clone();
         let entity = cx.entity();
         let mut spans_buf: Vec<(usize, usize)> = Vec::new();
+        // 表格视图:列宽取持久化值、扩展列清单与字典一并备好;经典模式沿用既有常量
+        let (w_time, w_line, w_level) = if t.table {
+            (
+                self.col_width("time", TS_W),
+                self.col_width("line", LINE_W),
+                self.col_width("level", LEVEL_W),
+            )
+        } else {
+            (TS_W, 52.0, LEVEL_W)
+        };
+        let ext_cols: Vec<(u8, String, f32)> = if t.table {
+            t.enabled_cols
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| t.col_engine.has_col(*i as u8))
+                .map(|(i, id)| (i as u8, id.clone(), self.col_width(id, EXT_W)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let dict = if ext_cols.is_empty() {
+            BTreeMap::new()
+        } else {
+            t.dictionary.clone()
+        };
 
         let mut out = Vec::with_capacity(range.end - range.start);
         for pos in range {
@@ -14028,7 +15822,7 @@ impl AppView {
                     .unwrap_or_default();
                 row = row.child(
                     div()
-                        .w(px(TS_W))
+                        .w(px(w_time))
                         .flex_shrink_0()
                         .pr(px(10.0))
                         .text_size(px(theme::log_scaled(11.0)))
@@ -14044,7 +15838,7 @@ impl AppView {
             if show_ln && line.level != SEP {
                 row = row.child(
                     div()
-                        .w(px(52.0))
+                        .w(px(w_line))
                         .flex_shrink_0()
                         .pr(px(12.0))
                         .text_right()
@@ -14060,7 +15854,7 @@ impl AppView {
                 row = row.child(
                     div()
                         .flex_shrink_0()
-                        .w(px(46.0))
+                        .w(px(w_level))
                         .h(px(row_h))
                         .mr(px(6.0))
                         .flex()
@@ -14073,6 +15867,39 @@ impl AppView {
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(crate::level::level_name(line.level)),
                 );
+            }
+
+            // 扩展列:提取值单元格;字典列显示映射值(如 pid→包名),miss 淡显原始值
+            if !ext_cols.is_empty() && line.level != SEP {
+                let spans = t.store.fields.get(li as usize);
+                for (idx, id, w) in &ext_cols {
+                    let raw = spans.and_then(|sp| {
+                        sp.iter()
+                            .find(|(c, _, _)| c == idx)
+                            .map(|(_, s, e)| &line.text[*s as usize..*e as usize])
+                    });
+                    let mapped =
+                        raw.and_then(|r| dict.get(&(line.src, id.clone())).and_then(|m| m.get(r)));
+                    let (shown, dim) = match (raw, mapped) {
+                        (_, Some(v)) => (v.as_str(), false),
+                        (Some(r), None) => (r, dict.contains_key(&(line.src, id.clone()))),
+                        (None, _) => ("—", true),
+                    };
+                    row = row.child(
+                        div()
+                            .w(px(*w))
+                            .flex_shrink_0()
+                            .pr(px(8.0))
+                            .overflow_hidden()
+                            .text_size(px(theme::log_scaled(12.0)))
+                            .text_color(if dim {
+                                theme::hexa(pal.text3, 0.6)
+                            } else {
+                                theme::hex(pal.text2)
+                            })
+                            .child(SharedString::from(shown.to_string())),
+                    );
+                }
             }
 
             // 链接识别(URL / 文件路径):下划线 + 主题色;右键可「在新标签页打开」
@@ -14098,10 +15925,19 @@ impl AppView {
                 (Some(_), false) => {
                     merge_row_highlights(&[], &searched, &[], link_color, hl_bg, hl_fg)
                 }
-                // 非代码行:ANSI + 检索 + 链接合并
+                // 非代码行:ANSI + 检索 + 链接合并;表格视图剥离时间戳后整体平移
                 (None, _) => {
                     let ansi = ansi_row_highlights(&line.ansi, pal);
-                    merge_row_highlights(&ansi, &searched, &line_links, link_color, hl_bg, hl_fg)
+                    let merged = merge_row_highlights(
+                        &ansi,
+                        &searched,
+                        &line_links,
+                        link_color,
+                        hl_bg,
+                        hl_fg,
+                    );
+                    let off = AppView::message_offset(t, line);
+                    project_ranges(merged, off, line.text.len() - off)
                 }
             };
 
@@ -14128,11 +15964,13 @@ impl AppView {
             // 可选中的日志文本(拖选 + Cmd/Ctrl+C 由窗口级选区层处理)
             // 文本容器自身记录窗口边界(prepaint 回填),供右键时定位鼠标下的链接
             let text_bounds = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
-            // 收起态在保留前缀末行追加省略号;仅影响展示,链接/检索区间仍按原文计算
+            // 收起态在保留前缀末行追加省略号;仅影响展示,链接/检索区间仍按原文计算。
+            // 表格视图剥离行首时间戳原文(时间列已展示归一化时间,消息列不再重复)
+            let msg_off = AppView::message_offset(t, line);
             let text = if fold_mark.is_some_and(|m| !m.expanded) {
-                SharedString::from(format!("{} …", line.text))
+                SharedString::from(format!("{} …", &line.text[msg_off..]))
             } else {
-                SharedString::from(line.text.clone())
+                SharedString::from(&*line.text[msg_off..].to_owned())
             };
             let text_id = SharedString::from(format!("rowtext-{}-{}", tab_id, pos));
             let text_cell = div().flex_1().min_w(px(0.0)).overflow_hidden().child(
@@ -14147,9 +15985,12 @@ impl AppView {
                 }));
             }
 
-            // 右键菜单:链接动作 / 复制整行 / 复制选中文本 / 跳到末尾
+            // 右键菜单:链接动作 / 复制整行 / 复制选中文本 / 跳到末尾。
+            // 链接命中与目标提取在显示文本坐标系(表格视图已剥离时间戳前缀);
+            // 「复制整行」仍给原文。选区字节与原文一致,无需映射。
             let row_text = line.text.clone();
-            let menu_links = line_links;
+            let disp_text = line.text[msg_off..].to_string();
+            let menu_links = project_links(&line_links, msg_off, line.text.len() - msg_off);
             let menu_mono = mono.clone();
             let this = entity.clone();
             let this_copy = this.clone();
@@ -14161,7 +16002,7 @@ impl AppView {
 
                 // 指针在链接上时精确命中;否则回退到本行的链接列表(最多 3 个)
                 let hit = text_bounds.borrow().as_ref().and_then(|bounds| {
-                    link_at_cursor(window, &row_text, &menu_links, *bounds, wrap, &menu_mono)
+                    link_at_cursor(window, &disp_text, &menu_links, *bounds, wrap, &menu_mono)
                 });
                 let precise = hit.is_some();
                 let targets: Vec<links::Link> = match hit {
@@ -14169,7 +16010,7 @@ impl AppView {
                     None => menu_links.iter().take(3).cloned().collect(),
                 };
                 for link in &targets {
-                    let target = row_text
+                    let target = disp_text
                         .get(link.start..link.end)
                         .unwrap_or_default()
                         .to_string();
@@ -14475,6 +16316,7 @@ impl AppView {
                 t.store.push_bytes(
                     text.as_bytes(),
                     &crate::code::no_level_engine(),
+                    &Tab::no_cols(),
                     None,
                     None,
                     0,
@@ -14650,6 +16492,7 @@ impl AppView {
             t.store.push_bytes(
                 d.text.as_bytes(),
                 &crate::code::no_level_engine(),
+                &Tab::no_cols(),
                 None,
                 None,
                 0,
@@ -15091,6 +16934,7 @@ impl AppView {
             )
         });
         let wrap_on = cur.is_some_and(|t| t.wrap);
+        let table_on = cur.is_some_and(|t| t.table) && !is_code;
         let cfg_on = cur.map_or(0, |t| t.enabled_count());
         let cfg_total = self.settings.configs.len();
 
@@ -15730,6 +17574,61 @@ impl AppView {
             })
             .on_click(cx.listener(|v, _e, _w, _cx| v.toggle_tab_wrap()));
 
+        // 表格/经典视图切换(代码/JSON 标签强制经典,按钮隐藏)
+        let table_btn = div()
+            .id("btn-table")
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .bg(if table_on {
+                theme::hexa(pal.primary, 0.12)
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .text_size(px(theme::scaled(11.0)))
+            .text_color(if table_on {
+                theme::hex(pal.primary)
+            } else {
+                theme::hex(pal.text2)
+            })
+            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+            .child(
+                svg()
+                    .path(if table_on {
+                        "icons/table.svg"
+                    } else {
+                        "icons/list.svg"
+                    })
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .text_color(if table_on {
+                        theme::hex(pal.primary)
+                    } else {
+                        theme::hex(pal.text2)
+                    }),
+            )
+            .child(if table_on {
+                i18n::t("table.view")
+            } else {
+                i18n::t("classic.view")
+            })
+            .tooltip(move |window, cx| {
+                let tip = SharedString::from(if table_on {
+                    i18n::t("table.view.hint")
+                } else {
+                    i18n::t("classic.view.hint")
+                });
+                gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                    div().text_size(px(theme::scaled(11.0))).child(tip.clone())
+                })
+                .build(window, cx)
+            })
+            .on_click(cx.listener(|v, _e, _w, cx| v.toggle_table_view(cx)));
+
         // 检索结果导航:仅高亮模式且存在命中时显示(过滤模式行已筛好,无需跳转)
         let match_nav: Option<AnyElement> = if !filter_mode && matched_n > 0 {
             let nav_btn = |id: &'static str, label: &'static str| {
@@ -15973,6 +17872,7 @@ impl AppView {
                 .child(div().flex().gap(px(4.0)).overflow_hidden().children(chips))
                 .child(cfg_btn)
                 .child(wrap_btn)
+                .children((!is_code).then_some(table_btn))
                 .children(code_bar)
                 .child(div().flex_1())
                 .child(
@@ -16303,13 +18203,24 @@ impl AppView {
             this.render_rows(range, cx)
         })
         .track_scroll(&self.list);
+        // 表格视图:表头固定在虚拟列表上方(列宽与行渲染共用同一份)
+        let header_el = self.render_table_header(pal, cx);
         let log_area = div()
             .flex_1()
             .min_h(px(0.0))
-            .relative()
+            .flex()
+            .flex_col()
             .overflow_hidden()
-            .child(log_list)
-            .child(Scrollbar::vertical(&self.list));
+            .children(header_el)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .relative()
+                    .overflow_hidden()
+                    .child(log_list)
+                    .child(Scrollbar::vertical(&self.list)),
+            );
         // 未跟随时的"新行"提示浮标
         let log_area = if has_tabs && !follow && pending_new > 0 {
             log_area.child(
@@ -16471,6 +18382,8 @@ impl AppView {
             .children(self.render_jump_dialog(cx))
             .children(self.render_config_menu(cx))
             .children(self.render_encoding_menu(window, cx))
+            .children(self.render_col_menu(pal, cx))
+            .children(self.render_col_resize_overlay(pal, cx))
             // 复制等操作的短提示:贴着鼠标位置上方出现
             .children(toast_el)
             // 选区层放在内容之后,才能在行底色之上画出选中高亮
@@ -16981,25 +18894,30 @@ fn validate_ssh_conn(host: &str, user: &str, port_txt: &str) -> Option<String> {
 fn parse_member_block(
     member: &mut TlSrc,
     engine: &Engine,
+    cols: &crate::columns::Engine,
     data: &[u8],
     at: Option<i64>,
     src: u8,
-) -> Vec<crate::lines::Line> {
+) -> (Vec<crate::lines::Line>, Vec<crate::lines::FieldSpans>) {
     let texts = member.splitter.push(data);
     let mut prev = member.prev_level;
     let mut block = Vec::with_capacity(texts.len());
+    let mut spans = Vec::with_capacity(texts.len());
     for text in texts {
-        block.push(crate::lines::annotate(
+        let (line, fields) = crate::lines::annotate(
             text,
             engine,
+            cols,
             Some(&mut member.stamp),
             at,
             src,
             &mut prev,
-        ));
+        );
+        block.push(line);
+        spans.push(fields);
     }
     member.prev_level = prev;
-    block
+    (block, spans)
 }
 
 /// 源的时间锚点(Unix 毫秒):本地文件用 mtime,缺日期的时间戳据此补齐;
@@ -17036,6 +18954,7 @@ fn command_plan(settings: &Settings, params: &SourceParams) -> Option<CommandPla
         None => Some(CommandPlan {
             argv: argv.clone(),
             resolve: Vec::new(),
+            maps: Vec::new(),
             raw: *raw,
         }),
     }
@@ -18283,8 +20202,14 @@ mod tests {
         let mut shared = super::SharedEngines::new(&s);
         let mut tab = super::Tab::blank(&s, 0, &mut shared);
         let engine = tab.engine.clone();
-        tab.store
-            .push_bytes(b"one\ntwo\nthree\n", &engine, None, None, 0);
+        tab.store.push_bytes(
+            b"one\ntwo\nthree\n",
+            &engine,
+            &super::Tab::no_cols(),
+            None,
+            None,
+            0,
+        );
         assert_eq!(tab.selected_text(), None);
         tab.sel_anchor = Some(0);
         tab.sel_focus = Some(1);
