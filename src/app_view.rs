@@ -1866,6 +1866,10 @@ struct SettingsDialog {
     p_err: Option<String>,
     p_notice: Option<String>,
     // —— 设置页滚动句柄:新增条目后把新项滚进可视区域 ——
+    /// 通用页(外观/日志/连接/快捷键/关于与检索结果)的整页滚动
+    page: ScrollHandle,
+    /// 各设置分组卡内容区的滚动句柄(按分组 id 存,跨帧保持滚动位置)
+    group_scrolls: HashMap<String, ScrollHandle>,
     cfg_list: ScrollHandle,
     cfg_detail: ScrollHandle,
     cfg_rules: ScrollHandle,
@@ -3765,6 +3769,8 @@ impl AppView {
             p_level_cfg: None,
             p_err: None,
             p_notice: None,
+            page: ScrollHandle::new(),
+            group_scrolls: HashMap::new(),
             cfg_list: ScrollHandle::new(),
             cfg_detail: ScrollHandle::new(),
             cfg_rules: ScrollHandle::new(),
@@ -5128,7 +5134,7 @@ impl AppView {
         }
     }
 
-    /// 收藏/取消收藏预设(选择器右键菜单与设置页共用;立即落盘)
+    /// 收藏/取消收藏预设(选择器右键菜单与设置页共用;随设置防抖落盘)
     fn preset_toggle_favorite(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(p) = self
             .settings
@@ -5137,7 +5143,7 @@ impl AppView {
             .find(|p| p.id == id)
         {
             p.favorite = !p.favorite;
-            crate::store::save(&self.settings);
+            self.schedule_save(cx);
             cx.notify();
         }
     }
@@ -5151,7 +5157,7 @@ impl AppView {
             .find(|p| p.id == id)
         {
             p.disabled = !p.disabled;
-            crate::store::save(&self.settings);
+            self.schedule_save(cx);
             cx.notify();
         }
     }
@@ -5812,7 +5818,7 @@ impl AppView {
                 added = true;
             }
         }
-        crate::store::save(&self.settings);
+        self.schedule_save(cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.host_edit = None;
             d.host_err = None;
@@ -5835,7 +5841,7 @@ impl AppView {
             } => !(host == &gone.host && *port == gone.port && user == &gone.user),
             _ => true,
         });
-        crate::store::save(&self.settings);
+        self.schedule_save(cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.host_edit = match d.host_edit {
                 Some(HostEdit::Existing(j)) if j == i => None,
@@ -6119,7 +6125,7 @@ impl AppView {
             }
             _ => self.settings.command_presets.push(preset),
         }
-        crate::store::save(&self.settings);
+        self.schedule_save(cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.preset_edit = None;
             d.p_err = None;
@@ -6139,7 +6145,7 @@ impl AppView {
             return;
         }
         self.settings.command_presets.remove(i);
-        crate::store::save(&self.settings);
+        self.schedule_save(cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.preset_edit = match d.preset_edit {
                 Some(PresetEdit::Existing(j)) if j == i => None,
@@ -6163,7 +6169,7 @@ impl AppView {
         copy.name = format!("{}{}", i18n::td(&copy.name), i18n::t("presets.copy_suffix"));
         copy.builtin = false;
         self.settings.command_presets.push(copy);
-        crate::store::save(&self.settings);
+        self.schedule_save(cx);
         let idx = self.settings.command_presets.len() - 1;
         self.preset_begin_edit(idx, window, cx);
         if let Some(d) = self.settings_panel.as_mut() {
@@ -6194,7 +6200,7 @@ impl AppView {
                     added += 1;
                 }
                 if added > 0 {
-                    crate::store::save(&self.settings);
+                    self.schedule_save(cx);
                 }
                 imported = added;
                 match (added, dup) {
@@ -6247,7 +6253,7 @@ impl AppView {
             }
         }
         if added > 0 {
-            crate::store::save(&self.settings);
+            self.schedule_save(cx);
             if let Some(d) = self.settings_panel.as_mut() {
                 d.host_list.scroll_to_bottom();
             }
@@ -6884,7 +6890,7 @@ impl AppView {
             }
         }
         if changed {
-            store::save(&self.settings);
+            self.schedule_save(cx);
         }
         if let Some(d) = self.settings_panel.as_mut() {
             d.url_cred_notice = Some(notice);
@@ -7033,7 +7039,7 @@ impl AppView {
         let r = self.settings.recents.remove(idx);
         self.purge_recent_cred(&r);
         self.recents_confirm = false;
-        store::save(&self.settings);
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -7055,7 +7061,7 @@ impl AppView {
             self.purge_recent_cred(r);
         }
         self.recents_confirm = false;
-        store::save(&self.settings);
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -10213,7 +10219,7 @@ impl AppView {
                 d.deco_light = Some(light);
             }
         }
-        let (Some(d), settings) = (self.settings_panel.as_ref(), &self.settings) else {
+        let (Some(d), settings) = (self.settings_panel.as_mut(), &self.settings) else {
             return div().flex_1().min_h(px(0.0)).into_any_element();
         };
 
@@ -11362,7 +11368,7 @@ impl AppView {
                     i18n::t("ts.formats"),
                     fmt_action,
                     fmt_rows,
-                    Some(d.ts_formats.clone()),
+                    d.ts_formats.clone(),
                     pal,
                 ));
                 detail = detail.child(
@@ -11396,12 +11402,16 @@ impl AppView {
                 );
             }
 
+            // 左右两栏各自的滚动条:挂在行容器上(滚动条不能是滚动元素的子节点)
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
+                .relative()
                 .child(list)
                 .child(detail)
+                .child(Scrollbar::vertical(&d.ts_list))
+                .child(Scrollbar::vertical(&d.ts_detail))
                 .into_any_element()
         };
 
@@ -11749,7 +11759,7 @@ impl AppView {
                     i18n::t("configs.rules"),
                     Some(rules_action.into_any_element()),
                     rule_rows,
-                    Some(d.cfg_rules.clone()),
+                    d.cfg_rules.clone(),
                     pal,
                 ));
                 detail = detail.child(
@@ -11767,12 +11777,16 @@ impl AppView {
                 );
             }
 
+            // 左右两栏各自的滚动条:挂在行容器上(滚动条不能是滚动元素的子节点)
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
+                .relative()
                 .child(list)
                 .child(detail)
+                .child(Scrollbar::vertical(&d.cfg_list))
+                .child(Scrollbar::vertical(&d.cfg_detail))
                 .into_any_element()
         };
 
@@ -12191,11 +12205,20 @@ impl AppView {
             } else {
                 group_title.to_string()
             };
-            // SSH 主机列表会变长:给它挂滚动句柄,新增主机后滚到新行
+            // 每个分组卡都挂竖向滚动条:SSH 主机组沿用 host_list(新增主机后滚到新行),
+            // 其余分组句柄按组号存在对话框里,跨帧保持滚动位置
             let scroll = if group_title == i18n::t("settings.group.ssh_hosts") {
-                Some(d.host_list.clone())
+                d.host_list.clone()
             } else {
-                None
+                let key = format!("set-group-{gi}");
+                match d.group_scrolls.get(&key) {
+                    Some(h) => h.clone(),
+                    None => {
+                        let h = ScrollHandle::new();
+                        d.group_scrolls.insert(key, h.clone());
+                        h
+                    }
+                }
             };
             groups.push(settings_group(
                 SharedString::from(format!("set-group-{gi}")),
@@ -12359,7 +12382,8 @@ impl AppView {
         let mut resolve_rows: Vec<AnyElement> = Vec::new();
         let mut cfg_chips: Vec<AnyElement> = Vec::new();
         if preset_edit_sel.is_some() {
-            if let Some(d) = self.settings_panel.as_ref() {
+            // 外层 d 即 settings_panel,不再重复借用
+            {
                 for (fi, f) in d.p_fields.iter().enumerate() {
                     field_rows.push(
                         div()
@@ -12481,10 +12505,7 @@ impl AppView {
                     );
                 }
             }
-            let sel = self
-                .settings_panel
-                .as_ref()
-                .and_then(|d| d.p_level_cfg.clone());
+            let sel = d.p_level_cfg.clone();
             let mut items: Vec<(Option<String>, String)> =
                 vec![(None, i18n::t("presets.level_cfg.none").to_string())];
             for c in &self.settings.configs {
@@ -12698,6 +12719,7 @@ impl AppView {
                                     ),
                             ),
                     )
+                    .relative()
                     .child(
                         div()
                             .id("preset-editor")
@@ -12706,6 +12728,7 @@ impl AppView {
                             .overflow_y_scroll()
                             .child(ed_box),
                     )
+                    .child(Scrollbar::vertical(&d.preset_editor))
                     .into_any_element(),
             );
         }
@@ -12755,6 +12778,7 @@ impl AppView {
                     .border_color(theme::hex(pal.border))
                     .bg(theme::hex(pal.bg_bar))
                     .overflow_hidden()
+                    .relative()
                     .child(
                         div()
                             .id("preset-list")
@@ -12764,7 +12788,8 @@ impl AppView {
                             .flex_col()
                             .overflow_y_scroll()
                             .children(preset_rows),
-                    ),
+                    )
+                    .child(Scrollbar::vertical(&d.preset_list)),
             );
         if let Some(editor) = preset_editor {
             preset_page = preset_page.child(editor);
@@ -12778,7 +12803,14 @@ impl AppView {
                     .child(n),
             );
         }
-        let preset_page: AnyElement = preset_page.into_any_element();
+        // 页级滚动条:滚动条作滚动元素的兄弟节点,避免随内容滚走
+        let preset_page: AnyElement = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .relative()
+            .child(preset_page)
+            .child(Scrollbar::vertical(&d.preset_page))
+            .into_any_element();
 
         let body: AnyElement = if tab_sel == 2 && !searching {
             config_page
@@ -12789,6 +12821,7 @@ impl AppView {
         } else {
             let mut scroll = div()
                 .id("settings-scroll")
+                .track_scroll(&d.page)
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
@@ -12808,7 +12841,14 @@ impl AppView {
             } else {
                 scroll = scroll.children(groups);
             }
-            scroll.into_any_element()
+            // 整页滚动条:滚动条作滚动元素的兄弟节点,避免随内容滚走
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .relative()
+                .child(scroll)
+                .child(Scrollbar::vertical(&d.page))
+                .into_any_element()
         };
 
         // —— 页头 ——
@@ -14736,7 +14776,7 @@ impl AppView {
         self.settings
             .shortcuts
             .insert(action.to_string(), spec.clone());
-        crate::store::save(&self.settings);
+        self.schedule_save(cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.capture = None;
             d.sc_notice = Some(match conflict {
@@ -14749,7 +14789,7 @@ impl AppView {
 
     fn reset_shortcut(&mut self, action: &str, cx: &mut Context<Self>) {
         self.settings.shortcuts.remove(action);
-        crate::store::save(&self.settings);
+        self.schedule_save(cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.capture = None;
             d.sc_notice = Some(i18n::t("shortcut.restored").into());
@@ -16795,7 +16835,7 @@ fn settings_group(
     title: impl Into<SharedString>,
     action: Option<AnyElement>,
     rows: Vec<AnyElement>,
-    scroll: Option<ScrollHandle>,
+    scroll: ScrollHandle,
     pal: &'static Palette,
 ) -> AnyElement {
     let title: SharedString = title.into();
@@ -16830,20 +16870,21 @@ fn settings_group(
         .border_color(theme::hex(pal.border))
         .bg(theme::hex(pal.bg_bar))
         .overflow_hidden()
+        // 滚动条挂在卡片上:绘制区取句柄记录的内容区 bounds,不会盖住卡片头
+        .relative()
         .child(head)
-        .child({
-            // 内容区滚动句柄:带句柄的分组可在新增条目后滚到新行
-            let body = div()
+        .child(
+            div()
                 .id(id)
+                .track_scroll(&scroll)
                 .flex()
                 .flex_col()
                 .max_h(px(theme::scaled(SETTINGS_GROUP_MAX_H)))
-                .overflow_y_scroll();
-            match scroll {
-                Some(handle) => body.track_scroll(&handle).children(rows),
-                None => body.children(rows),
-            }
-        })
+                .overflow_y_scroll()
+                .children(rows),
+        )
+        // 滚动条必须在滚动元素之外作兄弟元素,否则会随内容一起滚动
+        .child(Scrollbar::vertical(&scroll))
         .into_any_element()
 }
 
