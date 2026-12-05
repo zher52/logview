@@ -936,3 +936,12 @@
 "presets.map.target" = "目标列"
 "presets.map.del" = "删除该映射命令"
 "presets.map.add" = "新增映射命令"
+
+# ---- default table view ----
+"settings.table_view" = "默认表格视图"
+"settings.table_view.desc" = "新标签页默认按表格显示(表头、可调列宽与列过滤);可在工具栏按标签切回经典行式"
+
+# ---- column value list ----
+"table.filter_all" = "全部显示"
+"table.filter_none" = "全部隐藏"
+"table.filter_values_ph" = "在清单中查找…"

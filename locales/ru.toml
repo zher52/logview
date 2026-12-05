@@ -936,3 +936,12 @@
 "presets.map.target" = "Целевой столбец"
 "presets.map.del" = "Удалить сопоставление"
 "presets.map.add" = "Добавить сопоставление"
+
+# ---- default table view ----
+"settings.table_view" = "Таблица по умолчанию"
+"settings.table_view.desc" = "Новые вкладки открываются таблицей (заголовок, изменяемые столбцы, фильтры); можно вернуть классические строки в панели инструментов"
+
+# ---- column value list ----
+"table.filter_all" = "Показать все"
+"table.filter_none" = "Скрыть все"
+"table.filter_values_ph" = "Поиск в списке…"

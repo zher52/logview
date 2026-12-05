@@ -936,3 +936,12 @@
 "presets.map.target" = "Target column"
 "presets.map.del" = "Delete this mapping"
 "presets.map.add" = "Add mapping"
+
+# ---- default table view ----
+"settings.table_view" = "Table view by default"
+"settings.table_view.desc" = "New tabs open as a table (header, resizable columns, per-column filters); switch back to classic lines per tab from the toolbar"
+
+# ---- column value list ----
+"table.filter_all" = "Show all"
+"table.filter_none" = "Hide all"
+"table.filter_values_ph" = "Find in list…"

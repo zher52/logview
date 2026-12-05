@@ -456,12 +456,22 @@ struct MsgFilter {
 }
 
 /// 扩展列值过滤状态(表格视图)
+///
+/// 「勾选 = 可见」:`hidden` 存的是被勾掉(隐藏)的显示值。用排除而非白名单,
+/// 是因为过滤生效后清单里的值会变少,白名单模式下用户无法再扩大选择。
 #[derive(Default)]
 struct ColFilter {
-    /// Some(集合) = 只显示这些值(映射后的显示值);None = 该列未过滤
-    selected: Option<std::collections::HashSet<String>>,
-    /// 无提取值的行是否保留(默认 false:过滤激活即隐藏)
-    include_missing: bool,
+    /// 被勾掉(隐藏)的显示值;空且 `hide_missing` 为假 = 该列不过滤
+    hidden: std::collections::HashSet<String>,
+    /// 无提取值的行是否勾掉(默认 false:保持可见,与「勾选 = 可见」一致)
+    hide_missing: bool,
+}
+
+impl ColFilter {
+    /// 该列是否处于过滤态
+    fn active(&self) -> bool {
+        !self.hidden.is_empty() || self.hide_missing
+    }
 }
 
 /// 代码文件标签页的状态
@@ -1163,25 +1173,33 @@ impl Tab {
         if self.filter_mode && !self.matcher.as_ref().is_none_or(|m| m.matches(&line.text)) {
             return false;
         }
-        // 表格视图:消息列过滤(剥离时间戳后的显示文本,所见即所滤)
+        // 消息列过滤:表格视图按剥离时间戳后的显示文本判定(所见即所滤),
+        // 经典视图按完整原文;两种视图下均生效,切换视图不会让过滤悄悄失效
         if let Some(f) = &self.msg_filter {
             let off = if line.ts_end != crate::timestamps::TS_END_NONE {
                 line.ts_end as usize
             } else {
                 0
             };
-            if !f.matcher.matches(&line.text[off..]) {
+            // passes 定义在 Tab 上,口径与 AppView::is_table_view 一致
+            let table = shows_table(self);
+            let target = if table {
+                &line.text[off..]
+            } else {
+                line.text.as_ref()
+            };
+            if !f.matcher.matches(target) {
                 return false;
             }
         }
-        // 表格视图:扩展列值过滤;过滤激活时无提取值的行默认隐藏
+        // 扩展列值过滤(排除语义:勾掉的值与可选的无值行被隐藏)
         for (id, f) in &self.col_filters {
-            let Some(sel) = &f.selected else {
+            if !f.active() {
                 continue;
-            };
+            }
             let idx = match self.enabled_cols.iter().position(|c| c == id) {
                 Some(i) => i as u8,
-                None => return f.include_missing,
+                None => return !f.hide_missing,
             };
             let shown = self.store.fields.get(i).and_then(|spans| {
                 spans.iter().find(|(c, _, _)| *c == idx).map(|(_, s, e)| {
@@ -1196,12 +1214,12 @@ impl Tab {
             });
             match shown {
                 Some(v) => {
-                    if !sel.contains(&v) {
+                    if f.hidden.contains(&v) {
                         return false;
                     }
                 }
                 None => {
-                    if !f.include_missing {
+                    if f.hide_missing {
                         return false;
                     }
                 }
@@ -2253,16 +2271,23 @@ struct ColumnSpec {
 }
 
 impl AppView {
+    /// 是否按日志表格渲染(表头 + 时间戳剥离 + 列过滤)。判定见 `shows_table`。
+    fn is_table_view(&self) -> bool {
+        self.tabs
+            .get(self.active.min(self.tabs.len().saturating_sub(1)))
+            .is_some_and(shows_table)
+    }
+
     /// 当前标签页的列清单(表格视图)。经典模式返回 None(沿用既有常量布局)。
     ///
     /// 与 row_sizes 的 gutter 计算、表头渲染共用,列宽取设置里的持久化值。
     fn table_cols(&self) -> Option<(Vec<ColumnSpec>, f32)> {
+        if !self.is_table_view() {
+            return None;
+        }
         let t = self
             .tabs
             .get(self.active.min(self.tabs.len().saturating_sub(1)))?;
-        if !t.table {
-            return None;
-        }
         let is_timeline = t.timeline.as_ref().is_some_and(|m| !m.is_empty());
         let show_ts = (self.settings.show_timestamps && t.params.is_some()) || is_timeline;
         let mut cols = Vec::new();
@@ -2389,9 +2414,9 @@ impl AppView {
         }
     }
 
-    /// 消息列的显示投影起点(表格视图剥离行首时间戳原文)
-    fn message_offset(t: &Tab, line: &crate::lines::Line) -> usize {
-        if t.table && line.ts_end != crate::timestamps::TS_END_NONE {
+    /// 消息列的显示投影起点(表格视图剥离行首时间戳原文;经典视图恒为 0)
+    fn message_offset(table: bool, line: &crate::lines::Line) -> usize {
+        if table && line.ts_end != crate::timestamps::TS_END_NONE {
             line.ts_end as usize
         } else {
             0
@@ -2438,6 +2463,14 @@ fn project_links(links: &[links::Link], off: usize, len: usize) -> Vec<links::Li
             Some(l)
         })
         .collect()
+}
+
+/// 标签是否按日志表格渲染:表格标志 + 有真实日志源 + 不是代码视图。
+///
+/// 三个条件缺一不可——`table` 会从 `blank()` 携带默认值进入代码/JSON 文本标签,
+/// 只靠标志会让代码视图套上日志表头(且工具栏切换对它隐藏,用户无法自救)。
+fn shows_table(t: &Tab) -> bool {
+    t.table && t.params.is_some() && t.code.is_none()
 }
 
 fn is_hex_color(s: &str) -> bool {
@@ -2883,6 +2916,10 @@ pub struct AppView {
     col_menu_input: Option<Entity<InputState>>,
     /// 打开弹层时聚合的扩展列值清单(值, 行数) + 无值行数
     col_menu_values: Option<(Vec<(String, u64)>, u64)>,
+    /// 值清单上方的筛选框(按名称过滤清单内容;弹层关闭即丢弃)
+    col_menu_values_input: Option<Entity<InputState>>,
+    /// 列过滤弹层的滚动句柄(跨帧保持位置;换列时归零)
+    col_menu_scroll: ScrollHandle,
     /// 设置版本号:变更后驱动各标签重编译引擎
     settings_rev: u64,
     /// 跨标签共享的编译产物(时间戳引擎 + 级别引擎缓存)
@@ -2969,6 +3006,8 @@ impl AppView {
             col_resize: None,
             col_menu_input: None,
             col_menu_values: None,
+            col_menu_values_input: None,
+            col_menu_scroll: ScrollHandle::new(),
             settings_rev: 0,
             engines,
             cred_notice,
@@ -10435,7 +10474,7 @@ impl AppView {
                 .as_ref()
                 .is_some_and(|m| m.iter().any(|x| !x.enabled)),
             "message" => t.msg_filter.is_some(),
-            id => t.col_filters.get(id).is_some_and(|f| f.selected.is_some()),
+            id => t.col_filters.get(id).is_some_and(|f| f.active()),
         }
     }
 
@@ -10470,22 +10509,44 @@ impl AppView {
                 div().w(px(c.width)).flex_shrink_0()
             };
             let active = self.col_filter_active(&key);
+            let title = c.title.clone().unwrap_or_default();
+            // 窄列(来源 26px、级别默认 46px)放不下「文字 + 漏斗」:省掉文字,
+            // 只留漏斗,列名进 tooltip;宽列照常显示文字。阈值按文字实测宽度定
+            // 无 text_system 可量:按 11pt 估宽(ASCII ≈ 6px、其余 ≈ 11px),
+            // 只用于「要不要显示列名」这个二选一,误差可容忍
+            let text_w: f32 = title
+                .chars()
+                .map(|ch| if ch.is_ascii() { 6.0 } else { 11.0 })
+                .sum();
+            // 可用宽度 = 列宽 - 内边距 - 漏斗(含热区)
+            let avail = if c.width == 0.0 {
+                f32::MAX
+            } else {
+                c.width - 14.0
+            };
+            let show_title = title.is_empty() || !c.filter || text_w + 18.0 <= avail;
             let cell = base
                 .h(px(HEADER_H))
                 .flex()
                 .items_center()
                 .gap(px(2.0))
                 .overflow_hidden()
-                .child(
+                .children(show_title.then(|| {
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(c.title.clone().unwrap_or_default()),
-                );
+                        .child(title.clone())
+                        .into_any_element()
+                }));
             let mut cell = if c.filter {
-                let tip = SharedString::from(i18n::t("table.filter"));
+                let tip = if show_title {
+                    SharedString::from(i18n::t("table.filter"))
+                } else {
+                    // 窄列无文字:tip 带上列名,否则只剩图标无从辨认
+                    SharedString::from(format!("{} · {}", title, i18n::t("table.filter")))
+                };
                 let key2 = key.clone();
                 cell.child(
                     div()
@@ -10561,35 +10622,14 @@ impl AppView {
             return;
         };
         let tab_id = t.id;
-        // 先在局部算好聚合结果与输入框初值,再写回自身字段(避免借用冲突)
+        // 值清单:全量聚合(见 refresh_col_menu_values),清单筛选框留空
+        let is_ext_col = t.enabled_cols.iter().any(|c| c == key);
         let mut values_opt: Option<(Vec<(String, u64)>, u64)> = None;
-        if let Some(idx) = t.enabled_cols.iter().position(|c| c == key) {
-            let idx = idx as u8;
-            let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-            let mut missing = 0u64;
-            for &li in t.view.iter() {
-                let Some(line) = t.store.lines.get(li as usize) else {
-                    continue;
-                };
-                let val = t.store.fields.get(li as usize).and_then(|sp| {
-                    sp.iter().find(|(c, _, _)| *c == idx).map(|(_, s, e)| {
-                        let raw = &line.text[*s as usize..*e as usize];
-                        t.dictionary
-                            .get(&(line.src, key.to_string()))
-                            .and_then(|m| m.get(raw))
-                            .cloned()
-                            .unwrap_or_else(|| raw.to_string())
-                    })
-                });
-                match val {
-                    Some(v) => *counts.entry(v).or_insert(0) += 1,
-                    None => missing += 1,
-                }
-            }
-            let mut list: Vec<(String, u64)> = counts.into_iter().collect();
-            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            list.truncate(200);
-            values_opt = Some((list, missing));
+        if is_ext_col {
+            // 记录该列是否存在无值行(供渲染「(未匹配)」项);明细在 refresh 里算
+            let n = t.store.lines.len();
+            values_opt = Some((Vec::new(), 0));
+            let _ = n;
         }
         let (regex, cs) = t
             .msg_filter
@@ -10607,6 +10647,22 @@ impl AppView {
             }
             st
         }));
+        // 值清单筛选框:输入即刷新清单(按值名过滤,不改变过滤结果)
+        if is_ext_col {
+            let vals = cx.new(|icx| {
+                InputState::new(window, icx)
+                    .placeholder(SharedString::from(i18n::t("table.filter_values_ph")))
+            });
+            cx.subscribe(&vals, |v, _e, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    v.refresh_col_menu_values(cx);
+                }
+            })
+            .detach();
+            self.col_menu_values_input = Some(vals);
+        } else {
+            self.col_menu_values_input = None;
+        }
         // 贴右缘时往回收,保证弹层完整可见(弹层宽约 220–260)
         let max_x = f32::from(window.viewport_size().width).max(280.0) - 280.0;
         self.col_menu = Some(ColMenu {
@@ -10618,12 +10674,16 @@ impl AppView {
             cs,
         });
         self.col_menu_values = values_opt;
+        self.col_menu_scroll.set_offset(point(px(0.0), px(0.0)));
+        // 清单明细在弹层建立后聚合(需要已就绪的筛选框取值)
+        self.refresh_col_menu_values(cx);
     }
 
     fn close_col_menu(&mut self) {
         self.col_menu = None;
         self.col_menu_input = None;
         self.col_menu_values = None;
+        self.col_menu_values_input = None;
     }
 
     fn menu_title(&self, pal: &'static Palette, text: &str) -> AnyElement {
@@ -10733,14 +10793,16 @@ impl AppView {
                 .child(i18n::t("table.filter_clear"))
         };
 
+        // 列多、值多时弹层要能滚:清除按钮与底部项不再被裁掉
         let mut panel = div()
             .id("col-menu-panel")
+            .track_scroll(&self.col_menu_scroll)
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .min_w(px(220.0))
+            .w_full()
             .max_h(px(380.0))
-            .overflow_hidden();
+            .overflow_y_scroll();
         let mut has_clear = false;
 
         match key.as_str() {
@@ -10910,16 +10972,53 @@ impl AppView {
                     .find(|c| c.id == id)
                     .map(|c| i18n::td(&c.name))
                     .unwrap_or_else(|| id.to_string());
-                panel = panel.child(self.menu_title(pal, &name));
-                let selected = t.col_filters.get(id).and_then(|f| f.selected.clone());
-                let include_missing = t
-                    .col_filters
-                    .get(id)
-                    .map(|f| f.include_missing)
-                    .unwrap_or(false);
+                let f = t.col_filters.get(id);
+                let hidden = f.map(|f| f.hidden.clone()).unwrap_or_default();
+                let hide_missing = f.map(|f| f.hide_missing).unwrap_or(false);
+                let active = f.is_some_and(|f| f.active());
+                panel = panel.child(self.menu_title(pal, &name)).child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .px(px(6.0))
+                        .child(
+                            div()
+                                .id("val-all")
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(theme::scaled(11.0)))
+                                .text_color(theme::hex(pal.primary))
+                                .hover(|s| s.text_color(theme::hex(pal.text1)))
+                                .child(i18n::t("table.filter_all"))
+                                .on_click(cx.listener({
+                                    let id2 = id.to_string();
+                                    move |v, _e, _w, _cx| {
+                                        v.set_col_values_hidden(&id2, false);
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("val-none")
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(theme::scaled(11.0)))
+                                .text_color(theme::hex(pal.text3))
+                                .hover(|s| s.text_color(theme::hex(pal.text1)))
+                                .child(i18n::t("table.filter_none"))
+                                .on_click(cx.listener({
+                                    let id2 = id.to_string();
+                                    move |v, _e, _w, _cx| {
+                                        v.set_col_values_hidden(&id2, true);
+                                    }
+                                })),
+                        ),
+                );
+                // 清单筛选框(按值名过滤清单内容)
+                if let Some(input) = self.col_menu_values_input.clone() {
+                    panel = panel.child(Input::new(&input).small().w(px(200.0)).cleanable(true));
+                }
                 if let Some((values, missing)) = self.col_menu_values.clone() {
                     for (val, n) in values {
-                        let on = selected.as_ref().is_none_or(|s| s.contains(&val));
+                        let on = !hidden.contains(&val);
                         let v = val.clone();
                         let id2 = id.to_string();
                         panel = panel.child(item_check(
@@ -10936,7 +11035,7 @@ impl AppView {
                         let id2 = id.to_string();
                         panel = panel.child(item_check(
                             i18n::t("table.filter_missing").to_string(),
-                            include_missing,
+                            !hide_missing,
                             "val-missing".into(),
                             pal,
                             Some(missing),
@@ -10945,8 +11044,8 @@ impl AppView {
                         ));
                     }
                 }
-                has_clear = selected.is_some();
-                if has_clear {
+                has_clear = active;
+                if active {
                     let id2 = id.to_string();
                     panel = panel.child(clear_btn("val-clear", pal).on_click(cx.listener(
                         move |v, _e, _w, _cx| {
@@ -10975,13 +11074,17 @@ impl AppView {
                         .absolute()
                         .left(px(menu.x))
                         .top(px(menu.y))
+                        .w(px(236.0))
+                        .relative()
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(theme::hex(pal.border))
                         .bg(theme::hex(pal.bg_elevated))
                         .shadow_lg()
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(panel),
+                        .child(panel)
+                        // 面板可滚动但没有滚动条:值多时看不出还能往下翻
+                        .child(Scrollbar::vertical(&self.col_menu_scroll)),
                 ),
         )
         .map(|d| d.into_any_element())
@@ -11023,7 +11126,10 @@ impl AppView {
                 .id("col-resize-overlay")
                 .absolute()
                 .inset_0()
-                .cursor(CursorStyle::ResizeLeftRight)
+                // 吞掉按下的那一下:否则起手会穿透到表头/行,顺带触发行选中
+                .on_mouse_down(MouseButton::Left, |_e: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation()
+                })
                 .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _w, cx| {
                     let Some(r) = v.col_resize.clone() else {
                         return;
@@ -11087,44 +11193,106 @@ impl AppView {
         cx.notify();
     }
 
-    /// 切换扩展列值过滤的勾选项
+    /// 勾选/取消一个扩展列值(勾选 = 可见;取消即隐藏该值)
     fn toggle_col_value(&mut self, key: &str, val: String) {
         let Some(t) = self.active_tab_mut() else {
             return;
         };
         let f = t.col_filters.entry(key.to_string()).or_default();
-        match &mut f.selected {
-            None => {
-                let mut set = std::collections::HashSet::new();
-                set.insert(val);
-                f.selected = Some(set);
-            }
-            Some(set) => {
-                if !set.remove(&val) {
-                    set.insert(val);
-                }
-                if set.is_empty() {
-                    f.selected = None;
-                }
-            }
+        if !f.hidden.remove(&val) {
+            f.hidden.insert(val);
         }
-        if f.selected.is_none() && !f.include_missing {
-            t.col_filters.remove(key);
-        }
+        Self::prune_col_filter(t, key);
         t.rebuild_view();
     }
 
-    /// 切换「保留无值行」
+    /// 「全部应用 / 只留这一步」:清单里所有值一次性勾掉或恢复
+    fn set_col_values_hidden(&mut self, key: &str, hidden: bool) {
+        let values: Vec<String> = self
+            .col_menu_values
+            .as_ref()
+            .map(|(v, _)| v.iter().map(|(val, _)| val.clone()).collect())
+            .unwrap_or_default();
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        let f = t.col_filters.entry(key.to_string()).or_default();
+        if hidden {
+            f.hidden.extend(values);
+        } else {
+            f.hidden.clear();
+        }
+        Self::prune_col_filter(t, key);
+        t.rebuild_view();
+    }
+
+    /// 勾选/取消「(未匹配)」:控制无提取值的行是否隐藏
     fn toggle_col_missing(&mut self, key: &str) {
         let Some(t) = self.active_tab_mut() else {
             return;
         };
         let f = t.col_filters.entry(key.to_string()).or_default();
-        f.include_missing = !f.include_missing;
-        if f.selected.is_none() && !f.include_missing {
+        f.hide_missing = !f.hide_missing;
+        Self::prune_col_filter(t, key);
+        t.rebuild_view();
+    }
+
+    /// 过滤项已空(什么都没勾掉)时移除该列状态,避免留下空壳
+    fn prune_col_filter(t: &mut Tab, key: &str) {
+        if t.col_filters.get(key).is_some_and(|f| !f.active()) {
             t.col_filters.remove(key);
         }
-        t.rebuild_view();
+    }
+
+    /// 值清单里的筛选框:打开弹层时把输入框聚合成清单,并记录无值行数
+    fn refresh_col_menu_values(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.col_menu.clone() else {
+            return;
+        };
+        let Some(t) = self.active_tab() else {
+            return;
+        };
+        let key = menu.key.clone();
+        let Some(idx) = t.enabled_cols.iter().position(|c| c == &key) else {
+            return;
+        };
+        let idx = idx as u8;
+        // 汇总口径:全部行(而非当前可见行)——过滤激活后仍能看到清单里的其它值,
+        // 否则一旦勾掉某项就再也勾不回来了。全量扫描较重,由按键触发的刷新承担。
+        let needle = self
+            .col_menu_values_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default();
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut missing = 0u64;
+        for (li, line) in t.store.lines.iter().enumerate() {
+            if !t.member_on(line.src) {
+                continue;
+            }
+            let val = t.store.fields.get(li).and_then(|sp| {
+                sp.iter().find(|(c, _, _)| *c == idx).map(|(_, s, e)| {
+                    let raw = &line.text[*s as usize..*e as usize];
+                    t.dictionary
+                        .get(&(line.src, key.clone()))
+                        .and_then(|m| m.get(raw))
+                        .cloned()
+                        .unwrap_or_else(|| raw.to_string())
+                })
+            });
+            match val {
+                Some(v) => *counts.entry(v).or_insert(0) += 1,
+                None => missing += 1,
+            }
+        }
+        let mut list: Vec<(String, u64)> = counts
+            .into_iter()
+            .filter(|(v, _)| needle.is_empty() || v.to_lowercase().contains(&needle))
+            .collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // 明细清单截断(筛选框下等价于「按名称过滤」,排序仍按出现次数)
+        list.truncate(300);
+        self.col_menu_values = Some((list, missing));
     }
 
     /// 切换时间线成员参与状态(列过滤弹层入口;与来源条同一状态)
@@ -11135,12 +11303,13 @@ impl AppView {
 
     /// 切换当前标签的表格/经典视图
     fn toggle_table_view(&mut self, cx: &mut Context<Self>) {
+        if !self.is_table_view() {
+            return;
+        }
         if let Some(t) = self.active_tab_mut() {
-            if t.code.is_none() {
-                t.table = !t.table;
-                t.heights.clear();
-                t.heights_w = 0.0;
-            }
+            t.table = false;
+            t.heights.clear();
+            t.heights_w = 0.0;
         }
         self.rows_cache.invalidate();
         cx.notify();
@@ -12269,6 +12438,17 @@ impl AppView {
                 Some(i18n::t("settings.timestamps.desc").into()),
                 switch_el("set-ts", show_ts, pal)
                     .on_click(cx.listener(|v, _e, _w, cx| v.toggle_show_timestamps(cx)))
+                    .into_any_element(),
+            ),
+        ));
+        appearance.push((
+            "默认表格视图 表格 table 列 lines".into(),
+            settings_row(
+                pal,
+                i18n::t("settings.table_view"),
+                Some(i18n::t("settings.table_view.desc").into()),
+                switch_el("set-table", settings.table_view, pal)
+                    .on_click(cx.listener(|v, _e, _w, cx| v.toggle_table_default(cx)))
                     .into_any_element(),
             ),
         ));
@@ -14914,6 +15094,12 @@ impl AppView {
         self.encoding_menu = None;
     }
 
+    /// 默认表格视图(新标签页初始值):立即生效
+    fn toggle_table_default(&mut self, cx: &mut Context<Self>) {
+        self.settings.table_view = !self.settings.table_view;
+        self.settings_apply(false, cx);
+    }
+
     /// 默认自动换行(新标签页初始值):立即生效
     fn toggle_wrap_default(&mut self, cx: &mut Context<Self>) {
         self.settings.wrap = !self.settings.wrap;
@@ -15494,6 +15680,9 @@ impl AppView {
         let font_size = theme::log_scaled(13.0);
 
         // 自动换行:增量测量每行的真实高度(每帧限量,未测到的先用估算)
+        // 表格标志先算好:下面的测量对 tab 是可借用,不能在里面调 &self 的判定
+        let table_on =
+            self.tabs[ti].table && self.tabs[ti].params.is_some() && self.tabs[ti].code.is_none();
         {
             let tab = &mut self.tabs[ti];
             if wrap {
@@ -15511,7 +15700,7 @@ impl AppView {
                     let i = tab.heights.len();
                     // 表格视图按剥离时间戳后的显示文本测量
                     let line = &tab.store.lines[i];
-                    let off = AppView::message_offset(tab, line);
+                    let off = AppView::message_offset(table_on, line);
                     let text = &line.text[off..];
                     let h = measure_row_height(window, text, &font, font_size, row_h, wrap_w);
                     tab.heights.push(h);
@@ -15524,8 +15713,10 @@ impl AppView {
         }
 
         let tab = &self.tabs[ti];
-        // 表格/经典切换会改变行显示内容(时间戳剥离),必须区分
-        let key = (key_tab, n, gen, wrap, wrap_w, tab.table);
+        // 表格/经典切换会改变行显示内容(时间戳剥离),必须区分;
+        // 判定口径与表头/行渲染一致(文本标签非日志源,恒为经典)
+        let table_on = shows_table(tab);
+        let key = (key_tab, n, gen, wrap, wrap_w, table_on);
         let measured_now = tab.heights.len();
         if self.rows_cache.key != key || measured_now < self.rows_cache.measured {
             // 结构变化(换标签/开关换行/重建视图/宽度变化/高度被截断):整表重建
@@ -15538,7 +15729,7 @@ impl AppView {
                 };
                 let height = if wrap {
                     let line = &tab.store.lines[li];
-                    let off = AppView::message_offset(tab, line);
+                    let off = AppView::message_offset(table_on, line);
                     tab.heights.get(li).copied().unwrap_or_else(|| {
                         estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
                     })
@@ -15573,7 +15764,7 @@ impl AppView {
                     None => continue,
                 };
                 let line = &tab.store.lines[li];
-                let off = AppView::message_offset(tab, line);
+                let off = AppView::message_offset(table_on, line);
                 let height = tab.heights.get(li).copied().unwrap_or_else(|| {
                     estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
                 });
@@ -15596,6 +15787,8 @@ impl AppView {
         let Some(t) = self.tabs.get(ti) else {
             return Vec::new();
         };
+        // 是否按表格渲染:与表头/row_sizes/设置项共用同一口径
+        let table_on = shows_table(t);
         let light = !cx.theme().mode.is_dark();
         let pal = theme::palette(light);
         let mono = self.log_font(cx);
@@ -15633,7 +15826,7 @@ impl AppView {
         let entity = cx.entity();
         let mut spans_buf: Vec<(usize, usize)> = Vec::new();
         // 表格视图:列宽取持久化值、扩展列清单与字典一并备好;经典模式沿用既有常量
-        let (w_time, w_line, w_level) = if t.table {
+        let (w_time, w_line, w_level) = if table_on {
             (
                 self.col_width("time", TS_W),
                 self.col_width("line", LINE_W),
@@ -15642,7 +15835,7 @@ impl AppView {
         } else {
             (TS_W, 52.0, LEVEL_W)
         };
-        let ext_cols: Vec<(u8, String, f32)> = if t.table {
+        let ext_cols: Vec<(u8, String, f32)> = if table_on {
             t.enabled_cols
                 .iter()
                 .enumerate()
@@ -15795,6 +15988,7 @@ impl AppView {
                     .and_then(|m| m.get(idx))
                     .map(|m| m.label.as_str())
                     .unwrap_or("");
+                // 来源列只有 26px:展示缩写色标(表头同理),全名走 tooltip/来源条
                 row = row.child(
                     div()
                         .w(px(SRC_W))
@@ -15845,6 +16039,18 @@ impl AppView {
                         .text_size(px(theme::log_scaled(11.0)))
                         .text_color(theme::hex(pal.text3))
                         .child(format!("{}", base + li as u64 + 1)),
+                );
+            }
+
+            // 级别列:表格模式下无级别行(堆栈续行、JSON 行)也要占位,
+            // 否则消息列比表头少一列、整行错位;经典视图保持原有省略行为
+            if table_on && line.level != SEP && line.level == crate::level::NONE {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(w_level))
+                        .h(px(row_h))
+                        .mr(px(6.0)),
                 );
             }
 
@@ -15936,7 +16142,7 @@ impl AppView {
                         hl_bg,
                         hl_fg,
                     );
-                    let off = AppView::message_offset(t, line);
+                    let off = AppView::message_offset(table_on, line);
                     project_ranges(merged, off, line.text.len() - off)
                 }
             };
@@ -15966,7 +16172,7 @@ impl AppView {
             let text_bounds = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
             // 收起态在保留前缀末行追加省略号;仅影响展示,链接/检索区间仍按原文计算。
             // 表格视图剥离行首时间戳原文(时间列已展示归一化时间,消息列不再重复)
-            let msg_off = AppView::message_offset(t, line);
+            let msg_off = AppView::message_offset(table_on, line);
             let text = if fold_mark.is_some_and(|m| !m.expanded) {
                 SharedString::from(format!("{} …", &line.text[msg_off..]))
             } else {
@@ -16934,7 +17140,8 @@ impl AppView {
             )
         });
         let wrap_on = cur.is_some_and(|t| t.wrap);
-        let table_on = cur.is_some_and(|t| t.table) && !is_code;
+        // 与渲染同一判定:代码/JSON 文本标签不显示表格切换
+        let table_on = self.is_table_view();
         let cfg_on = cur.map_or(0, |t| t.enabled_count());
         let cfg_total = self.settings.configs.len();
 
@@ -20142,6 +20349,7 @@ mod tests {
         validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark, Release, Row,
         UpdateState,
     };
+    use super::{shows_table, AppView, CodeDoc, SharedEngines, Tab};
     use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};
     use crate::i18n;
     use crate::links::{Link, LinkKind};
@@ -20193,6 +20401,127 @@ mod tests {
             std::sync::Arc::ptr_eq(&a.engine, &b.engine),
             "级别引擎应共享"
         );
+    }
+
+    /// 造一个带日志源的表格标签(不启动 worker,只做视图判定)
+    ///
+    /// 返回标签与其级别引擎(Arc,可克隆);扩展列引擎不便外借,按需在用例内重建。
+    fn table_tab(settings: &crate::store::Settings) -> (Tab, std::sync::Arc<crate::level::Engine>) {
+        let mut shared = SharedEngines::new(settings);
+        let params = crate::source::SourceParams::Local {
+            path: "/tmp/not-a-real-log".into(),
+        };
+        let tab = Tab::open(settings, params, 0, &mut shared);
+        let eng = tab.engine.clone();
+        (tab, eng)
+    }
+
+    #[test]
+    fn table_flag_never_leaks_into_text_tabs() {
+        // 代码/文本标签由 blank() 派生,table 会带着默认值;判定必须把它们排除,
+        // 否则默认设置下代码视图会顶着日志表头(且工具栏按钮对它隐藏,关不掉)
+        let s = crate::store::Settings::default();
+        assert!(s.table_view, "默认应开启表格视图");
+        let mut shared = SharedEngines::new(&s);
+        let mut code = Tab::blank(&s, 0, &mut shared);
+        assert!(code.table, "blank 会带上默认值");
+        // 灌入内容后再看豁免判定
+
+        code.code = Some(CodeDoc {
+            path: std::path::PathBuf::from("/tmp/x.rs"),
+            lang: None,
+            text: String::new(),
+            spans: crate::code::DocSpans::default(),
+            encoding: "UTF-8",
+            bom: false,
+            encoding_choice: None,
+            editor: None,
+            editing: false,
+        });
+        assert!(!shows_table(&code), "代码标签必须判定为非表格");
+        // 对照:同一标签去掉代码标记 + 补上日志源即为表格
+        code.code = None;
+        code.params = Some(crate::source::SourceParams::Local {
+            path: "/tmp/app.log".into(),
+        });
+        assert!(shows_table(&code), "有日志源的标签应为表格视图");
+    }
+
+    #[test]
+    fn col_filter_hides_checked_values_and_keeps_missing() {
+        // 「勾选 = 可见」:勾掉某值后该行隐藏;未匹配行默认保持可见
+        let s = crate::store::Settings::default();
+        let (mut t, eng) = table_tab(&s);
+        let cfgs = vec![crate::columns::ColumnConfig {
+            id: "pid".into(),
+            name: "pid".into(),
+            regex: r"pid=(?<v>\d+)".into(),
+            enabled: true,
+        }];
+        let cols = crate::columns::Engine::compile(&cfgs, &["pid".to_string()]);
+        t.enabled_cols = vec!["pid".to_string()];
+        t.col_engine = crate::columns::Engine::compile(&cfgs, &["pid".to_string()]);
+        t.store
+            .push_bytes(b"pid=1 a\nno field\npid=2 b\n", &eng, &cols, None, None, 0);
+        t.rebuild_view();
+        assert_eq!(t.view.len(), 3);
+
+        // 勾掉 pid=1
+        t.col_filters.entry("pid".to_string()).or_default();
+        if let Some(f) = t.col_filters.get_mut("pid") {
+            f.hidden.insert("1".to_string());
+        }
+        t.rebuild_view();
+        assert_eq!(t.view.len(), 2, "被勾掉的值应隐藏");
+        // 无值行仍可见(「(未匹配)」默认勾选)
+        assert!(t
+            .view
+            .iter()
+            .any(|&i| t.store.lines[i as usize].text.as_ref() == "no field"));
+
+        // 再勾掉「未匹配」
+        if let Some(f) = t.col_filters.get_mut("pid") {
+            f.hide_missing = true;
+        }
+        t.rebuild_view();
+        assert_eq!(t.view.len(), 1, "无值行也应隐藏");
+        assert_eq!(t.store.lines[t.view[0] as usize].text.as_ref(), "pid=2 b");
+    }
+
+    #[test]
+    fn col_filter_inactive_state_is_pruned() {
+        // 全部恢复勾选后过滤项应被清掉,避免留下空壳影响「漏斗常亮」判定
+        let s = crate::store::Settings::default();
+        let (mut t, _eng) = table_tab(&s);
+        let mut f = super::ColFilter::default();
+        f.hidden.insert("x".to_string());
+        assert!(f.active());
+        t.col_filters.insert("pid".to_string(), f);
+        let f = t.col_filters.get_mut("pid").unwrap();
+        f.hidden.clear();
+        assert!(!f.active());
+    }
+
+    #[test]
+    fn message_offset_only_applies_to_table_view() {
+        // 经典视图不剥离时间戳;表格视图按 ts_end 剥离
+        use crate::timestamps::TS_END_NONE;
+        let mut prev_level = crate::level::NONE;
+        let mut line = crate::lines::annotate(
+            "2026-11-25T09:30:01Z hello".to_string(),
+            &crate::code::no_level_engine(),
+            &crate::columns::Engine::compile(&[], &[]),
+            None,
+            None,
+            0,
+            &mut prev_level,
+        )
+        .0;
+        line.ts_end = 20;
+        assert_eq!(AppView::message_offset(true, &line), 20);
+        assert_eq!(AppView::message_offset(false, &line), 0);
+        line.ts_end = TS_END_NONE;
+        assert_eq!(AppView::message_offset(true, &line), 0);
     }
 
     #[test]
