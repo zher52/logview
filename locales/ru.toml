@@ -896,3 +896,52 @@
 "error.sftp.realpath" = "Ошибка SFTP realpath: {e}"
 "error.sftp.list" = "Ошибка чтения каталога SFTP: {e}"
 "error.thread_spawn" = "Не удалось запустить фоновый поток"
+
+# ---- table view ----
+"table.view" = "Таблица"
+"classic.view" = "Строки"
+"table.view.hint" = "Вид таблицей (нажмите для классических строк)"
+"classic.view.hint" = "Классические строки (нажмите для таблицы)"
+"table.col.src" = "Источник"
+"table.col.time" = "Время"
+"table.col.line" = "Строка"
+"table.col.message" = "Сообщение"
+"table.filter" = "Фильтр столбца"
+"table.filter_clear" = "Сбросить фильтр столбца"
+"table.filter_missing" = "(нет совпадений)"
+"table.filter_time_hint" = "Фильтровать видимые строки по диапазону времени"
+"table.filter_time_open" = "Открыть фильтр времени…"
+"table.filter_message_ph" = "Фильтр по содержимому (скрыть несовпадающие строки)"
+
+# ---- table filter message toggles ----
+"search.regex" = "Регулярное выражение"
+"search.case" = "Учитывать регистр"
+# ---- columns editor ----
+"columns.title" = "Расширенные столбцы"
+"columns.new_name" = "Новый столбец"
+"columns.name" = "Имя"
+"columns.regex" = "Regex извлечения"
+"columns.hint" = "Именованная группа (?<v>…) имеет приоритет, иначе первая группа; действует после сохранения"
+"columns.empty" = "Столбцов пока нет; нажмите +, чтобы создать"
+"columns.name_required" = "Укажите имя столбца"
+"columns.regex_bad" = "Неверное регулярное выражение: {e}"
+"columns.used_by" = "используется в {n} пресетах"
+"columns.add.tip" = "Новый столбец"
+"columns.del.tip" = "Удалить столбец"
+# ---- preset: columns & map ----
+"presets.columns" = "Расширенные столбцы"
+"presets.columns.desc" = "Столбцы, включаемые при открытии (из общей библиотеки)"
+"presets.map" = "Команда словаря"
+"presets.map.desc" = "Каждая строка вывода — `ключ значение`; перезапуск при открытии/переподключении; сбои пропускаются"
+"presets.map.target" = "Целевой столбец"
+"presets.map.del" = "Удалить сопоставление"
+"presets.map.add" = "Добавить сопоставление"
+
+# ---- default table view ----
+"settings.table_view" = "Таблица по умолчанию"
+"settings.table_view.desc" = "Новые вкладки открываются таблицей (заголовок, изменяемые столбцы, фильтры); можно вернуть классические строки в панели инструментов"
+
+# ---- column value list ----
+"table.filter_all" = "Показать все"
+"table.filter_none" = "Скрыть все"
+"table.filter_values_ph" = "Поиск в списке…"

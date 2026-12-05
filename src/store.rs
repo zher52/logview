@@ -39,6 +39,9 @@ pub struct Settings {
     /// 界面语言:"zh" / "en" / "ru"(默认中文)
     #[serde(default = "default_language")]
     pub language: String,
+    /// 新标签页默认使用表格视图(工具栏可按标签切换回经典行式)
+    #[serde(default = "default_true")]
+    pub table_view: bool,
     /// 设置文件结构版本:用于一次性迁移(0 = 旧版文件)
     #[serde(default)]
     pub schema_version: u32,
@@ -86,6 +89,12 @@ pub struct Settings {
     /// 自定义快捷键:动作 id → 规格(如 "secondary+shift+k");缺省 = 默认绑定
     #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// 表格视图列宽持久化:列 id → 宽度 px(内置列固定 id,扩展列用配置 id)
+    #[serde(default)]
+    pub table_col_widths: std::collections::BTreeMap<String, f32>,
+    /// 全局扩展列配置库(标签页/命令预设按 id 引用)
+    #[serde(default)]
+    pub column_configs: Vec<crate::columns::ColumnConfig>,
     /// 启动期凭据迁移提示(仅内存,不写入设置文件)
     #[serde(skip)]
     pub cred_notice: Option<String>,
@@ -255,6 +264,7 @@ impl Default for Settings {
             ui_font_family: String::new(),
             log_font_family: String::new(),
             language: default_language(),
+            table_view: true,
             schema_version: SCHEMA_VERSION,
             wrap: true,
             follow_prev_level: true,
@@ -284,6 +294,8 @@ impl Default for Settings {
             recents_purge_creds: default_true(),
             command_presets: builtin_presets(),
             shortcuts: Default::default(),
+            table_col_widths: Default::default(),
+            column_configs: Vec::new(),
             cred_notice: None,
         }
     }

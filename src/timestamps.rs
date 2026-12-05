@@ -26,6 +26,9 @@ const WINDOW_CHARS: usize = 96;
 const ROLLOVER_MS: i64 = 12 * 3600 * 1000;
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
+/// 「行内没有可剥离的时间戳」哨兵值(`Line.ts_end`;真实偏移不会取到 u32::MAX)
+pub const TS_END_NONE: u32 = u32::MAX;
+
 /// 一套时间格式配置(内置或自定义)
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TimestampConfig {
@@ -257,11 +260,12 @@ impl Stamper {
         self.fallback = ms.filter(|v| *v > 0);
     }
 
-    /// 给一行取时间:返回 `(Unix 毫秒, 是否为推算值)`
+    /// 给一行取时间:返回 `(Unix 毫秒, 是否为推算值)`(生产路径走 `stamp_end`)
     ///
     /// 原文有可识别时间 → 精确值;否则继承同源上一条 → 兜底 → None
+    #[cfg(test)]
     pub fn stamp(&mut self, text: &str) -> Option<(i64, bool)> {
-        if let Some(p) = self.parse(text) {
+        if let Some((p, _)) = self.parse_span(text) {
             self.prev = Some(p.ms);
             return Some((p.ms, false));
         }
@@ -272,7 +276,27 @@ impl Stamper {
         inherited.map(|ms| (ms, true))
     }
 
-    fn parse(&self, text: &str) -> Option<Parsed> {
+    /// 给一行取时间并给出时间戳原文的结束偏移(表格视图剥离前缀用)
+    ///
+    /// 返回 `(Unix 毫秒, 是否为推算值, 时间戳结束字节偏移)`;
+    /// 推算值与完全无时间时偏移为 [`TS_END_NONE`](不剥离)。
+    pub fn stamp_end(&mut self, text: &str) -> (i64, bool, u32) {
+        if let Some((p, end)) = self.parse_span(text) {
+            self.prev = Some(p.ms);
+            return (p.ms, false, end as u32);
+        }
+        let inherited = self.prev.or(self.fallback);
+        if let Some(ms) = inherited {
+            self.prev = Some(ms);
+        }
+        match inherited {
+            Some(ms) => (ms, true, TS_END_NONE),
+            None => (crate::lines::NONE_TS, false, TS_END_NONE),
+        }
+    }
+
+    /// 行内时间戳解析:返回 `(解析结果, 结束字节偏移)`(偏移相对整行)
+    fn parse_span(&self, text: &str) -> Option<(Parsed, usize)> {
         if self.engine.is_empty() {
             return None;
         }
@@ -292,15 +316,15 @@ impl Stamper {
                 }
             }
             for f in &self.engine.formats {
-                if let Some(p) = self.parse_one(&head[s..], f) {
-                    return Some(p);
+                if let Some((p, end)) = self.parse_one(&head[s..], f) {
+                    return Some((p, s + end));
                 }
             }
         }
         None
     }
 
-    fn parse_one(&self, sub: &str, f: &CompiledFormat) -> Option<Parsed> {
+    fn parse_one(&self, sub: &str, f: &CompiledFormat) -> Option<(Parsed, usize)> {
         let m = f.re.find(sub)?;
         if !rest_ok(&sub[m.end()..]) {
             return None;
@@ -350,11 +374,14 @@ impl Stamper {
         if !has_date {
             ms = self.roll_forward(ms);
         }
-        Some(Parsed {
-            ms,
-            has_date,
-            has_tz,
-        })
+        Some((
+            Parsed {
+                ms,
+                has_date,
+                has_tz,
+            },
+            m.end(),
+        ))
     }
 
     /// 跨午夜:同源下一条比上一条早半天以上,按次日处理
@@ -423,7 +450,9 @@ pub fn parse_bound(
         t.to_string()
     };
     let st = Stamper::new(engine, Some(ref_ms), offset_secs);
-    st.parse(norm.trim()).map(|p| Some(p.ms)).ok_or(())
+    st.parse_span(norm.trim())
+        .map(|(p, _)| Some(p.ms))
+        .ok_or(())
 }
 
 /// 行首窗口(按字符截,避免切开 UTF-8)

@@ -26,6 +26,16 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/tail-off.svg",
         include_bytes!("../assets/icons/tail-off.svg"),
     ),
+    // 表格视图:漏斗(列过滤)、表格(表格视图)、列表(经典行式)
+    (
+        "icons/funnel.svg",
+        include_bytes!("../assets/icons/funnel.svg"),
+    ),
+    (
+        "icons/table.svg",
+        include_bytes!("../assets/icons/table.svg"),
+    ),
+    ("icons/list.svg", include_bytes!("../assets/icons/list.svg")),
     (
         "icons/jump-end.svg",
         include_bytes!("../assets/icons/jump-end.svg"),

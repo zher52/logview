@@ -530,6 +530,8 @@ pub struct StreamHandle {
     pub stop: Arc<AtomicBool>,
     /// SSH 通道退出码(读端读到 EOF 后写入)
     pub exit: Arc<Mutex<Option<i32>>>,
+    /// 字典映射结果:(列 id, 键值对);命令源打开/重连时求值,worker 以 Msg::Map 上报
+    pub maps: Vec<(String, Vec<(String, String)>)>,
 }
 
 pub fn open(p: &SourceParams, ask: ConnAsk<'_>) -> Result<Opened, String> {
@@ -935,7 +937,10 @@ fn spawn_error(prog: &str, e: &std::io::Error) -> String {
     }
 }
 
-fn spawn_local(argv: Vec<String>) -> Result<Opened, String> {
+fn spawn_local(
+    argv: Vec<String>,
+    maps: Vec<(String, Vec<(String, String)>)>,
+) -> Result<Opened, String> {
     let prog = argv
         .first()
         .filter(|s| !s.trim().is_empty())
@@ -969,6 +974,7 @@ fn spawn_local(argv: Vec<String>) -> Result<Opened, String> {
         child: Some(child),
         stop: Arc::new(AtomicBool::new(false)),
         exit: Arc::new(Mutex::new(None)),
+        maps,
     }))
 }
 
@@ -1036,8 +1042,20 @@ pub fn open_command(
             &[("a", a.to_string())],
         ));
     }
+    // 字典映射命令:主命令已就绪后逐条执行(每次打开/重连重新求值);
+    // 单条失败只跳过该项,不影响日志流本身(单元格退回显示原始提取值)
+    let mut maps = Vec::new();
+    for m in &plan.maps {
+        let out = match target {
+            ExecTarget::Local => capture_local(&m.argv),
+            t => capture_ssh(t, &m.argv, ask.reborrow()),
+        };
+        if let Ok(out) = out {
+            maps.push((m.key.clone(), crate::command::parse_map_output(&out)));
+        }
+    }
     match target {
-        ExecTarget::Local => spawn_local(argv),
+        ExecTarget::Local => spawn_local(argv, maps),
         ExecTarget::Ssh {
             host,
             port,
@@ -1066,6 +1084,7 @@ pub fn open_command(
                 child: None,
                 stop,
                 exit,
+                maps,
             }))
         }
     }
@@ -1269,6 +1288,7 @@ mod tests {
         let plan = CommandPlan {
             argv: argv.clone(),
             resolve: Vec::new(),
+            maps: Vec::new(),
             raw: true,
         };
         let params = SourceParams::Command {
@@ -1383,6 +1403,7 @@ mod tests {
         let plan = CommandPlan {
             argv: argv.clone(),
             resolve: Vec::new(),
+            maps: Vec::new(),
             raw: true,
         };
         let params = SourceParams::Command {
