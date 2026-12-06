@@ -896,3 +896,52 @@
 "error.sftp.realpath" = "SFTP realpath failed: {e}"
 "error.sftp.list" = "SFTP list failed: {e}"
 "error.thread_spawn" = "Failed to start a background thread"
+
+# ---- table view ----
+"table.view" = "Table"
+"classic.view" = "Lines"
+"table.view.hint" = "Table view (click for classic lines)"
+"classic.view.hint" = "Classic lines (click for table view)"
+"table.col.src" = "Source"
+"table.col.time" = "Time"
+"table.col.line" = "Line"
+"table.col.message" = "Message"
+"table.filter" = "Filter column"
+"table.filter_clear" = "Clear this filter"
+"table.filter_missing" = "(no match)"
+"table.filter_time_hint" = "Filter visible rows by time range"
+"table.filter_time_open" = "Open time filter…"
+"table.filter_message_ph" = "Filter by content (hide non-matching rows)"
+
+# ---- table filter message toggles ----
+"search.regex" = "Regex"
+"search.case" = "Case sensitive"
+# ---- columns editor ----
+"columns.title" = "Extended columns"
+"columns.new_name" = "New column"
+"columns.name" = "Name"
+"columns.regex" = "Extract regex"
+"columns.hint" = "Named group (?<v>…) wins, else first capture group; takes effect on save"
+"columns.empty" = "No extended columns yet; click + to create one"
+"columns.name_required" = "Column name is required"
+"columns.regex_bad" = "Invalid regex: {e}"
+"columns.used_by" = "used by {n} presets"
+"columns.add.tip" = "New extended column"
+"columns.del.tip" = "Delete this column"
+# ---- preset: columns & map ----
+"presets.columns" = "Extended columns"
+"presets.columns.desc" = "Columns auto-enabled when opened (from the global library)"
+"presets.map" = "Dictionary command"
+"presets.map.desc" = "Each output line is `key value`; re-run on open/reconnect; failures are skipped"
+"presets.map.target" = "Target column"
+"presets.map.del" = "Delete this mapping"
+"presets.map.add" = "Add mapping"
+
+# ---- default table view ----
+"settings.table_view" = "Table view by default"
+"settings.table_view.desc" = "New tabs open as a table (header, resizable columns, per-column filters); switch back to classic lines per tab from the toolbar"
+
+# ---- column value list ----
+"table.filter_all" = "Show all"
+"table.filter_none" = "Hide all"
+"table.filter_values_ph" = "Find in list…"

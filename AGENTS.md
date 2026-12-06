@@ -12,6 +12,7 @@
   - HTTP(S)：`Range` 增量拉取，内置 SSRF 防护
   - 命令：本机 `spawn` / SSH `exec`，stdout+stderr 合并后先写入本机 spool，再由 worker 补发
 - 正则级别分析（内置 + 自定义多配置）、级别着色与筛选、行内 ANSI SGR 颜色、高亮/过滤检索、自动追加（轮换/截断检测）、行内 URL/路径/JSON 识别、代码高亮与 Markdown 预览。
+- 表格视图（默认）：表头 + 可拖拽列宽 + 每列过滤（与既有过滤状态同源）；扩展列配置库按提取正则把行文本抽成列，命令预设可配「字典映射命令」（如 pid→包名）在打开/重连时求值。
 - 许可：**AGPL-3.0-only**（源码头部均有 SPDX 标识）；MSRV **1.92**（`Cargo.toml` 的 `rust-version`）。
 
 ### 技术栈
@@ -65,6 +66,7 @@ src/
 ├── ssh_config.rs  解析系统 ssh 配置,导入已保存主机(跳过通配与 Match)
 ├── session.rs     SSH 会话层:连接复用、空闲关闭、按需重连与主机密钥校验
 ├── i18n.rs       语义 ID 取词：t/tf/td/tn；译文在 locales/*.toml，由 build.rs 编译期生成查表
+├── columns.rs     扩展列：ColumnConfig 持久化模型与提取引擎（命名分组/首捕获）
 ├── code_input.rs  正则输入框的词法着色
 ├── code.rs        代码/配置语法高亮(syntect 引擎,16 种语言;PS1 正则兜底)、Markdown 渲染辅助、大小限制常量
 └── encoding.rs    字符编码清单与流式解码(encoding_rs + chardetng;BOM/UTF-8 直通/自动猜测)
@@ -91,11 +93,15 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 时间线检索结果支持「按来源分组」：工具栏「分组」按钮把当前命中集按 `Line.src` 归组（`Dialog::SearchGroups`），点击行经 `jump_to_line` 定位，不重新匹配。
 - 虚拟滚动用 `v_virtual_list` + `VirtualListScrollHandle`；自动换行时 `heights` 缓存行高（宽度变化需失效）。
 - 跟随语义：贴底才跟进；上滚自动暂停并累计 `pending_new`；回到底部恢复。“跳至末尾”先 `SeekEnd` 再等 `Replace`，banner 由 `pending_tail_banner` 控制。
+- 表格视图（`Tab.table`，默认取设置 `table_view`）：`table_cols()` 是列清单唯一来源（表头/行渲染/`row_sizes` gutter 共用），列宽持久化在 `table_col_widths`；表格模式下消息列按 `Line.ts_end` 剥离行首时间戳原文，ANSI/检索/链接区间经 `project_ranges`/`project_links` 平移进显示坐标系，复制整行仍给原文（选区字节与原文一致，无需映射）；代码/JSON 标签强制经典视图。
+- 列过滤全部收口在 `Tab::passes`（单一可见性谓词）：级别= `Tab.hidden`、时间= `time_from/to`、来源= `member_on`、消息= `Tab.msg_filter`、扩展列= `Tab.col_filters`（值清单在弹层打开时对可见行聚合）；状态均为每标签内存态，不落盘。
+- 扩展列：`annotate` 在逐行标注时用 `columns::Engine` 提取，结果存 `LineStore.field_spans`（与 `lines` 平行的 span 表，drain/retain_src/clear 全操作同步）；配置变更走 `reconcile_cols` → `relevel` 分帧重提取（`relevel_range` 同帧重算级别+提取）；字典列渲染时查 `Tab.dictionary`（键 `(行来源, 列 id)`，worker 经 `Msg::Map` 上报）。
 
 ### 3. 命令源（0.3.0）
 
 - 设置页「命令预设」是图形化编辑器:名称、argv、执行方式、字段(`PresetField`)、取值命令(`ResolveSpec`)、`level_config_id` 都可维护;保存时校验字段 key 唯一。`command.rs` 是**纯数据 + 展开**：`CommandPreset { id, name, local, ssh, argv, fields, resolve, level_config_id, builtin }`；`plan()` 校验必填字段、展开 `${key}`，`resolve` 用于打开前取值（输出第一个词，如 adb PID），每次打开/重连都重新求值。
 - 持久化只存 `preset id + values + restart + raw`（`SourceParams::Command`），不存当次 PID。
+- `MapSpec { key, argv }` 是字典映射命令：预设声明目标扩展列 id 与本机/SSH 短命令，`source::open_command` 在主命令就绪后逐条执行（capture_local/capture_ssh，失败跳过该条），结果经 `Msg::Map` 上报、UI 合并进 `Tab.dictionary`；argv 来自用户预设、不经 shell，凭据约束与命令源一致。
 - `source::open_command`：本地直接 `Command::new(argv[0]).args(…)`（**不经过 shell**）；SSH 走登录 shell，非 `raw` 时逐项单引号转义，`raw` 允许管道/重定向。
 - 本地 stdout/stderr 由独立读线程汇入同一 channel；Windows 使用 `CREATE_NO_WINDOW` 避免黑框。
 - 命令源有本机 spool（`dirs::cache_dir()/logview/spool/`，单文件上限 128MB，0600）：`SeekStart` 从缓存开头回放，`SeekEnd` 取缓存尾部，`Clear` 截断缓存；暂停期间继续落盘、恢复后补发。缓存关闭标签/退出时删除，异常退出残留在启动时清理（超过 24h）。缓存不可写时退化为直通模式并在 UI 提示。

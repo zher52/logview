@@ -69,6 +69,11 @@ pub enum Msg {
     EncodingDetected {
         name: Option<String>,
     },
+    /// 字典映射结果(命令源打开/重连时求值):列 id → 键值对,UI 按列合并查表
+    Map {
+        key: String,
+        pairs: Vec<(String, String)>,
+    },
 }
 
 /// 询问 UI 是否信任未知主机;等待期间仍响应 Stop
@@ -921,6 +926,10 @@ fn worker_stream(
         let stop = handle.stop.clone();
         let mut child = handle.child.take();
         let reader = std::mem::replace(&mut handle.reader, Box::new(std::io::empty()));
+        // 字典映射结果先于数据流上报:UI 拿到后合并进标签查表
+        for (key, pairs) in std::mem::take(&mut handle.maps) {
+            let _ = tx.send(Msg::Map { key, pairs });
+        }
 
         // 读线程:阻塞读由 MergedReader/非阻塞 SSH 读端负责,这里只管攒批转发
         let (rtx, rrx) = crossbeam_channel::bounded::<ReaderMsg>(64);
@@ -1347,6 +1356,7 @@ mod tests {
         let plan = Some(CommandPlan {
             argv,
             resolve: Vec::new(),
+            maps: Vec::new(),
             raw: true,
         });
         let (cmd_tx, msg_rx) = spawn(params, plan, 1000, 1 << 20, 1 << 20, None);
