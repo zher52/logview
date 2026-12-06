@@ -3,3 +3,6 @@
 .mimosa/
 /dev.sh
 /package.sh
+
+# 本机打包产物(勿入库)
+*.dmg
