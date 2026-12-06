@@ -2073,20 +2073,16 @@ struct SettingsDialog {
     p_err: Option<String>,
     p_notice: Option<String>,
     // —— 设置页滚动句柄:新增条目后把新项滚进可视区域 ——
-    /// 通用页(外观/日志/连接/快捷键/关于与检索结果)的整页滚动
+    /// 页面级滚动句柄:单页瀑布流(8 个分类顺序堆叠在这一个滚动区里)
     page: ScrollHandle,
-    /// 各设置分组卡内容区的滚动句柄(按分组 id 存,跨帧保持滚动位置)
-    group_scrolls: HashMap<String, ScrollHandle>,
-    cfg_list: ScrollHandle,
-    cfg_detail: ScrollHandle,
-    cfg_rules: ScrollHandle,
-    ts_list: ScrollHandle,
-    ts_detail: ScrollHandle,
-    ts_formats: ScrollHandle,
-    host_list: ScrollHandle,
-    preset_list: ScrollHandle,
-    preset_page: ScrollHandle,
-    preset_editor: ScrollHandle,
+    /// 各分类在该页里的顶层子项下标(用于滚动位置 ↔ 分类互查)
+    section_ix: Vec<usize>,
+    /// 当前视野所在的分类(由滚动位置算出,驱动左侧导航高亮)
+    active_section: usize,
+    /// 待执行的分类跳转(点击导航后置位,渲染帧消费并滚动)
+    pending_jump: Option<usize>,
+    /// 跳转刚发出时屏蔽一次滚动高亮判定(跳转仍未生效,避免高亮被旧偏移覆盖)
+    jump_guard: bool,
 }
 
 /// 已保存主机的编辑目标
@@ -4255,17 +4251,10 @@ impl AppView {
             p_err: None,
             p_notice: None,
             page: ScrollHandle::new(),
-            group_scrolls: HashMap::new(),
-            cfg_list: ScrollHandle::new(),
-            cfg_detail: ScrollHandle::new(),
-            cfg_rules: ScrollHandle::new(),
-            ts_list: ScrollHandle::new(),
-            ts_detail: ScrollHandle::new(),
-            ts_formats: ScrollHandle::new(),
-            host_list: ScrollHandle::new(),
-            preset_list: ScrollHandle::new(),
-            preset_page: ScrollHandle::new(),
-            preset_editor: ScrollHandle::new(),
+            section_ix: Vec::new(),
+            active_section: 0,
+            pending_jump: None,
+            jump_guard: false,
         };
         for (i, p) in dlg.pick_dark.clone().iter().enumerate() {
             self.watch_picker(p, PickTarget::LevelDark(i), window, cx);
@@ -4920,9 +4909,8 @@ impl AppView {
         }
         self.rebuild_rule_inputs(window, cx);
         self.settings_apply(true, cx);
-        if let Some(d) = self.settings_panel.as_ref() {
-            d.cfg_list.scroll_to_bottom();
-            d.cfg_detail.set_offset(point(px(0.0), px(0.0)));
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.pending_jump = Some(2);
         }
     }
 
@@ -5186,9 +5174,8 @@ impl AppView {
         self.rebuild_ts_inputs(window, cx);
         self.restamp_all();
         self.schedule_save(cx);
-        if let Some(d) = self.settings_panel.as_ref() {
-            d.ts_list.scroll_to_bottom();
-            d.ts_detail.set_offset(point(px(0.0), px(0.0)));
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.pending_jump = Some(3);
         }
         cx.notify();
     }
@@ -5287,9 +5274,8 @@ impl AppView {
         self.rebuild_ts_inputs(window, cx);
         self.restamp_all();
         self.schedule_save(cx);
-        if let Some(d) = self.settings_panel.as_ref() {
-            d.ts_detail.scroll_to_bottom();
-            d.ts_formats.scroll_to_bottom();
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.pending_jump = Some(3);
         }
         cx.notify();
     }
@@ -5391,8 +5377,8 @@ impl AppView {
         }
         self.rebuild_rule_inputs(window, cx);
         self.settings_apply(true, cx);
-        if let Some(d) = self.settings_panel.as_ref() {
-            d.cfg_rules.scroll_to_bottom();
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.pending_jump = Some(2);
         }
     }
 
@@ -6309,7 +6295,7 @@ impl AppView {
             d.host_edit = None;
             d.host_err = None;
             if added {
-                d.host_list.scroll_to_bottom();
+                d.pending_jump = Some(5);
             }
         }
         cx.notify();
@@ -6357,8 +6343,8 @@ impl AppView {
             d.p_cols.clear();
             d.p_maps.clear();
             // 编辑卡在列表下方:滚到页底让新卡进入可视区,内容从顶部开始
-            d.preset_page.scroll_to_bottom();
-            d.preset_editor.set_offset(point(px(0.0), px(0.0)));
+            d.pending_jump = Some(4);
+            // 编辑卡随页面滚动,无需单独复位
         }
         cx.notify();
     }
@@ -6445,7 +6431,7 @@ impl AppView {
         };
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_fields.push(row);
-            d.preset_editor.scroll_to_bottom();
+            d.pending_jump = Some(4);
         }
         cx.notify();
     }
@@ -6485,7 +6471,7 @@ impl AppView {
         };
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_resolve.push(row);
-            d.preset_editor.scroll_to_bottom();
+            d.pending_jump = Some(4);
         }
         cx.notify();
     }
@@ -6513,7 +6499,7 @@ impl AppView {
         };
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_maps.push(row);
-            d.preset_editor.scroll_to_bottom();
+            d.pending_jump = Some(4);
         }
         cx.notify();
     }
@@ -6698,7 +6684,7 @@ impl AppView {
             d.p_err = None;
             d.p_notice = Some(i18n::t("presets.notice.saved").to_string());
             if is_new {
-                d.preset_list.scroll_to_bottom();
+                d.pending_jump = Some(4);
             }
         }
         cx.notify();
@@ -6741,9 +6727,9 @@ impl AppView {
         self.preset_begin_edit(idx, window, cx);
         if let Some(d) = self.settings_panel.as_mut() {
             d.p_notice = Some(i18n::t("presets.notice.copied").to_string());
-            d.preset_list.scroll_to_bottom();
-            d.preset_page.scroll_to_bottom();
-            d.preset_editor.set_offset(point(px(0.0), px(0.0)));
+            d.pending_jump = Some(4);
+            d.pending_jump = Some(4);
+            // 编辑卡随页面滚动,无需单独复位
         }
         cx.notify();
     }
@@ -6786,7 +6772,7 @@ impl AppView {
             d.host_notice = Some(notice);
             d.host_err = None;
             if imported > 0 {
-                d.host_list.scroll_to_bottom();
+                d.pending_jump = Some(5);
             }
         }
         cx.notify();
@@ -6822,7 +6808,7 @@ impl AppView {
         if added > 0 {
             self.schedule_save(cx);
             if let Some(d) = self.settings_panel.as_mut() {
-                d.host_list.scroll_to_bottom();
+                d.pending_jump = Some(5);
             }
         }
         cx.notify();
@@ -7723,10 +7709,13 @@ impl AppView {
     }
 
     /// 切换设置分类(清空搜索,回到分类浏览)
+    /// 点击左侧导航:清空搜索并跳转到目标分类(瀑布流滚过去,不再切页)
     fn set_settings_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let search = self.settings_panel.as_ref().map(|d| d.search.clone());
         if let Some(d) = self.settings_panel.as_mut() {
             d.tab = i;
+            d.pending_jump = Some(i);
+            d.active_section = i;
         }
         if let Some(s) = search {
             s.update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -11608,7 +11597,6 @@ impl AppView {
                 i18n::t("columns.title"),
                 Some(add_btn.into_any_element()),
                 rows,
-                ScrollHandle::new(),
                 pal,
             ))
             .child(
@@ -11951,11 +11939,13 @@ impl AppView {
                 d.deco_light = Some(light);
             }
         }
+        // 瀑布流:扩展列编辑器不依赖设置面板状态,先单独渲染,避免与 d 的可变借用冲突
+        let columns_editor = self.render_columns_editor(pal, cx);
         let (Some(d), settings) = (self.settings_panel.as_mut(), &self.settings) else {
             return div().flex_1().min_h(px(0.0)).into_any_element();
         };
 
-        let tab_sel = d.tab.min(SETTINGS_PAGE_COUNT - 1);
+        let _tab_sel = d.tab.min(SETTINGS_PAGE_COUNT - 1);
         let sel = d.sel_config;
         // 正则代码框字体:优先用户设置的日志字体(本就用于取等宽),否则平台等宽字体
         let code_mono: SharedString = if settings.log_font_family.trim().is_empty() {
@@ -12871,7 +12861,6 @@ impl AppView {
 
             let mut list = div()
                 .id("ts-list")
-                .track_scroll(&d.ts_list)
                 .w(px(216.0))
                 .flex_shrink_0()
                 .flex()
@@ -12881,8 +12870,7 @@ impl AppView {
                 .py(px(8.0))
                 .border_r_1()
                 .border_color(theme::hex(pal.split))
-                .bg(theme::hex(pal.bg_bar))
-                .overflow_y_scroll();
+                .bg(theme::hex(pal.bg_bar));
             for (i, (name, built_in, enabled, n)) in ts_list.iter().enumerate() {
                 let on = i == ts_sel;
                 list = list.child(
@@ -12945,15 +12933,13 @@ impl AppView {
 
             let mut detail = div()
                 .id("ts-detail")
-                .track_scroll(&d.ts_detail)
                 .flex_1()
                 .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
                 .px(px(22.0))
-                .py(px(18.0))
-                .overflow_y_scroll();
+                .py(px(18.0));
             if let Some((name, built_in, enabled, _)) = ts_list.get(ts_sel).cloned() {
                 // 内置配置默认只读:解锁后才允许改名称/格式
                 let readonly = built_in && !ts_unlock;
@@ -13111,7 +13097,6 @@ impl AppView {
                     i18n::t("ts.formats"),
                     fmt_action,
                     fmt_rows,
-                    d.ts_formats.clone(),
                     pal,
                 ));
                 detail = detail.child(
@@ -13145,23 +13130,18 @@ impl AppView {
                 );
             }
 
-            // 左右两栏各自的滚动条:挂在行容器上(滚动条不能是滚动元素的子节点)
+            // 左右两栏随页面瀑布流滚动,块内不再滚动
             div()
-                .flex_1()
-                .min_h(px(0.0))
                 .flex()
-                .relative()
+                .min_h(px(0.0))
                 .child(list)
                 .child(detail)
-                .child(Scrollbar::vertical(&d.ts_list))
-                .child(Scrollbar::vertical(&d.ts_detail))
                 .into_any_element()
         };
 
         let config_page: AnyElement = {
             let mut list = div()
                 .id("cfg-list")
-                .track_scroll(&d.cfg_list)
                 .w(px(216.0))
                 .flex_shrink_0()
                 .flex()
@@ -13171,8 +13151,7 @@ impl AppView {
                 .py(px(8.0))
                 .border_r_1()
                 .border_color(theme::hex(pal.split))
-                .bg(theme::hex(pal.bg_bar))
-                .overflow_y_scroll();
+                .bg(theme::hex(pal.bg_bar));
             for (i, (name, built_in, enabled, rules_n)) in configs.iter().enumerate() {
                 let on = i == sel;
                 let item = div()
@@ -13244,15 +13223,13 @@ impl AppView {
 
             let mut detail = div()
                 .id("cfg-detail")
-                .track_scroll(&d.cfg_detail)
                 .flex_1()
                 .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
                 .px(px(22.0))
-                .py(px(18.0))
-                .overflow_y_scroll();
+                .py(px(18.0));
             if let Some((name, built_in, enabled, _)) = configs.get(sel) {
                 // 内置配置默认只读:规则输入框不可编辑,解锁后才允许改动
                 let readonly = *built_in && !d.cfg_unlock;
@@ -13502,7 +13479,6 @@ impl AppView {
                     i18n::t("configs.rules"),
                     Some(rules_action.into_any_element()),
                     rule_rows,
-                    d.cfg_rules.clone(),
                     pal,
                 ));
                 detail = detail.child(
@@ -13520,16 +13496,12 @@ impl AppView {
                 );
             }
 
-            // 左右两栏各自的滚动条:挂在行容器上(滚动条不能是滚动元素的子节点)
+            // 左右两栏随页面瀑布流滚动,块内不再滚动
             div()
-                .flex_1()
-                .min_h(px(0.0))
                 .flex()
-                .relative()
+                .min_h(px(0.0))
                 .child(list)
                 .child(detail)
-                .child(Scrollbar::vertical(&d.cfg_list))
-                .child(Scrollbar::vertical(&d.cfg_detail))
                 .into_any_element()
         };
 
@@ -13927,12 +13899,14 @@ impl AppView {
             i18n::t("settings.section.about.desc"),
         ];
 
+        // —— 按分类聚合卡片:瀑布流里 8 个分类顺序堆叠,每个分类是一组连续卡片 ——
+        // 非搜索态保留全部分类;搜索态同样全部分类参与(命中的卡片才保留),导航高亮首个命中分类
         let mut matched = 0usize;
-        let mut groups: Vec<AnyElement> = Vec::new();
+        // 每个分类的卡片(含大标题在外层拼装),按 SETTINGS_PAGE_COUNT 对齐
+        let mut section_cards: Vec<Vec<AnyElement>> =
+            (0..SETTINGS_PAGE_COUNT).map(|_| Vec::new()).collect();
+        let mut first_hit_section: Option<usize> = None;
         for (gi, (page, group_title, entries, action)) in groups_all.into_iter().enumerate() {
-            if !searching && page != tab_sel {
-                continue;
-            }
             let mut rows: Vec<AnyElement> = Vec::new();
             for (text, el) in entries {
                 if setting_hit(&query, &[&text]) {
@@ -13943,32 +13917,19 @@ impl AppView {
             if rows.is_empty() {
                 continue;
             }
+            if first_hit_section.is_none() {
+                first_hit_section = Some(page);
+            }
             let title = if searching {
                 format!("{} · {}", page_titles[page], group_title)
             } else {
                 group_title.to_string()
             };
-            // 每个分组卡都挂竖向滚动条:SSH 主机组沿用 host_list(新增主机后滚到新行),
-            // 其余分组句柄按组号存在对话框里,跨帧保持滚动位置
-            let scroll = if group_title == i18n::t("settings.group.ssh_hosts") {
-                d.host_list.clone()
-            } else {
-                let key = format!("set-group-{gi}");
-                match d.group_scrolls.get(&key) {
-                    Some(h) => h.clone(),
-                    None => {
-                        let h = ScrollHandle::new();
-                        d.group_scrolls.insert(key, h.clone());
-                        h
-                    }
-                }
-            };
-            groups.push(settings_group(
+            section_cards[page].push(settings_group(
                 SharedString::from(format!("set-group-{gi}")),
                 title,
                 action,
                 rows,
-                scroll,
                 pal,
             ));
         }
@@ -14628,30 +14589,15 @@ impl AppView {
                                     ),
                             ),
                     )
-                    .relative()
-                    .child(
-                        div()
-                            .id("preset-editor")
-                            .track_scroll(&d.preset_editor)
-                            .max_h(px(theme::scaled(PRESET_EDITOR_MAX_H)))
-                            .overflow_y_scroll()
-                            .child(ed_box),
-                    )
-                    .child(Scrollbar::vertical(&d.preset_editor))
+                    // 编辑卡:内容随页面瀑布流滚动,不再块内限高
+                    .child(ed_box)
                     .into_any_element(),
             );
         }
         let mut preset_page = div()
-            .id("settings-presets")
-            .track_scroll(&d.preset_page)
-            .flex_1()
-            .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .px(px(24.0))
-            .py(px(16.0))
-            .overflow_y_scroll()
             .child(
                 div()
                     .flex()
@@ -14676,7 +14622,7 @@ impl AppView {
                         .on_click(cx.listener(|v, _e, w, cx| v.preset_begin_new(w, cx))),
                     ),
             )
-            // 列表块:预设多时在块内滚动,页头与编辑卡保持可见
+            // 列表块:随内容自然撑开,由页面瀑布流统一滚动
             .child(
                 div()
                     .flex()
@@ -14687,18 +14633,7 @@ impl AppView {
                     .border_color(theme::hex(pal.border))
                     .bg(theme::hex(pal.bg_bar))
                     .overflow_hidden()
-                    .relative()
-                    .child(
-                        div()
-                            .id("preset-list")
-                            .track_scroll(&d.preset_list)
-                            .max_h(px(theme::scaled(PRESET_LIST_MAX_H)))
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .children(preset_rows),
-                    )
-                    .child(Scrollbar::vertical(&d.preset_list)),
+                    .child(div().flex().flex_col().children(preset_rows)),
             );
         if let Some(editor) = preset_editor {
             preset_page = preset_page.child(editor);
@@ -14712,67 +14647,139 @@ impl AppView {
                     .child(n),
             );
         }
-        // 页级滚动条:滚动条作滚动元素的兄弟节点,避免随内容滚走
-        let preset_page: AnyElement = div()
+        // 预设页内容并入分类 4;其余分类卡片已在 section_cards 里备好
+        section_cards[4].splice(0..0, [preset_page.into_any_element()]);
+        // 分类 2(分析配置)额外带上扩展列编辑器;分类 3 放时间格式页
+        section_cards[2].push(columns_editor);
+        section_cards[3].splice(0..0, [ts_page]);
+        // 分类 2 的主体(左列表 + 右规则编辑)已由 config_page 产出,插到最前
+        section_cards[2].insert(0, config_page);
+
+        // —— 单页瀑布流:8 个分类顺序堆叠,唯一滚动区;记录每个分类的顶层子项下标 ——
+        let mut page = div()
+            .id("settings-scroll")
+            .track_scroll(&d.page)
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(28.0))
+            .px(px(24.0))
+            .py(px(16.0))
+            .overflow_y_scroll();
+        d.section_ix.clear();
+        let mut child_ix = 0usize;
+        let mut any_section = false;
+        for (sec, cards) in section_cards.into_iter().enumerate() {
+            if cards.is_empty() {
+                // 搜索态下该分类无命中:占位下标,保证 section_ix 与分类号对齐
+                d.section_ix.push(usize::MAX);
+                continue;
+            }
+            any_section = true;
+            d.section_ix.push(child_ix);
+            child_ix += 1;
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    // 分类锚点:滚动到视野顶部时对齐到本分类标题
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(theme::scaled(16.0)))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme::hex(pal.text1))
+                                    .child(page_titles[sec]),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::scaled(11.5)))
+                                    .text_color(theme::hex(pal.text2))
+                                    .child(page_descs[sec]),
+                            ),
+                    )
+                    .children(cards),
+            );
+        }
+        if !any_section {
+            page = page.child(
+                div()
+                    .py(px(24.0))
+                    .text_size(px(theme::scaled(12.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("settings.search.no_match")),
+            );
+        }
+        // 点击导航后的跳转:渲染帧消费,滚到目标分类顶部
+        if let Some(jump) = d.pending_jump.take() {
+            if let Some(&ix) = d.section_ix.get(jump) {
+                if ix != usize::MAX {
+                    d.page.scroll_to_top_of_item(ix);
+                }
+            }
+            d.active_section = jump;
+            // 跳转生效前的滚动事件会读到旧偏移,先屏蔽一次高亮判定
+            d.jump_guard = true;
+        }
+        // 搜索态:高亮并滚到首个命中分类(由结果驱动,不跟随滚动)
+        if searching {
+            let sec = first_hit_section.unwrap_or(0);
+            d.active_section = sec;
+            if first_hit_section.is_some() {
+                if let Some(&ix) = d.section_ix.get(sec) {
+                    if ix != usize::MAX {
+                        d.page.scroll_to_top_of_item(ix);
+                    }
+                }
+                d.jump_guard = true;
+            }
+        }
+        // 滚动 → 高亮:滚动位置落在哪个分类区间就高亮哪个(搜索态由结果固定,不跟随)
+        let sec_count = d.section_ix.clone();
+        let page_scroll = d.page.clone();
+        page = page.on_scroll(cx.listener(move |v, _ev, _w, cx| {
+            let Some(d) = v.settings_panel.as_ref() else {
+                return;
+            };
+            if d.jump_guard {
+                if let Some(d) = v.settings_panel.as_mut() {
+                    d.jump_guard = false;
+                }
+                return;
+            }
+            // 搜索时高亮固定在首个命中分类,滚动只翻看结果
+            if !d.search.read(cx).value().trim().is_empty() {
+                return;
+            }
+            let cur = settings_section_at(&page_scroll, &sec_count);
+            if cur != d.active_section {
+                if let Some(d) = v.settings_panel.as_mut() {
+                    d.active_section = cur;
+                }
+                cx.notify();
+            }
+        }));
+        // 页面级滚动条:滚动条作滚动元素的兄弟节点,不随内容滚走
+        let body: AnyElement = div()
             .flex_1()
             .min_h(px(0.0))
             .relative()
-            .child(preset_page)
-            .child(Scrollbar::vertical(&d.preset_page))
+            .child(page)
+            .child(Scrollbar::vertical(&d.page))
             .into_any_element();
 
-        let body: AnyElement = if tab_sel == 2 && !searching {
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(config_page)
-                .child(self.render_columns_editor(pal, cx))
-                .into_any_element()
-        } else if tab_sel == 3 && !searching {
-            ts_page
-        } else if tab_sel == 4 && !searching {
-            preset_page
-        } else {
-            let mut scroll = div()
-                .id("settings-scroll")
-                .track_scroll(&d.page)
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(16.0))
-                .px(px(24.0))
-                .py(px(16.0))
-                .overflow_y_scroll();
-            if groups.is_empty() {
-                scroll = scroll.child(
-                    div()
-                        .py(px(24.0))
-                        .text_size(px(theme::scaled(12.0)))
-                        .text_color(theme::hex(pal.text3))
-                        .child(i18n::t("settings.search.no_match")),
-                );
-            } else {
-                scroll = scroll.children(groups);
-            }
-            // 整页滚动条:滚动条作滚动元素的兄弟节点,避免随内容滚走
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .relative()
-                .child(scroll)
-                .child(Scrollbar::vertical(&d.page))
-                .into_any_element()
-        };
-
         // —— 页头 ——
+        // 瀑布流里 8 个分类同页可见:页头固定为「设置」总标题,分类标题在滚动内容里
         let head_title = if searching {
             i18n::t("settings.search.results").to_string()
         } else {
-            page_titles[tab_sel].to_string()
+            i18n::t("settings.title").to_string()
         };
         let head_desc = if searching {
             if matched == 0 {
@@ -14785,7 +14792,7 @@ impl AppView {
                 )
             }
         } else {
-            page_descs[tab_sel].to_string()
+            i18n::t("settings.changes_live.desc").to_string()
         };
         let head_text = div()
             .flex_1()
@@ -14807,7 +14814,7 @@ impl AppView {
                     .child(head_desc),
             );
         // 分析配置页的 4 个动作收进页头右上角:图标 + 悬停提示,不复用旧版文字按钮
-        let cfg_actions: Option<AnyElement> = if tab_sel == 2 && !searching {
+        let cfg_actions: Option<AnyElement> = if d.active_section == 2 && !searching {
             Some(
                 div()
                     .flex_shrink_0()
@@ -14858,7 +14865,7 @@ impl AppView {
             None
         };
         // 时间格式页的动作:新增配置 / 恢复所有内置默认(与分析配置一致)
-        let ts_actions: Option<AnyElement> = if tab_sel == 3 && !searching {
+        let ts_actions: Option<AnyElement> = if d.active_section == 3 && !searching {
             Some(
                 div()
                     .flex_shrink_0()
@@ -14891,7 +14898,7 @@ impl AppView {
             None
         };
         // 关于页(第 7 页,与 page_titles 顺序一致):版本号与更新检查都收进页头右侧
-        let about_actions: Option<AnyElement> = if tab_sel == 7 && !searching {
+        let about_actions: Option<AnyElement> = if d.active_section == 7 && !searching {
             Some(
                 div()
                     .flex_shrink_0()
@@ -14951,7 +14958,8 @@ impl AppView {
         .iter()
         .enumerate()
         {
-            let on = tab_sel == i && !searching;
+            // 高亮当前视野所在分类(由滚动位置驱动);搜索态高亮首个命中分类
+            let on = i == d.active_section;
             nav = nav.child(
                 div()
                     .id(SharedString::from(format!("set-nav-{i}")))
@@ -18945,23 +18953,16 @@ fn settings_row(
         .into_any_element()
 }
 
-/// 分组内容区限高:条目多时在卡片内滚动,不让单个分组把整页撑长
-const SETTINGS_GROUP_MAX_H: f32 = 340.0;
-/// 命令预设列表块限高(块内滚动)
-const PRESET_LIST_MAX_H: f32 = 360.0;
-/// 命令预设编辑卡限高(块内滚动)
-const PRESET_EDITOR_MAX_H: f32 = 420.0;
+// 分组内容区在瀑布流里随内容自然撑开(不再限高/块内滚动)
 
 /// 设置页分组卡片:标题栏(可带右上角动作)+ 若干设置行
 ///
-/// 内容区超过 `SETTINGS_GROUP_MAX_H` 后只在卡片内滚动,
-/// 保证同页其它分组仍能被看到。
+/// 卡片高度随内容自然撑开,由页面级瀑布流统一滚动,块内不再限高/滚动。
 fn settings_group(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     action: Option<AnyElement>,
     rows: Vec<AnyElement>,
-    scroll: ScrollHandle,
     pal: &'static Palette,
 ) -> AnyElement {
     let title: SharedString = title.into();
@@ -18987,6 +18988,7 @@ fn settings_group(
         head = head.child(div().flex_shrink_0().child(action));
     }
     div()
+        .id(id)
         .flex()
         .flex_col()
         // 滚动容器是 flex 列,卡片必须禁止收缩,否则内容会被裁切
@@ -18996,27 +18998,38 @@ fn settings_group(
         .border_color(theme::hex(pal.border))
         .bg(theme::hex(pal.bg_bar))
         .overflow_hidden()
-        // 滚动条挂在卡片上:绘制区取句柄记录的内容区 bounds,不会盖住卡片头
-        .relative()
         .child(head)
-        .child(
-            div()
-                .id(id)
-                .track_scroll(&scroll)
-                .flex()
-                .flex_col()
-                .max_h(px(theme::scaled(SETTINGS_GROUP_MAX_H)))
-                .overflow_y_scroll()
-                .children(rows),
-        )
-        // 滚动条必须在滚动元素之外作兄弟元素,否则会随内容一起滚动
-        .child(Scrollbar::vertical(&scroll))
+        .child(div().flex().flex_col().children(rows))
         .into_any_element()
 }
 
 /// 设置项搜索匹配(标题/说明/关键词任一包含即命中,忽略大小写)
 fn setting_hit(q: &str, parts: &[&str]) -> bool {
     q.is_empty() || parts.iter().any(|p| p.to_lowercase().contains(q))
+}
+
+/// 由页面滚动位置算出当前视野所在的分类下标。
+///
+/// `section_ix[sec]` 是该分类在页面滚动容器里的顶层子项下标(usize::MAX = 搜索态下无命中);
+/// 取 top 已越过视野顶线(留 64px 阈值,避开固定页头)的最后一个分类。
+fn settings_section_at(page: &ScrollHandle, section_ix: &[usize]) -> usize {
+    // child_bounds 记录的是未施加滚动的容器内布局坐标(首个子项从内容原点起算),
+    // 当前视野顶线 = 已滚过的距离(-offset.y) + 阈值(避开固定页头)
+    const HEAD_THRESHOLD: f32 = 64.0;
+    let probe = f32::from(-page.offset().y) + HEAD_THRESHOLD;
+    let mut cur = 0usize;
+    for (sec, &ix) in section_ix.iter().enumerate() {
+        if ix == usize::MAX {
+            continue;
+        }
+        let Some(bounds) = page.bounds_for_item(ix) else {
+            continue;
+        };
+        if f32::from(bounds.top()) <= probe {
+            cur = sec;
+        }
+    }
+    cur
 }
 
 /// 是否为认证类错误(SSH 认证失败 / HTTP 401·403):需要让用户重填凭据
