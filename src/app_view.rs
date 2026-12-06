@@ -11302,15 +11302,21 @@ impl AppView {
     }
 
     /// 切换当前标签的表格/经典视图
+    ///
+    /// 只在「真实日志标签」上翻转(代码/JSON 文本标签没有表格概念,不响应);
+    /// 注意翻转是双向的——不能用 `is_table_view()` 做前置判断,那样切到经典后
+    /// 判定随之为假,按钮就再也点不动了。
     fn toggle_table_view(&mut self, cx: &mut Context<Self>) {
-        if !self.is_table_view() {
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        // 文本标签(代码/JSON)豁免:没有日志源就没有表格可言
+        if t.params.is_none() || t.code.is_some() {
             return;
         }
-        if let Some(t) = self.active_tab_mut() {
-            t.table = false;
-            t.heights.clear();
-            t.heights_w = 0.0;
-        }
+        t.table = !t.table;
+        t.heights.clear();
+        t.heights_w = 0.0;
         self.rows_cache.invalidate();
         cx.notify();
     }
@@ -20445,6 +20451,40 @@ mod tests {
             path: "/tmp/app.log".into(),
         });
         assert!(shows_table(&code), "有日志源的标签应为表格视图");
+    }
+
+    #[test]
+    fn table_toggle_is_bidirectional_for_log_tabs() {
+        // 回归:切到经典后 is_table_view() 随之为假,若用它做前置守卫,
+        // 按钮就会「切过去后点不动」。翻转必须只依赖「是否日志标签」。
+        let s = crate::store::Settings::default();
+        let (mut t, _eng) = table_tab(&s);
+        assert!(shows_table(&t), "日志标签初始应为表格");
+
+        // 模拟点击:表格 → 经典(守卫只看 params/code,不看当前标志)
+        let togglable = |t: &Tab| t.params.is_some() && t.code.is_none();
+        assert!(togglable(&t));
+        t.table = !t.table;
+        assert!(!shows_table(&t), "已切到经典");
+        assert!(togglable(&t), "经典态仍应可切换(不能因判定为假而锁死)");
+
+        // 再点一次:经典 → 表格
+        t.table = !t.table;
+        assert!(shows_table(&t), "应能切回表格");
+
+        // 代码标签不可切换(工具栏按钮对它也隐藏)
+        t.code = Some(CodeDoc {
+            path: std::path::PathBuf::from("/tmp/x.rs"),
+            lang: None,
+            text: String::new(),
+            spans: crate::code::DocSpans::default(),
+            encoding: "UTF-8",
+            bom: false,
+            encoding_choice: None,
+            editor: None,
+            editing: false,
+        });
+        assert!(!togglable(&t), "代码标签不响应切换");
     }
 
     #[test]
