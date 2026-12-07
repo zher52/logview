@@ -945,7 +945,10 @@ fn spawn_local(
         .first()
         .filter(|s| !s.trim().is_empty())
         .ok_or("命令为空")?;
-    let mut cmd = std::process::Command::new(prog);
+    // 按设置目录 / 进程 PATH / 登录 shell PATH 解析;解析不到时仍交给系统报错
+    let exe = crate::program::resolve(prog);
+    let mut cmd =
+        std::process::Command::new(exe.as_deref().unwrap_or_else(|| std::path::Path::new(prog)));
     cmd.args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -986,7 +989,9 @@ pub(crate) fn capture_local(argv: &[String]) -> Result<String, String> {
         .first()
         .filter(|s| !s.trim().is_empty())
         .ok_or(i18n::t("error.command.value_empty").to_string())?;
-    let mut cmd = std::process::Command::new(prog);
+    let exe = crate::program::resolve(prog);
+    let mut cmd =
+        std::process::Command::new(exe.as_deref().unwrap_or_else(|| std::path::Path::new(prog)));
     cmd.args(&argv[1..]).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {

@@ -491,7 +491,7 @@
 "toolbar.source.command_ssh" = "命令 {user}@{host}:{port} {cmd}"
 
 # ---- error ----
-"error.command.not_found" = "未找到命令 {prog}(请确认已安装,并在 PATH 中)"
+"error.command.not_found" = "未找到命令 {prog}。已搜索应用设置、启动环境与登录 shell 的 PATH;可在「设置 → 命令预设 → 命令查找目录」中添加其所在目录,或在预设里填写完整路径。"
 "error.command.permission_denied" = "没有执行权限:{prog}"
 "error.command.spawn" = "无法启动命令 {prog}:{e}"
 "error.ssh.channel" = "SSH 通道创建失败:{e}"
@@ -801,6 +801,11 @@
 "settings.fold_lines.desc" = "折叠前保留的行数(1–99,默认 3);超过时显示前 N 行与 …"
 "settings.group.presets" = "命令预设"
 "settings.section.presets.desc" = "图形化编辑命令预设:名称、参数与执行方式"
+"settings.group.command_paths" = "命令查找目录"
+"settings.command_paths.desc" = "按顺序在这些目录中查找本机命令;留空时使用启动环境与登录 shell 的 PATH。"
+"settings.command_paths.empty" = "尚未添加目录"
+"settings.command_paths.add" = "添加目录…"
+"settings.command_paths.remove" = "移除"
 "presets.hint" = "自定义预设会出现在「打开命令」里;内置预设只读,可复制后修改。字段与取值命令等高级项仍在 settings.json 中编辑。"
 "presets.empty" = "还没有自定义预设"
 "presets.add" = "新增预设"

@@ -59,9 +59,10 @@ src/
 ├── links.rs       URL/POSIX/Windows/相对路径识别、重叠消解、JSON 行探测
 ├── ssrf.rs        URL 校验与网段表(纯函数,已被单测覆盖)
 ├── source.rs      四种源的 open/meta/read_at、SSH 连接与命令执行、HTTP 固定 IP client、凭据结构
+├── program.rs     本机命令解析:设置目录 → 启动环境 PATH → 登录 shell PATH(按需采样、超时、进程内缓存)
 ├── command.rs     命令预设数据模型:argv 模板、字段、取值命令(resolve)、shell 引用、内置预设
 ├── tail.rs        worker 协议与两种循环:文件轮询(worker_file) / 命令流式(worker_stream)
-├── store.rs       settings.json 读写(含 configs、ssh_hosts、command_presets)、旧数据迁移
+├── store.rs       settings.json 读写(含 configs、ssh_hosts、command_presets、command_path_dirs)、旧数据迁移
 ├── secrets.rs     系统钥匙串存取(不可用时退回仅内存)
 ├── ssh_config.rs  解析系统 ssh 配置,导入已保存主机(跳过通配与 Match)
 ├── session.rs     SSH 会话层:连接复用、空闲关闭、按需重连与主机密钥校验
@@ -102,7 +103,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 设置页「命令预设」是图形化编辑器:名称、argv、执行方式、字段(`PresetField`)、取值命令(`ResolveSpec`)、`level_config_id` 都可维护;保存时校验字段 key 唯一。`command.rs` 是**纯数据 + 展开**：`CommandPreset { id, name, local, ssh, argv, fields, resolve, level_config_id, builtin }`；`plan()` 校验必填字段、展开 `${key}`，`resolve` 用于打开前取值（输出第一个词，如 adb PID），每次打开/重连都重新求值。
 - 持久化只存 `preset id + values + restart + raw`（`SourceParams::Command`），不存当次 PID。
 - `MapSpec { key, argv }` 是字典映射命令：预设声明目标扩展列 id 与本机/SSH 短命令，`source::open_command` 在主命令就绪后逐条执行（capture_local/capture_ssh，失败跳过该条），结果经 `Msg::Map` 上报、UI 合并进 `Tab.dictionary`；argv 来自用户预设、不经 shell，凭据约束与命令源一致。
-- `source::open_command`：本地直接 `Command::new(argv[0]).args(…)`（**不经过 shell**）；SSH 走登录 shell，非 `raw` 时逐项单引号转义，`raw` 允许管道/重定向。
+- `source::open_command`：本地先经 `program::resolve` 按「设置 `command_path_dirs` → 进程 PATH → 登录 shell PATH」解析为绝对路径，再 `Command::new(argv[0]).args(…)`（**不经过 shell**）；登录 shell 仅在前两层未命中时采样一次（`$SHELL -lic env`，2 秒超时，进程内缓存，失败按空处理）。SSH 走登录 shell，非 `raw` 时逐项单引号转义，`raw` 允许管道/重定向。新增本机执行入口必须复用该解析，不要直接 `Command::new(裸名)`。
 - 本地 stdout/stderr 由独立读线程汇入同一 channel；Windows 使用 `CREATE_NO_WINDOW` 避免黑框。
 - 命令源有本机 spool（`dirs::cache_dir()/logview/spool/`，单文件上限 128MB，0600）：`SeekStart` 从缓存开头回放，`SeekEnd` 取缓存尾部，`Clear` 截断缓存；暂停期间继续落盘、恢复后补发。缓存关闭标签/退出时删除，异常退出残留在启动时清理（超过 24h）。缓存不可写时退化为直通模式并在 UI 提示。
 
@@ -112,6 +113,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - `settings_rev` 是配置变更的驱动信号：变更后各标签重编译 `Engine` 并按需重判定，同时防抖落盘。
 - 标签页的启用配置是 `Tab.enabled_ids`；设置里的 `configs[].enabled` 只是新标签页默认值。
 - `command_presets` 与内置预设按 id 合并（升级后新增内置项自动补齐）。
+- `command_path_dirs` 是本机命令的附加查找目录：加载时去空白去重，启动与设置变更时同步给 `program` 模块。
 
 ### 5. HTTP 与 SSRF
 

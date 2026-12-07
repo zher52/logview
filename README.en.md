@@ -164,6 +164,7 @@ With **Remember connection** enabled, credentials go to the OS keychain; `settin
 - **Presets are data** in `command_presets` in `settings.json`, editable in Settings (argv / scope / parameter fields / level profile) without code changes; parameters like `["adb", "-s", "${serial}", "logcat", "-v", "threadtime"]`, and empty parameters are dropped together with their adjacent flag.
 - **Package picker**: the built-in `logcat package` preset can pick from installed packages (`pm list packages`, with filtering and wildcards); picking several merges them into one timeline tab, one source per package.
 - **Execution semantics**: local commands are executed directly by argv, without a shell; SSH commands run in the remote login shell with each argument single-quoted, so pipes and redirection work.
+- **Command lookup**: local commands are resolved in the order Settings → Command presets → Command search paths, then the launch environment `PATH`, then the login-shell `PATH`. Apps started from the GUI may not inherit terminal-only folders; the login-shell `PATH` is read once (2 s timeout, cached per process) only when the first two layers miss.
 - **Nothing is lost**: stderr is merged into the same tab; output is also written to a local spool (128 MB cap), so pausing / **Load all** / **Jump to end** behave exactly like file sources. Clearing the view also clears the spool; closing the tab or quitting deletes it.
 - **Exit & reconnect**: the exit code is shown at the bottom, and **Retry after exit** reopens with backoff; output from before the reconnect stays in the spool.
 - **Auth**: SSH commands reuse the SSH file source credentials and keychain entry for the same `user@host:port`.
@@ -267,7 +268,7 @@ The UI thread and one worker per tab communicate only through two channels, with
 
 **CJK glyphs show as boxes?** Set the UI/log fonts separately under Settings → Appearance → Size and fonts, or leave them empty to follow the system font. Boxes mean the chosen font has no CJK glyphs; switch back to "follow system" or install a CJK font.
 
-**`adb logcat` prints nothing?** Check `adb devices`; leave the device field empty to let adb choose, and fill it when several devices are connected. If `adb` is not on `PATH`, use an absolute path in the preset.
+**`adb logcat` prints nothing?** Check `adb devices`; leave the device field empty to let adb choose, and fill it when several devices are connected. If the executable cannot be found, add its folder under Settings → Command presets → Command search paths, or use an absolute path in the preset.
 
 **Where is command history stored?** Each command tab spools output under `logview/spool/` in the system cache directory; it is deleted on tab close or quit, truncated by "clear", and leftovers are swept at startup. The cap is 128 MB (the oldest half is dropped). If the spool cannot be written you only get a live preview (with a notice). Spooled log text is briefly written to disk in plain text — clear or close the tab if the output contains secrets.
 
