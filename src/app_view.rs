@@ -2978,6 +2978,8 @@ impl AppView {
 
         // 字号来自设置:必须在首帧渲染前写入主题运行时值
         theme::set_font_sizes(settings.ui_font_size, settings.log_font_size);
+        // 本机命令的附加查找目录:worker 首次解析命令前生效
+        crate::program::set_extra_dirs(&settings.command_path_dirs);
         // 启动期凭据迁移的提示(设置文件不持久化该字段)
         let cred_notice = settings.cred_notice.clone();
         let engines = SharedEngines::new(&settings);
@@ -4405,6 +4407,8 @@ impl AppView {
             .settings
             .log_font_size
             .clamp(theme::FONT_SIZE_MIN, theme::FONT_SIZE_MAX);
+        // 命令查找目录变更后,后续命令解析立即使用新列表
+        crate::program::set_extra_dirs(&self.settings.command_path_dirs);
         self.settings_rev += 1;
         // 字号变化影响所有行高(含换行测量),必须清空各标签的行高缓存
         let size_changed =
@@ -6321,6 +6325,55 @@ impl AppView {
                 other => other,
             };
         }
+        cx.notify();
+    }
+
+    // ---- 设置页:本机命令查找目录 ----
+
+    /// 选择若干目录加入命令查找列表(优先于进程 PATH 与登录 shell PATH)
+    fn command_path_add(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            this.update(cx, |v, cx| {
+                let mut changed = false;
+                for p in paths {
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let Some(s) = p.to_str() else { continue };
+                    let s = s.trim();
+                    if s.is_empty() || v.settings.command_path_dirs.iter().any(|d| d == s) {
+                        continue;
+                    }
+                    v.settings.command_path_dirs.push(s.to_string());
+                    changed = true;
+                }
+                if changed {
+                    crate::program::set_extra_dirs(&v.settings.command_path_dirs);
+                    v.schedule_save(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn command_path_remove(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.settings.command_path_dirs.len() {
+            return;
+        }
+        self.settings.command_path_dirs.remove(i);
+        crate::program::set_extra_dirs(&self.settings.command_path_dirs);
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -13841,6 +13894,55 @@ impl AppView {
             }))
             .into_any_element(),
         ));
+        // —— 命令查找目录:本机命令解析的第一层(优先于进程 PATH 与登录 shell PATH) ——
+        let mut path_rows: Vec<(String, AnyElement)> = Vec::new();
+        if settings.command_path_dirs.is_empty() {
+            path_rows.push((
+                i18n::t("settings.command_paths.empty").to_string(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.command_paths.empty"),
+                    Some(i18n::t("settings.command_paths.desc").into()),
+                    host_btn(
+                        SharedString::from("cmd-path-add"),
+                        i18n::t("settings.command_paths.add"),
+                        false,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, _w, cx| v.command_path_add(cx)))
+                    .into_any_element(),
+                ),
+            ));
+        } else {
+            for (i, dir) in settings.command_path_dirs.iter().enumerate() {
+                let control = panel_icon_btn(
+                    SharedString::from(format!("cmd-path-del-{i}")),
+                    "icons/delete.svg",
+                    SharedString::from(i18n::t("settings.command_paths.remove")),
+                    pal,
+                )
+                .on_click(cx.listener(move |v, _e, _w, cx| v.command_path_remove(i, cx)))
+                .into_any_element();
+                path_rows.push((dir.clone(), settings_row(pal, dir.as_str(), None, control)));
+            }
+            path_rows.push((
+                i18n::t("settings.command_paths.add").to_string(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.command_paths.add"),
+                    Some(i18n::t("settings.command_paths.desc").into()),
+                    host_btn(
+                        SharedString::from("cmd-path-add"),
+                        i18n::t("settings.command_paths.add"),
+                        false,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, _w, cx| v.command_path_add(cx)))
+                    .into_any_element(),
+                ),
+            ));
+        }
+
         // —— 分组数据:按分类/分组组织,搜索时跨分类过滤 ——
         type SettingsGroup = (
             usize,
@@ -13855,6 +13957,7 @@ impl AppView {
             (1, i18n::t("settings.group.loading"), load, None),
             (1, i18n::t("settings.group.memory"), memory, None),
             (2, i18n::t("settings.group.analysis"), cfg_entries, None),
+            (4, i18n::t("settings.group.command_paths"), path_rows, None),
             (
                 5,
                 i18n::t("settings.group.ssh_hosts"),

@@ -17,6 +17,7 @@ mod i18n;
 mod level;
 mod lines;
 mod links;
+mod program;
 mod search;
 mod secrets;
 mod session;

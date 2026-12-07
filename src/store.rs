@@ -86,6 +86,9 @@ pub struct Settings {
     /// 命令预设(内置 + 用户自定义;升级时按 id 补齐缺失的内置项)
     #[serde(default = "builtin_presets")]
     pub command_presets: Vec<CommandPreset>,
+    /// 本机命令的附加查找目录:按顺序先于进程 PATH 与登录 shell PATH
+    #[serde(default)]
+    pub command_path_dirs: Vec<String>,
     /// 自定义快捷键:动作 id → 规格(如 "secondary+shift+k");缺省 = 默认绑定
     #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
@@ -293,6 +296,7 @@ impl Default for Settings {
             recents_limit: default_recents_limit(),
             recents_purge_creds: default_true(),
             command_presets: builtin_presets(),
+            command_path_dirs: Vec::new(),
             shortcuts: Default::default(),
             table_col_widths: Default::default(),
             column_configs: Vec::new(),
@@ -316,6 +320,14 @@ pub fn load() -> Settings {
         Ok(txt) => serde_json::from_str(&txt).unwrap_or_default(),
         Err(_) => Settings::default(),
     };
+    // 命令查找目录:去空白、去重、保持用户顺序(旧配置无此字段时为空)
+    let mut seen = std::collections::HashSet::new();
+    s.command_path_dirs = s
+        .command_path_dirs
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && seen.insert(d.clone()))
+        .collect();
     // 迁移:新版本新增的内置配置(按 id 判重)追加到已有配置之后
     for b in builtin_configs() {
         if !s.configs.iter().any(|c| c.id == b.id) {
@@ -435,6 +447,15 @@ mod tests {
         let h: SavedHost = serde_json::from_str(r#"{"host":"h","user":"u"}"#).unwrap();
         assert_eq!(h.port, 22);
         assert!(h.name.is_empty());
+    }
+
+    #[test]
+    fn settings_without_command_path_dirs_still_loads() {
+        // 旧版设置文件没有 command_path_dirs 字段,必须能反序列化(空列表)
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("command_path_dirs");
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert!(s.command_path_dirs.is_empty());
     }
 
     #[test]
