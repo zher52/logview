@@ -95,6 +95,53 @@ pub fn builtin_configs() -> Vec<TimestampConfig> {
     ]
 }
 
+/// `Stamper::stamp_end` 的结果:时刻 + 是否推算 + 可剥离前缀长度 + 原文精度 + 各段来源
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp {
+    /// Unix 毫秒(NONE_TS 表示无时间)
+    pub ms: i64,
+    /// 是否为推算值(非本行原文时间)
+    pub est: bool,
+    /// 原文时间戳的结束字节偏移(TS_END_NONE = 无可剥离前缀)
+    pub end: u32,
+    /// 原文时间精度(渲染时按此层级显示)
+    pub precision: Precision,
+    /// 哪些部分来自原文(缺的部分是按锚点推算的,界面据此淡显)
+    pub fact: FactParts,
+}
+
+/// 时间戳里哪些部分来自原文(位标志)。渲染时把非原文的部分淡显,
+/// 让"看起来完整"的时间能区分事实与推算。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FactParts(u8);
+
+impl FactParts {
+    /// 原文带年份
+    pub const YEAR: u8 = 1 << 0;
+    /// 原文带月/日
+    pub const MONTH_DAY: u8 = 1 << 1;
+    /// 原文带时刻(时:分[:秒])
+    pub const TIME: u8 = 1 << 2;
+    /// 原文带毫秒/小数秒
+    pub const FRACTION: u8 = 1 << 3;
+
+    pub fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+    pub fn insert(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+    /// 全部为原文(无推算成分)。生产路径按段逐位插入,这里供测试与调用方快捷构造。
+    #[allow(dead_code)]
+    pub fn all_fact() -> Self {
+        FactParts(Self::YEAR | Self::MONTH_DAY | Self::TIME | Self::FRACTION)
+    }
+    /// 无任何原文成分(推算值)
+    pub fn none() -> Self {
+        FactParts(0)
+    }
+}
+
 /// 一次解析结果
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parsed {
@@ -104,6 +151,24 @@ pub struct Parsed {
     pub has_date: bool,
     /// 原文是否带时区
     pub has_tz: bool,
+    /// 时间精度:原文表达到哪一层。渲染时按此层级显示,不编造原文没有的精度
+    /// (如原文只有 `13:29`,就不硬补 `:00.000`)。
+    pub precision: Precision,
+    /// 哪些部分来自原文(缺的段是推算补的,渲染时淡显)
+    pub fact: FactParts,
+}
+
+/// 行内时间戳表达到的精度层级
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Precision {
+    /// 只有年月日
+    Date,
+    /// 到小时(`13:29` 这种缺秒的写法)
+    Minute,
+    /// 到秒(`13:29:31`)
+    Second,
+    /// 到毫秒/微秒(`13:29:31.123`)
+    Fraction,
 }
 
 struct CompiledFormat {
@@ -229,6 +294,9 @@ pub struct Stamper {
     prev: Option<i64>,
     /// 完全没有可继承值时的兜底(锚点时刻)
     fallback: Option<i64>,
+    /// 是否允许按锚点推算缺年/缺日期(见 `Settings::infer_dates`)。
+    /// 关闭时:原文没有年份或日期的行解析失败 → 该行无时间,不编造。
+    infer_dates: bool,
 }
 
 impl Stamper {
@@ -243,7 +311,14 @@ impl Stamper {
             offset: offset_secs,
             prev: None,
             fallback: anchor_ms,
+            infer_dates: true,
         }
+    }
+
+    /// 关闭日期推算(缺年/缺日期不再用锚点补齐);链式写法便于构造处使用
+    pub fn without_date_inference(mut self) -> Self {
+        self.infer_dates = false;
+        self
     }
 
     /// 重新定位(历史加载 / 跳到末尾后,不能沿用旧序列的时间)
@@ -280,18 +355,37 @@ impl Stamper {
     ///
     /// 返回 `(Unix 毫秒, 是否为推算值, 时间戳结束字节偏移)`;
     /// 推算值与完全无时间时偏移为 [`TS_END_NONE`](不剥离)。
-    pub fn stamp_end(&mut self, text: &str) -> (i64, bool, u32) {
+    pub fn stamp_end(&mut self, text: &str) -> Stamp {
         if let Some((p, end)) = self.parse_span(text) {
             self.prev = Some(p.ms);
-            return (p.ms, false, end as u32);
+            return Stamp {
+                ms: p.ms,
+                est: false,
+                end: end as u32,
+                precision: p.precision,
+                fact: p.fact,
+            };
         }
         let inherited = self.prev.or(self.fallback);
         if let Some(ms) = inherited {
             self.prev = Some(ms);
         }
         match inherited {
-            Some(ms) => (ms, true, TS_END_NONE),
-            None => (crate::lines::NONE_TS, false, TS_END_NONE),
+            // 推算值:没有原文时间戳,精度按继承链上升(用上一行的层级即可)
+            Some(ms) => Stamp {
+                ms,
+                est: true,
+                end: TS_END_NONE,
+                precision: Precision::Fraction,
+                fact: FactParts::none(),
+            },
+            None => Stamp {
+                ms: crate::lines::NONE_TS,
+                est: false,
+                end: TS_END_NONE,
+                precision: Precision::Fraction,
+                fact: FactParts::none(),
+            },
         }
     }
 
@@ -337,15 +431,46 @@ impl Stamper {
             chrono_parse(&mut c, &fixed, StrftimeItems::new(&f.fmt)).ok()?;
         }
         // syslog 这类没有年份:用锚点年份补齐(之后按「不晚于锚点太多」回退一年)
+        // 缺年份(syslog 类):按锚点补当年。关闭日期推算时视为解析失败
+        // (无从得知年份,编造会让人误信时间)
         let year_from_anchor = c.year.is_none() && c.month.is_some() && c.day.is_some();
         if year_from_anchor {
+            if !self.infer_dates {
+                return None;
+            }
             c.year = Some(self.anchor.year());
         }
         let has_date = c.year.is_some() && c.month.is_some() && c.day.is_some();
+        // 精度按「匹配到的原文」判定,而不是格式串:同一条格式(如 `%H:%M:%S%.f`)
+        // 可能匹配到带/不带毫秒的两种原文,按原文才准确。
+        let precision = precision_of(m.as_str(), has_date);
+        // 各段来源:原文匹配文本里没有的段就是推算补的。注意 `has_date` 是补齐
+        // 之后的结果,不能用来判断"原文是否有日期",所以这里看 year_from_anchor。
+        let fact = {
+            let mut f = FactParts::default();
+            if !year_from_anchor {
+                f.insert(FactParts::YEAR);
+            }
+            // 月日:原文里有日期(即使年份是补的,syslog 的 `Aug 17` 月日是原文)
+            if c.month.is_some() && c.day.is_some() && (year_from_anchor || has_date) {
+                f.insert(FactParts::MONTH_DAY);
+            }
+            if precision != Precision::Date {
+                f.insert(FactParts::TIME);
+            }
+            if precision == Precision::Fraction {
+                f.insert(FactParts::FRACTION);
+            }
+            f
+        };
         let time = c.to_naive_time().ok()?;
+        // 无日期(只有时刻):按锚点补当天。关闭推算时视为解析失败
         let date = if has_date {
             c.to_naive_date().ok()?
         } else {
+            if !self.infer_dates {
+                return None;
+            }
             self.anchor
         };
         // 格式串以字面 `Z` 结尾(如 `%Y-%m-%dT%H:%M:%SZ`):chrono 不把它当时区,这里按 UTC 处理
@@ -379,6 +504,8 @@ impl Stamper {
                 ms,
                 has_date,
                 has_tz,
+                precision,
+                fact,
             },
             m.end(),
         ))
@@ -453,6 +580,46 @@ pub fn parse_bound(
     st.parse_span(norm.trim())
         .map(|(p, _)| Some(p.ms))
         .ok_or(())
+}
+
+/// 从匹配到的时间戳原文判断精度层级。只看「时分秒」部分:
+/// 有小数分隔符(点/逗号)且后面跟数字 → 到毫秒;冒号数 2 → 到秒;1 → 到分;
+/// 一个冒号都没有则只有日期。
+fn precision_of(matched: &str, has_date: bool) -> Precision {
+    // 时间部分:从最后一个日期分隔符之后开始(避免把 `2026-11-25` 的 `-` 当成分隔)
+    // 更简单可靠的做法:直接数整个匹配串里的冒号个数——
+    //   0 个 → 没有时刻(只有日期)
+    //   1 个 → 时:分
+    //   2 个 → 时:分:秒
+    // 再看是否有小数秒。
+    let colons = matched.matches(':').count();
+    if colons == 0 {
+        return if has_date {
+            Precision::Date
+        } else {
+            Precision::Minute
+        };
+    }
+    if has_fraction_digits(matched) {
+        return Precision::Fraction;
+    }
+    if colons >= 2 {
+        Precision::Second
+    } else {
+        // 一个冒号 = 时:分(缺秒)
+        Precision::Minute
+    }
+}
+
+/// 时间部分里是否跟着小数秒(点或逗号后接数字)
+fn has_fraction_digits(time_part: &str) -> bool {
+    let bytes = time_part.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if (*b == b'.' || *b == b',') && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 行首窗口(按字符截,避免切开 UTF-8)
@@ -535,6 +702,86 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(s)
             .unwrap()
             .timestamp_millis()
+    }
+
+    #[test]
+    fn precision_reflects_what_the_raw_text_expresses() {
+        // 精度按「原文表达到哪一层」判定,渲染据此显示,不编造原文没有的精度
+        assert_eq!(
+            precision_of("2026-11-25T09:30:01.123Z", true),
+            Precision::Fraction
+        );
+        assert_eq!(
+            precision_of("2026-11-25 09:30:01,500", true),
+            Precision::Fraction
+        );
+        assert_eq!(
+            precision_of("2026-11-25T09:30:01Z", true),
+            Precision::Second
+        );
+        assert_eq!(precision_of("09:30:01", false), Precision::Second);
+        // 缺秒的写法(一个冒号)判为只到分——内置格式不含 %H:%M,但用户自定义
+        // 格式可能有,precision_of 要能正确处理
+        assert_eq!(precision_of("09:30", false), Precision::Minute);
+        // 只有日期(无冒号):内置格式也不含纯日期配置,但同样要判对
+        assert_eq!(precision_of("2026-11-25", true), Precision::Date);
+    }
+
+    #[test]
+    fn stamped_lines_carry_precision_for_rendering() {
+        // 端到端:解析结果里的精度会随 Stamp 传出,供表格时间列使用
+        let mut st = stamper("2026-11-25");
+        let a = st.stamp_end("2026-11-25T09:30:01.123Z x");
+        assert_eq!(a.precision, Precision::Fraction);
+        assert!(!a.est);
+        let b = st.stamp_end("2026-11-25 09:30:01 y");
+        assert_eq!(b.precision, Precision::Second);
+        // 只有日期且无时刻:内置格式不含纯日期配置,解析不到 → 走继承(推算值)
+        let c = st.stamp_end("报告开始");
+        assert!(c.est, "无原文时间戳应为推算值");
+        assert_eq!(c.precision, Precision::Fraction, "推算值用默认精度");
+        // 推断值(无原文时间戳):标记为推算且不可剥离
+        let d = st.stamp_end("no time at all");
+        assert!(d.est);
+        assert_eq!(d.end, TS_END_NONE);
+    }
+
+    #[test]
+    fn date_inference_can_be_disabled() {
+        // 缺年份(syslog 类):开启推算时按锚点补当年;关闭后解析失败 → 无时间
+        let mut on = stamper("2026-11-25");
+        let a = on.stamp_end("Nov 25 09:30:01 svc started");
+        assert!(!a.est, "推算出的年份仍算精确解析(原文确有时刻)");
+        assert_ne!(a.end, TS_END_NONE);
+
+        let mut off = stamper("2026-11-25").without_date_inference();
+        let b = off.stamp_end("Nov 25 09:30:01 svc started");
+        assert!(b.est, "关闭推算后应落在继承链上(推算值)");
+        assert_eq!(b.end, TS_END_NONE, "不可剥离(没有可用的原文时间戳)");
+    }
+
+    #[test]
+    fn time_only_stamp_needs_date_inference() {
+        // 只有时刻(无日期):开启时按锚点补当天;关闭后无时间
+        let mut on = stamper("2026-11-25");
+        let a = on.stamp_end("09:30:01 tick");
+        assert!(!a.est);
+        assert_eq!(a.precision, Precision::Second);
+
+        let mut off = stamper("2026-11-25").without_date_inference();
+        let b = off.stamp_end("09:30:01 tick");
+        assert!(b.est, "关闭推算后不应凭空补出日期");
+        assert_eq!(b.end, TS_END_NONE);
+    }
+
+    #[test]
+    fn full_dates_still_parse_with_inference_off() {
+        // 关闭推算不影响原文本身完整的日志(年月日齐全的不需要推算)
+        let mut off = stamper("2026-11-25").without_date_inference();
+        let a = off.stamp_end("2026-11-25T09:30:01.123Z full date");
+        assert!(!a.est);
+        assert_ne!(a.end, TS_END_NONE);
+        assert_eq!(a.precision, Precision::Fraction);
     }
 
     #[test]

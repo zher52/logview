@@ -21,6 +21,60 @@ pub struct ColumnConfig {
     /// 新标签页默认启用(标签页内可单独增删,与级别配置同语义)
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// 建议列宽(px);0/缺省用内置默认。命令预设可再按列覆盖(`PresetColumn`).
+    #[serde(default)]
+    pub width: f32,
+    /// 内容超出列宽时的省略方式(默认中间省略,兼顾首尾辨识度)
+    #[serde(default)]
+    pub ellipsis: Ellipsis,
+}
+
+/// 列内容超出宽度时的省略位置
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ellipsis {
+    /// 省略左侧(`…istent`)
+    Left,
+    /// 省略中间(`com…ent`,默认:保留首尾,通常辨识度最好)
+    #[default]
+    Middle,
+    /// 省略右侧(`com.goo…`)
+    Right,
+}
+
+/// 按省略方式把文本裁到不超过 `max_chars` 个字符(按字符计,避免切坏 UTF-8)。
+///
+/// 返回 `(显示文本, 是否被截断)`;未超限时原样返回。
+pub fn ellipsize(text: &str, max_chars: usize, mode: Ellipsis) -> (String, bool) {
+    let n = text.chars().count();
+    if n <= max_chars {
+        return (text.to_string(), false);
+    }
+    // 至少留一个省略号位
+    if max_chars == 0 {
+        return (String::new(), true);
+    }
+    let keep = max_chars.saturating_sub(1); // 省略号占一位
+    let chars: Vec<char> = text.chars().collect();
+    let out = match mode {
+        Ellipsis::Left => {
+            let tail: String = chars[n - keep..].iter().collect();
+            format!("…{tail}")
+        }
+        Ellipsis::Right => {
+            let head: String = chars[..keep].iter().collect();
+            format!("{head}…")
+        }
+        Ellipsis::Middle => {
+            // 首尾各一半(偏重头部,因为前缀常是命名空间)
+            let head_n = keep.div_ceil(2);
+            let tail_n = keep - head_n;
+            let head: String = chars[..head_n].iter().collect();
+            let tail: String = chars[n - tail_n..].iter().collect();
+            format!("{head}…{tail}")
+        }
+    };
+    (out, true)
 }
 
 fn yes() -> bool {
@@ -41,12 +95,16 @@ pub fn builtin_configs() -> Vec<ColumnConfig> {
             name: "PID".into(),
             regex: r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(?<v>\d+)\s+\d+\s+[A-Z]\s".into(),
             enabled: false,
+            width: 0.0,
+            ellipsis: Ellipsis::default(),
         },
         ColumnConfig {
             id: "builtin-logcat-tid".into(),
             name: "TID".into(),
             regex: r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+(?<v>\d+)\s+[A-Z]\s".into(),
             enabled: false,
+            width: 0.0,
+            ellipsis: Ellipsis::default(),
         },
         // threadtime 的 Tag 段(`E constellation:` → `constellation`),便于按模块筛。
         ColumnConfig {
@@ -55,6 +113,8 @@ pub fn builtin_configs() -> Vec<ColumnConfig> {
             regex: r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+[A-Z]\s+(?<v>[^:\s]+):"
                 .into(),
             enabled: false,
+            width: 0.0,
+            ellipsis: Ellipsis::default(),
         },
         // 包名列:提取值与 PID 列相同(同为 threadtime 的行首 PID),
         // 区别在于它由命令预设配一条字典映射(pid→进程/包名),渲染时查表展示。
@@ -64,6 +124,8 @@ pub fn builtin_configs() -> Vec<ColumnConfig> {
             name: "包名".into(),
             regex: r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+(?<v>\d+)\s+\d+\s+[A-Z]\s".into(),
             enabled: false,
+            width: 0.0,
+            ellipsis: Ellipsis::default(),
         },
     ]
 }
@@ -153,6 +215,8 @@ mod tests {
                 name: format!("列{i}"),
                 regex: p.to_string(),
                 enabled: true,
+                width: 0.0,
+                ellipsis: crate::columns::Ellipsis::default(),
             })
             .collect();
         let enabled: Vec<String> = (0..patterns.len()).map(|i| format!("c{i}")).collect();
@@ -218,6 +282,43 @@ mod builtin_tests {
         let configs = builtin_configs();
         let enabled: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
         Engine::compile(&configs, &enabled)
+    }
+
+    #[test]
+    fn ellipsize_keeps_the_configured_end() {
+        let long = "com.google.android.gms.persistent";
+        // 未超限:原样返回,不标记截断
+        let (t, cut) = ellipsize(long, 100, Ellipsis::Middle);
+        assert_eq!(t, long);
+        assert!(!cut);
+
+        // 中间省略(默认):保留首尾
+        let (t, cut) = ellipsize(long, 16, Ellipsis::Middle);
+        assert!(cut);
+        assert!(t.starts_with("com."), "保留头部:{t}");
+        assert!(t.ends_with("istent"), "保留尾部:{t}");
+        assert_eq!(t.chars().count(), 16, "总长受 max_chars 约束");
+
+        // 左侧省略:只保留尾部(max_chars 含省略号本身,故保留 9 个字符)
+        let (t, _) = ellipsize(long, 10, Ellipsis::Left);
+        assert!(t.starts_with('…'));
+        assert!(t.ends_with("ersistent"), "尾部保留 9 字符:{t}");
+        assert_eq!(t.chars().count(), 10);
+
+        // 右侧省略:只保留头部
+        let (t, _) = ellipsize(long, 10, Ellipsis::Right);
+        assert!(t.starts_with("com.goog"));
+        assert!(t.ends_with('…'));
+
+        // 极窄:只剩省略号
+        let (t, cut) = ellipsize(long, 1, Ellipsis::Middle);
+        assert_eq!(t, "…");
+        assert!(cut);
+
+        // 中文按字符计,不切坏 UTF-8
+        let (t, cut) = ellipsize("中文列内容测试文本", 5, Ellipsis::Middle);
+        assert!(cut);
+        assert_eq!(t.chars().count(), 5);
     }
 
     #[test]

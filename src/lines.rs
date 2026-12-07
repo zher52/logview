@@ -39,6 +39,11 @@ pub struct Line {
     /// 行内时间戳原文的结束字节偏移(表格视图剥离消息列前缀用);
     /// 无可剥离时间戳时为 `TS_END_NONE`
     pub ts_end: u32,
+    /// 行内时间戳的精度层级(渲染时间列时按此显示,不编造原文没有的精度);
+    /// 编码见 [`crate::timestamps::Precision`]
+    pub ts_prec: crate::timestamps::Precision,
+    /// 时间戳各段是否来自原文(非原文的段是推算补的,渲染时淡显)
+    pub ts_fact: crate::timestamps::FactParts,
 }
 
 impl Line {
@@ -131,16 +136,22 @@ pub fn annotate(
         *prev = level;
         level
     };
-    let (ts, est, ts_end) = match stamp {
+    let (ts, est, ts_end, ts_prec, ts_fact) = match stamp {
         Some(st) => {
             if at.is_some() {
                 // 实时读到的批次:接收时间作为「本行没有可继承值」时的兜底
                 st.set_fallback(at);
             }
-            let (ms, est, end) = st.stamp_end(&text);
-            (ms, est, end)
+            let stamp = st.stamp_end(&text);
+            (stamp.ms, stamp.est, stamp.end, stamp.precision, stamp.fact)
         }
-        None => (NONE_TS, false, TS_END_NONE),
+        None => (
+            NONE_TS,
+            false,
+            TS_END_NONE,
+            crate::timestamps::Precision::Fraction,
+            crate::timestamps::FactParts::none(),
+        ),
     };
     let mut spans = Vec::new();
     cols.extract(&text, &mut spans);
@@ -154,6 +165,8 @@ pub fn annotate(
         est,
         src,
         ts_end,
+        ts_prec,
+        ts_fact,
     };
     (line, spans.into_boxed_slice())
 }
@@ -533,6 +546,8 @@ impl LineStore {
             est: false,
             src: u8::MAX,
             ts_end: TS_END_NONE,
+            ts_prec: crate::timestamps::Precision::Fraction,
+            ts_fact: crate::timestamps::FactParts::none(),
         });
         self.fields.push(Box::default());
         self.enforce_cap();
@@ -636,6 +651,101 @@ pub fn fmt_local_time(ms: i64, offset_secs: i32) -> String {
     match chrono::DateTime::from_timestamp_millis(ms + offset_secs as i64 * 1000) {
         Some(dt) => dt.format("%H:%M:%S%.3f").to_string(),
         None => String::new(),
+    }
+}
+
+/// 格式化结果的"推断段"区间:返回 (文本, 推断部分的字节范围列表)。
+///
+/// 界面据此把推算出来的部分淡显,与原文部分区分开——这是"事实 vs 推断"的
+/// 直接证据:看起来完整的时间戳里,哪些数字是日志真有的、哪些是补的。
+pub fn fmt_time_with_facts(
+    ms: i64,
+    offset_secs: i32,
+    prec: crate::timestamps::Precision,
+    fact: crate::timestamps::FactParts,
+) -> (String, Vec<std::ops::Range<usize>>) {
+    use crate::timestamps::{FactParts, Precision};
+    let text = fmt_local_time_by_precision(ms, offset_secs, prec);
+    if text.is_empty() {
+        return (text, Vec::new());
+    }
+    // 逐段比对:哪一段不在原文里,就记为推断区间。
+    // 分段与 fmt_local_time_by_precision 的输出格式严格对应。
+    let mut inferred = Vec::new();
+    let mut pos = 0usize;
+    let mut mark = |seg: &str, from_fact: bool, pos: &mut usize| {
+        if !from_fact {
+            inferred.push(*pos..*pos + seg.len());
+        }
+        *pos += seg.len();
+    };
+    // 按精度拆段(段边界与 fmt_local_time_by_precision 的输出严格对应):
+    match prec {
+        Precision::Date => {
+            // `YYYY-MM-DD`
+            mark(&text[0..4], fact.has(FactParts::YEAR), &mut pos);
+            mark(&text[4..5], true, &mut pos); // 分隔符视为中性
+            mark(&text[5..7], fact.has(FactParts::MONTH_DAY), &mut pos);
+            mark(&text[7..8], true, &mut pos);
+            mark(&text[8..10], fact.has(FactParts::MONTH_DAY), &mut pos);
+        }
+        Precision::Minute => {
+            mark(&text[0..4], fact.has(FactParts::YEAR), &mut pos);
+            mark(&text[4..5], true, &mut pos);
+            mark(&text[5..7], fact.has(FactParts::MONTH_DAY), &mut pos);
+            mark(&text[7..8], true, &mut pos);
+            mark(&text[8..10], fact.has(FactParts::MONTH_DAY), &mut pos);
+            mark(&text[10..11], true, &mut pos);
+            mark(&text[11..16], fact.has(FactParts::TIME), &mut pos);
+        }
+        Precision::Second => {
+            mark(&text[0..4], fact.has(FactParts::YEAR), &mut pos);
+            mark(&text[4..5], true, &mut pos);
+            mark(&text[5..7], fact.has(FactParts::MONTH_DAY), &mut pos);
+            mark(&text[7..8], true, &mut pos);
+            mark(&text[8..10], fact.has(FactParts::MONTH_DAY), &mut pos);
+            mark(&text[10..11], true, &mut pos);
+            mark(&text[11..19], fact.has(FactParts::TIME), &mut pos);
+        }
+        Precision::Fraction => {
+            mark(&text[0..4], fact.has(FactParts::YEAR), &mut pos);
+            mark(&text[4..5], true, &mut pos);
+            mark(&text[5..7], fact.has(FactParts::MONTH_DAY), &mut pos);
+            mark(&text[7..8], true, &mut pos);
+            mark(&text[8..10], fact.has(FactParts::MONTH_DAY), &mut pos);
+            mark(&text[10..11], true, &mut pos);
+            mark(&text[11..19], fact.has(FactParts::TIME), &mut pos);
+            // `.mmm` 毫秒段
+            if text.len() >= 23 {
+                mark(&text[19..20], true, &mut pos);
+                mark(&text[20..23], fact.has(FactParts::FRACTION), &mut pos);
+            }
+        }
+    }
+    // 未被任何段覆盖的尾部(理论上不该有)不算推断
+    (text, inferred)
+}
+
+/// 按原文精度格式化本地时间(表格视图时间列用)。
+///
+/// 显示层级与日志原文一致:原文到毫秒就显示到毫秒并补足年月日,
+/// 原文只到秒就不显示毫秒,原文只有日期就不补时刻——
+/// 不编造原文没有的精度,避免把 `13:29` 显示成 `13:29:00.000`。
+pub fn fmt_local_time_by_precision(
+    ms: i64,
+    offset_secs: i32,
+    prec: crate::timestamps::Precision,
+) -> String {
+    use crate::timestamps::Precision;
+    let Some(dt) = chrono::DateTime::from_timestamp_millis(ms + offset_secs as i64 * 1000) else {
+        return String::new();
+    };
+    match prec {
+        // 只有日期:原文没有时刻,补 `00:00:00` 会编造精度,只给日期
+        Precision::Date => dt.format("%Y-%m-%d").to_string(),
+        Precision::Minute => dt.format("%Y-%m-%d %H:%M").to_string(),
+        Precision::Second => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+        Precision::Fraction => dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
     }
 }
 
@@ -829,6 +939,8 @@ mod tests {
             est: false,
             src,
             ts_end: TS_END_NONE,
+            ts_prec: crate::timestamps::Precision::Fraction,
+            ts_fact: crate::timestamps::FactParts::none(),
         };
         // 源 0 先来两批
         assert_eq!(
@@ -860,6 +972,8 @@ mod tests {
             est: false,
             src: 0,
             ts_end: TS_END_NONE,
+            ts_prec: crate::timestamps::Precision::Fraction,
+            ts_fact: crate::timestamps::FactParts::none(),
         };
         st.insert_block(vec![line(100, "a")], Vec::new());
         st.insert_separator("rotated");
@@ -882,6 +996,8 @@ mod tests {
             est: false,
             src,
             ts_end: TS_END_NONE,
+            ts_prec: crate::timestamps::Precision::Fraction,
+            ts_fact: crate::timestamps::FactParts::none(),
         };
         st.adopt_block(vec![line(10, "a1", 0), line(30, "a2", 0)], Vec::new(), 0);
         st.adopt_block(vec![line(20, "b1", 9), line(25, "b2", 9)], Vec::new(), 1);
@@ -904,6 +1020,8 @@ mod tests {
             est: false,
             src,
             ts_end: TS_END_NONE,
+            ts_prec: crate::timestamps::Precision::Fraction,
+            ts_fact: crate::timestamps::FactParts::none(),
         };
         st.insert_block(vec![line("a", 0), line("b", 1)], Vec::new());
         st.retain_src(1);
@@ -984,10 +1102,62 @@ mod tests {
 
     #[test]
     fn line_struct_stays_slim() {
-        // 内存优化的回归锚点:Line 56B(Box<str> + 哨兵时间;ts_end 恰好填进原对齐空隙),
-        // AnsiSpan 20B(打包样式)。若改动字段导致体积回升,请确认收益并同步更新此断言。
-        assert_eq!(std::mem::size_of::<Line>(), 56);
+        // 内存优化的回归锚点:Line 64B,AnsiSpan 20B(打包样式)。
+        //
+        // 56B → 64B 的由来:新增 ts_prec(时间精度,1 字节)时原布局已恰好占满
+        // 56B(8 的倍数),再加 1 字节即跳一档对齐。收益是表格时间列能按原文粒度
+        // 显示(不编造毫秒),代价约 8B/行(20 万行 ≈ 1.6MB)。
+        // 另:把 ts_prec 打包进 ts_end 的高位可回到 56B,但会让偏移读写处处做位运算,
+        // 可读性代价大于这点收益,故不采用。若将来字段再涨,请一并复核该决定。
+        assert_eq!(std::mem::size_of::<Line>(), 64);
         assert_eq!(std::mem::size_of::<crate::ansi::AnsiSpan>(), 20);
+    }
+
+    #[test]
+    fn inferred_parts_are_marked_for_dimming() {
+        use crate::timestamps::{FactParts, Precision};
+        let cst = 8 * 3600;
+        // 原文完整(年月日时分秒毫秒都有):无推断段,不淡显
+        let (t, inf) = fmt_time_with_facts(
+            1_700_000_000_123,
+            cst,
+            Precision::Fraction,
+            FactParts::all_fact(),
+        );
+        assert_eq!(t, "2023-11-15 06:13:20.123");
+        assert!(inf.is_empty(), "全部来自原文时不应有推断段");
+
+        // syslog 类:月日是原文,年是推算 → 年的 4 个字符淡显
+        let mut f = FactParts::default();
+        f.insert(FactParts::MONTH_DAY);
+        f.insert(FactParts::TIME);
+        let (t, inf) = fmt_time_with_facts(1_700_000_000_000, cst, Precision::Second, f);
+        assert_eq!(t, "2023-11-15 06:13:20");
+        assert_eq!(inf, vec![0..4], "只有年份段是推断");
+
+        // 只有时刻(日期全推算):年月日淡显,时刻保留原文色
+        let mut f = FactParts::default();
+        f.insert(FactParts::TIME);
+        let (_t, inf) = fmt_time_with_facts(1_700_000_000_000, cst, Precision::Second, f);
+        assert_eq!(inf, vec![0..4, 5..7, 8..10], "年月日三段为推断");
+
+        // 到秒但原文无毫秒:不显示毫秒(无推断段在该位置)
+        let (t, inf) = fmt_time_with_facts(
+            1_700_000_000_000,
+            cst,
+            Precision::Second,
+            FactParts::all_fact(),
+        );
+        assert_eq!(t, "2023-11-15 06:13:20");
+        assert!(inf.is_empty());
+
+        // 毫秒为推算(原文到秒,格式仍显示毫秒时):仅毫秒段淡显
+        let mut f = FactParts::default();
+        f.insert(FactParts::YEAR);
+        f.insert(FactParts::MONTH_DAY);
+        f.insert(FactParts::TIME);
+        let (_t, inf) = fmt_time_with_facts(1_700_000_000_000, cst, Precision::Fraction, f);
+        assert_eq!(inf, vec![20..23], "毫秒段为推断");
     }
 
     #[test]
@@ -1019,6 +1189,8 @@ mod tests {
             name: "pid".into(),
             regex: r"pid=(?<v>\d+)".into(),
             enabled: true,
+            width: 0.0,
+            ellipsis: crate::columns::Ellipsis::default(),
         }];
         let cols = crate::columns::Engine::compile(&cfgs, &["pid".to_string()]);
         let eng = no_engine();

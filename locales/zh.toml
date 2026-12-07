@@ -950,3 +950,19 @@
 "table.filter_all" = "全部显示"
 "table.filter_none" = "全部隐藏"
 "table.filter_values_ph" = "在清单中查找…"
+
+# ---- column value list: invert / only-matches ----
+"table.filter_invert" = "反选"
+"table.filter_only_hits" = "只显示命中"
+
+# ---- infer dates ----
+"settings.infer_dates" = "日期推算"
+"settings.infer_dates.desc" = "缺年份(syslog 类)或只有时刻的日志,按文件时间/打开时刻补出日期;关闭后这类行时间留空,不再编造(续行的继承不受影响)"
+
+# ---- column width / ellipsis ----
+"columns.width" = "列宽"
+"columns.width_unit" = "px(留空按内容自动)"
+"columns.ellipsis" = "超出省略"
+"columns.ell_left" = "左侧"
+"columns.ell_middle" = "中间"
+"columns.ell_right" = "右侧"

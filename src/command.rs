@@ -52,6 +52,19 @@ pub struct ResolveSpec {
     pub argv: Vec<String>,
 }
 
+/// 命令预设对某个扩展列的显示覆盖(宽度与省略方式)
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ColumnOverride {
+    /// 目标扩展列配置 id
+    pub key: String,
+    /// 列宽(px);0 = 不覆盖,沿用列配置里的值
+    #[serde(default)]
+    pub width: f32,
+    /// 省略方式;None = 不覆盖
+    #[serde(default)]
+    pub ellipsis: Option<crate::columns::Ellipsis>,
+}
+
 /// 字典映射命令:执行 `argv`,stdout 每行「键 值」(空白分隔)构建查表;
 /// `key` 是扩展列配置 id,该列提取值经字典映射后展示(如 pid→包名)。
 /// 与 resolve 一样每次打开/重连都重新求值。
@@ -96,6 +109,9 @@ pub struct CommandPreset {
     /// 打开后自动启用的扩展列配置 id
     #[serde(default)]
     pub column_config_ids: Vec<String>,
+    /// 按列覆盖显示参数(宽度/省略方式);未列出的列用全局列配置里的值
+    #[serde(default)]
+    pub column_overrides: Vec<ColumnOverride>,
     /// 字典映射命令:列 id → argv,输出「键 值」行(仅本机)
     #[serde(default)]
     pub map_specs: Vec<MapSpec>,
@@ -163,6 +179,25 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             "builtin-logcat-pid".into(),
             "builtin-logcat-pkg".into(),
             "builtin-logcat-tag".into(),
+        ],
+        // 包名(如 com.google.android.gms.persistent)明显比默认列宽长,给宽一点;
+        // PID/TID 是固定几位数字,窄一些省空间。
+        column_overrides: vec![
+            ColumnOverride {
+                key: "builtin-logcat-pkg".into(),
+                width: 220.0,
+                ellipsis: None,
+            },
+            ColumnOverride {
+                key: "builtin-logcat-pid".into(),
+                width: 64.0,
+                ellipsis: None,
+            },
+            ColumnOverride {
+                key: "builtin-logcat-tag".into(),
+                width: 140.0,
+                ellipsis: None,
+            },
         ],
         map_specs: vec![MapSpec {
             key: "builtin-logcat-pkg".into(),
@@ -244,6 +279,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         }],
         level_config_id: Some("builtin-android-logcat".into()),
         column_config_ids: Vec::new(),
+        column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
         favorite: false,
@@ -286,6 +322,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
         column_config_ids: Vec::new(),
+        column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
         favorite: false,
@@ -311,6 +348,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
         favorite: false,
@@ -343,6 +381,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
         favorite: false,
@@ -373,6 +412,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
         favorite: false,
@@ -403,6 +443,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
         favorite: false,
@@ -860,6 +901,7 @@ mod tests {
             resolve: Vec::new(),
             level_config_id: None,
             column_config_ids: Vec::new(),
+            column_overrides: Vec::new(),
             map_specs: Vec::new(),
             builtin: false,
             favorite: false,
@@ -890,6 +932,7 @@ mod tests {
                 resolve: Vec::new(),
                 level_config_id: None,
                 column_config_ids: Vec::new(),
+                column_overrides: Vec::new(),
                 map_specs: Vec::new(),
                 builtin: false,
                 favorite: false,
@@ -906,6 +949,7 @@ mod tests {
                 resolve: Vec::new(),
                 level_config_id: None,
                 column_config_ids: Vec::new(),
+                column_overrides: Vec::new(),
                 map_specs: Vec::new(),
                 builtin: false,
                 favorite: false,
@@ -1051,6 +1095,7 @@ mod tests {
             resolve: Vec::new(),
             level_config_id: None,
             column_config_ids: Vec::new(),
+            column_overrides: Vec::new(),
             map_specs: Vec::new(),
             builtin: false,
             favorite: false,

@@ -42,6 +42,14 @@ pub struct Settings {
     /// 新标签页默认使用表格视图(工具栏可按标签切换回经典行式)
     #[serde(default = "default_true")]
     pub table_view: bool,
+    /// 允许按锚点推算缺年/缺日期的时间戳(默认开启)。
+    ///
+    /// 开启:syslog 这类无年份的(`Aug 17 13:29:31`)按文件 mtime 或打开时刻补当年;
+    /// 只有时刻的(`13:29:31`)按锚点补日期——否则这些日志在时间线上无从排序。
+    /// 关闭:原文没有的就当没有,这些行时间列留空(避免把推算值误当真实时间)。
+    /// 注意不含「无时间戳行继承上一条」(那是续行跟随,与本项无关)。
+    #[serde(default = "default_true")]
+    pub infer_dates: bool,
     /// 设置文件结构版本:用于一次性迁移(0 = 旧版文件)
     #[serde(default)]
     pub schema_version: u32,
@@ -268,6 +276,7 @@ impl Default for Settings {
             log_font_family: String::new(),
             language: default_language(),
             table_view: true,
+            infer_dates: true,
             schema_version: SCHEMA_VERSION,
             wrap: true,
             follow_prev_level: true,

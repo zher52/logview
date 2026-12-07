@@ -950,3 +950,19 @@
 "table.filter_all" = "Показать все"
 "table.filter_none" = "Скрыть все"
 "table.filter_values_ph" = "Поиск в списке…"
+
+# ---- column value list: invert / only-matches ----
+"table.filter_invert" = "Инвертировать"
+"table.filter_only_hits" = "Только совпадения"
+
+# ---- infer dates ----
+"settings.infer_dates" = "Дополнять дату"
+"settings.infer_dates.desc" = "Подставлять дату для логов без года (syslog) или только со временем, по времени файла или открытия. Если выключено, такие строки остаются без времени (наследование продолжений не затрагивается)"
+
+# ---- column width / ellipsis ----
+"columns.width" = "Ширина"
+"columns.width_unit" = "px (пусто = авто)"
+"columns.ellipsis" = "Обрезка"
+"columns.ell_left" = "Слева"
+"columns.ell_middle" = "В середине"
+"columns.ell_right" = "Справа"

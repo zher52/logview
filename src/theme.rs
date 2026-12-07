@@ -301,3 +301,33 @@ pub fn log_scaled(x: f32) -> f32 {
 pub fn row_h() -> f32 {
     (log_font_size() * 20.0 / 13.0).round()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_scales_with_log_font_size() {
+        // 列宽估算依赖 log_scaled:字号变化时字符宽应按比例变化
+        // (字号会被 clamp 到 FONT_SIZE_MIN..=FONT_SIZE_MAX,测试用范围内的值)
+        let saved = (ui_font_size(), log_font_size());
+        set_font_sizes(13.0, 13.0);
+        let base = log_scaled(7.2);
+        assert!((base - 7.2).abs() < 0.01, "13pt 基准不缩放");
+
+        // 13pt → 19.5pt(1.5 倍,在 9..24 范围内)
+        set_font_sizes(13.0, 19.5);
+        let bigger = log_scaled(7.2);
+        assert!(
+            (bigger - base * 1.5).abs() < 0.01,
+            "1.5 倍字号应给出 1.5 倍字符宽: {base} -> {bigger}"
+        );
+
+        // 行高同样随字号(表格行高与时间列都依赖它)
+        set_font_sizes(13.0, 13.0);
+        let row13 = row_h();
+        set_font_sizes(13.0, 19.5);
+        assert!(row_h() > row13 * 1.4, "行高应随字号显著增长");
+        set_font_sizes(saved.0, saved.1);
+    }
+}

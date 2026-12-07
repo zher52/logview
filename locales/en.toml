@@ -950,3 +950,19 @@
 "table.filter_all" = "Show all"
 "table.filter_none" = "Hide all"
 "table.filter_values_ph" = "Find in list…"
+
+# ---- column value list: invert / only-matches ----
+"table.filter_invert" = "Invert"
+"table.filter_only_hits" = "Only matches"
+
+# ---- infer dates ----
+"settings.infer_dates" = "Infer dates"
+"settings.infer_dates.desc" = "Fill in dates for logs missing the year (syslog style) or time-only stamps, using file time or open time. When off, such rows stay untimed instead of guessing (continuation inheritance is unaffected)"
+
+# ---- column width / ellipsis ----
+"columns.width" = "Width"
+"columns.width_unit" = "px (blank = auto)"
+"columns.ellipsis" = "Truncate"
+"columns.ell_left" = "Left"
+"columns.ell_middle" = "Middle"
+"columns.ell_right" = "Right"

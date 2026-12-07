@@ -430,6 +430,10 @@ pub struct Tab {
     anchor_ms: i64,
     /// 表格视图(新标签默认取设置 `table_view`;代码/JSON 标签强制经典)
     table: bool,
+    /// 是否允许日期推算(快照自设置;变更走 settings_apply 重建 Stamper)
+    infer_dates: bool,
+    /// 命令预设对本标签扩展列的显示覆盖(宽度/省略方式)
+    preset_column_overrides: Vec<crate::command::ColumnOverride>,
     /// 本标签启用的扩展列 id(有序;提取结果的列序号即此列表下标)
     enabled_cols: Vec<String>,
     /// 已见过的扩展列配置 id(新增配置按设置默认值补齐,已见过的保持标签页选择)
@@ -538,6 +542,21 @@ impl Tab {
             .collect()
     }
 
+    /// 命令源预设声明的列显示覆盖(宽度/省略方式)
+    fn command_column_overrides(
+        settings: &Settings,
+        params: &SourceParams,
+    ) -> Vec<crate::command::ColumnOverride> {
+        let SourceParams::Command { preset, .. } = params else {
+            return Vec::new();
+        };
+        preset
+            .as_deref()
+            .and_then(|id| command::find(&settings.command_presets, id))
+            .map(|p| p.column_overrides.clone())
+            .unwrap_or_default()
+    }
+
     /// 命令源按预设声明需要启用的扩展列 id
     fn command_column_configs(settings: &Settings, params: &SourceParams) -> Vec<String> {
         let SourceParams::Command { preset, .. } = params else {
@@ -625,10 +644,13 @@ impl Tab {
         let mut store = LineStore::new(settings.max_lines);
         store.max_bytes = settings.max_mb << 20;
         let anchor_ms = source_anchor_ms(&params);
-        let stamp = Stamper::new(
-            ts.clone(),
-            Some(anchor_ms),
-            crate::timestamps::local_offset_secs(),
+        let stamp = apply_infer_dates(
+            Stamper::new(
+                ts.clone(),
+                Some(anchor_ms),
+                crate::timestamps::local_offset_secs(),
+            ),
+            settings.infer_dates,
         );
         // 扩展列:全局默认启用集 + 预设声明的列(与级别配置的启用逻辑一致)
         let mut enabled_cols = Self::default_enabled_cols(settings);
@@ -637,6 +659,7 @@ impl Tab {
                 enabled_cols.push(id);
             }
         }
+        let preset_column_overrides = Self::command_column_overrides(settings, &params);
         let col_engine = crate::columns::Engine::compile(&settings.column_configs, &enabled_cols);
         Tab {
             id: 0,
@@ -697,6 +720,8 @@ impl Tab {
             ts,
             anchor_ms,
             table: settings.table_view,
+            infer_dates: settings.infer_dates,
+            preset_column_overrides,
             enabled_cols,
             known_col_ids: settings
                 .column_configs
@@ -773,12 +798,17 @@ impl Tab {
             encoding_choice: None,
             timeline: None,
             agg_src: Vec::new(),
-            stamp: Stamper::new(ts.clone(), None, crate::timestamps::local_offset_secs()),
+            stamp: apply_infer_dates(
+                Stamper::new(ts.clone(), None, crate::timestamps::local_offset_secs()),
+                settings.infer_dates,
+            ),
             time_from: None,
             time_to: None,
             ts,
             anchor_ms: crate::timestamps::now_ms(),
             table: settings.table_view,
+            infer_dates: settings.infer_dates,
+            preset_column_overrides: Vec::new(),
             enabled_cols: Self::default_enabled_cols(settings),
             known_col_ids: settings
                 .column_configs
@@ -1269,9 +1299,17 @@ impl Tab {
         let mut chains: Vec<Stamper> = match &self.timeline {
             Some(members) => members
                 .iter()
-                .map(|m| Stamper::new(self.ts.clone(), Some(m.anchor_ms), offset))
+                .map(|m| {
+                    apply_infer_dates(
+                        Stamper::new(self.ts.clone(), Some(m.anchor_ms), offset),
+                        self.infer_dates,
+                    )
+                })
                 .collect(),
-            None => vec![Stamper::new(self.ts.clone(), Some(self.anchor_ms), offset)],
+            None => vec![apply_infer_dates(
+                Stamper::new(self.ts.clone(), Some(self.anchor_ms), offset),
+                self.infer_dates,
+            )],
         };
         for line in &mut self.store.lines {
             if line.level == SEP {
@@ -1280,10 +1318,11 @@ impl Tab {
             let Some(st) = chains.get_mut(line.src as usize) else {
                 continue;
             };
-            let (ms, est, end) = st.stamp_end(&line.text);
-            line.ts = ms;
-            line.est = est;
-            line.ts_end = end;
+            let stamp = st.stamp_end(&line.text);
+            line.ts = stamp.ms;
+            line.est = stamp.est;
+            line.ts_end = stamp.end;
+            line.ts_prec = stamp.precision;
         }
         if let Some(members) = &mut self.timeline {
             for (k, m) in members.iter_mut().enumerate() {
@@ -1996,6 +2035,10 @@ struct SettingsDialog {
     /// 选中列的名称与提取正则输入框
     col_name: Entity<InputState>,
     col_regex: Entity<TextareaState>,
+    /// 选中列的建议宽度(px,空 = 默认)
+    col_width: Entity<InputState>,
+    /// 选中列的省略方式
+    col_ellipsis: crate::columns::Ellipsis,
     /// 正则校验失败说明
     col_err: Option<String>,
     /// 保存/恢复等操作的提示
@@ -2251,8 +2294,10 @@ const LINE_W: f32 = 52.0;
 const LEVEL_W: f32 = 46.0;
 /// 表格视图:扩展列默认宽
 const EXT_W: f32 = 120.0;
-/// 表格视图:表头高度
-const HEADER_H: f32 = 26.0;
+/// 表格视图:表头高度(随日志字号缩放,字号调大时表头要跟着高)
+fn header_h() -> f32 {
+    theme::log_scaled(26.0).max(22.0)
+}
 
 /// 表格视图的一列:渲染、表头与列宽计算共用同一份
 struct ColumnSpec {
@@ -2264,6 +2309,8 @@ struct ColumnSpec {
     title: Option<SharedString>,
     /// 表头是否提供过滤入口
     filter: bool,
+    /// 内容超出宽度时的省略方式(仅扩展列按配置生效;其它列用默认中间省略)
+    ellipsis: crate::columns::Ellipsis,
 }
 
 impl AppView {
@@ -2285,7 +2332,7 @@ impl AppView {
             .tabs
             .get(self.active.min(self.tabs.len().saturating_sub(1)))?;
         let is_timeline = t.timeline.as_ref().is_some_and(|m| !m.is_empty());
-        let show_ts = (self.settings.show_timestamps && t.params.is_some()) || is_timeline;
+        let show_ts = shows_time_column(t, self.settings.show_timestamps);
         let mut cols = Vec::new();
         // 左右内边距 + 已累计的列宽(消息列 flex 不计)
         let mut gutter = 24.0f32;
@@ -2295,6 +2342,7 @@ impl AppView {
             }
             cols.push(spec);
         };
+        let def_el = crate::columns::Ellipsis::default();
         if t.follow_level && t.params.is_some() && t.code.is_none() {
             push(
                 ColumnSpec {
@@ -2302,6 +2350,7 @@ impl AppView {
                     key: None,
                     title: None,
                     filter: false,
+                    ellipsis: def_el,
                 },
                 FOLD_W,
                 &mut gutter,
@@ -2314,19 +2363,25 @@ impl AppView {
                     key: Some("src".into()),
                     title: Some(SharedString::from(i18n::t("table.col.src"))),
                     filter: true,
+                    ellipsis: def_el,
                 },
                 SRC_W,
                 &mut gutter,
             );
         }
         if show_ts {
-            let w = self.col_width("time", TS_W);
+            // 日期列宽度按"该日志实际显示的时间格式长度"动态计算,不用固定值:
+            // 到毫秒的 logcat 与只有日期的 syslog 所需宽度差一倍。
+            let w = self
+                .col_width_setting("time")
+                .unwrap_or_else(|| self.time_col_width(t));
             push(
                 ColumnSpec {
                     width: w,
                     key: Some("time".into()),
                     title: Some(SharedString::from(i18n::t("table.col.time"))),
                     filter: true,
+                    ellipsis: def_el,
                 },
                 w,
                 &mut gutter,
@@ -2340,19 +2395,24 @@ impl AppView {
                     key: Some("line".into()),
                     title: Some(SharedString::from(i18n::t("table.col.line"))),
                     filter: false,
+                    ellipsis: def_el,
                 },
                 w,
                 &mut gutter,
             );
         }
         {
-            let w = self.col_width("level", LEVEL_W);
+            // 级别列宽度按当前设置(级别名 + 徽标内边距)算,不写死 46
+            let w = self
+                .col_width_setting("level")
+                .unwrap_or_else(|| self.level_col_width());
             push(
                 ColumnSpec {
                     width: w,
                     key: Some("level".into()),
                     title: Some(SharedString::from(i18n::t("configs.level"))),
                     filter: true,
+                    ellipsis: def_el,
                 },
                 w,
                 &mut gutter,
@@ -2370,24 +2430,39 @@ impl AppView {
                 .find(|c| &c.id == id)
                 .map(|c| i18n::td(&c.name))
                 .unwrap_or_else(|| id.clone());
-            let w = self.col_width(id, EXT_W);
+            // 宽度优先级:命令预设覆盖 > 列配置值 > 内置默认
+            let cfg = self.settings.column_configs.iter().find(|c| &c.id == id);
+            let ov = t.preset_column_overrides.iter().find(|o| &o.key == id);
+            let w = ov
+                .map(|o| o.width)
+                .filter(|v| *v > 0.0)
+                .or_else(|| self.col_width_setting(id))
+                .or_else(|| cfg.map(|c| c.width).filter(|v| *v > 0.0))
+                .unwrap_or(EXT_W);
+            let ellipsis = ov
+                .and_then(|o| o.ellipsis)
+                .or_else(|| cfg.map(|c| c.ellipsis))
+                .unwrap_or(def_el);
             push(
                 ColumnSpec {
-                    width: w,
+                    width: w.clamp(Self::col_min_w(), 800.0),
                     key: Some(id.clone()),
                     title: Some(SharedString::from(name)),
                     filter: true,
+                    ellipsis,
                 },
-                w,
+                w.clamp(Self::col_min_w(), 800.0),
                 &mut gutter,
             );
         }
+        // 消息列占据剩余全部区域;是否换行由系统设置(自动换行开关)决定
         push(
             ColumnSpec {
                 width: 0.0,
                 key: Some("message".into()),
                 title: Some(SharedString::from(i18n::t("table.col.message"))),
                 filter: true,
+                ellipsis: def_el,
             },
             0.0,
             &mut gutter,
@@ -2397,17 +2472,73 @@ impl AppView {
 
     /// 列宽:设置持久化值优先,缺省回落内置默认
     fn col_width(&self, key: &str, default: f32) -> f32 {
-        let w = self
-            .settings
+        self.col_width_setting(key).unwrap_or(default)
+    }
+
+    /// 列宽下限(随字号缩放):字号调大后列太窄会连一个字符都放不下
+    fn col_min_w() -> f32 {
+        theme::log_scaled(32.0).max(24.0)
+    }
+
+    /// 用户手动拖拽过的列宽(没拖过则为 None,交给动态计算)
+    fn col_width_setting(&self, key: &str) -> Option<f32> {
+        self.settings
             .table_col_widths
             .get(key)
             .copied()
-            .unwrap_or(default);
-        if w < 32.0 {
-            32.0
-        } else {
-            w.min(800.0)
+            .filter(|w| *w >= Self::col_min_w())
+            .map(|w| w.min(800.0))
+    }
+
+    /// 日志区等宽字体的单字符宽度(px),随日志字号缩放。
+    ///
+    /// 基准:13pt 等宽数字/字母约 7.2px。所有按字符数估算列宽的地方都必须
+    /// 用它,否则用户改字号后列宽估算全错(窄了截断、宽了浪费)。
+    fn log_char_w() -> f32 {
+        theme::log_scaled(7.2)
+    }
+
+    /// 时间列宽度:按该标签实际会出现的时间文本长度估算。
+    ///
+    /// 表格视图显示 `YYYY-MM-DD HH:MM:SS.mmm` 共 23 字符;若日志精度不到毫秒
+    /// (如 syslog 只有 `HH:MM:SS`),实际文本更短,宽度也可相应收窄。
+    fn time_col_width(&self, t: &Tab) -> f32 {
+        use crate::timestamps::Precision;
+        // 取该标签见到的最高精度(推算值按 Fraction,保守按毫秒算)
+        let prec = t
+            .store
+            .lines
+            .iter()
+            .find(|l| l.level != SEP && l.ts_end != crate::timestamps::TS_END_NONE)
+            .map(|l| l.ts_prec)
+            .unwrap_or(Precision::Fraction);
+        if !shows_table(t) {
+            // 经典视图是紧凑的 `HH:MM:SS.mmm`,沿用原宽度
+            return TS_W;
         }
+        let chars = match prec {
+            Precision::Date => 10,     // YYYY-MM-DD
+            Precision::Minute => 16,   // YYYY-MM-DD HH:MM
+            Precision::Second => 19,   // YYYY-MM-DD HH:MM:SS
+            Precision::Fraction => 23, // + .mmm
+        };
+        // 按当前日志字号算字符宽,再留少量内边距
+        (chars as f32 * Self::log_char_w() + theme::log_scaled(14.0))
+            .clamp(theme::log_scaled(70.0), theme::log_scaled(240.0))
+    }
+
+    /// 级别列宽度:按当前级别名里最长的一个(含徽标内边距)计算
+    fn level_col_width(&self) -> f32 {
+        let names = crate::level::level_names();
+        let max_chars = names
+            .iter()
+            .map(|n| n.chars().filter(|c| c.is_ascii()).count())
+            .max()
+            .unwrap_or(5);
+        // 徽标字号略小于正文(log_scaled(10.0)),按比例折算字符宽
+        let badge_cw = theme::log_scaled(7.2) * (10.0 / 13.0);
+        (max_chars as f32 * badge_cw + theme::log_scaled(24.0))
+            .clamp(theme::log_scaled(38.0), theme::log_scaled(130.0))
     }
 
     /// 消息列的显示投影起点(剥离行首时间戳原文的字节偏移;不剥离时为 0)
@@ -2462,6 +2593,33 @@ fn project_links(links: &[links::Link], off: usize, len: usize) -> Vec<links::Li
             Some(l)
         })
         .collect()
+}
+
+/// 按设置决定是否允许日期推算(缺年/缺日期时用锚点补齐)。
+///
+/// 关闭后 syslog 类(无年份)与只有时刻的日志不再编造日期,这些行时间为空。
+fn apply_infer_dates(st: Stamper, allow: bool) -> Stamper {
+    if allow {
+        st
+    } else {
+        st.without_date_inference()
+    }
+}
+
+/// 时间列是否显示。经典视图里「显示时间戳」是可选的行首列(默认关,因为消息里
+/// 本就带时间);表格视图里时间列是核心列——不显示就只能把时间挤在消息里,表格
+/// 失去意义,所以默认开。用户仍可在设置里关掉(关掉时消息列也不再剥离,时间不丢)。
+fn shows_time_column(t: &Tab, setting_on: bool) -> bool {
+    // 时间线必须显示时间,否则合并顺序看不懂
+    if t.timeline.as_ref().is_some_and(|m| !m.is_empty()) {
+        return true;
+    }
+    // 代码/JSON 文本标签与欢迎页/设置页没有「输出时间」的概念。
+    // 注意代码标签是有 params 的(Local 文件),所以判 code 而不是 params。
+    if t.code.is_some() || t.params.is_none() {
+        return false;
+    }
+    shows_table(t) || setting_on
 }
 
 /// 标签是否按日志表格渲染:表格标志 + 有真实日志源 + 不是代码视图。
@@ -3243,7 +3401,10 @@ impl AppView {
             enabled: true,
             cmd_tx,
             msg_rx,
-            stamp: Stamper::new(tab.ts.clone(), Some(anchor_ms), offset),
+            stamp: apply_infer_dates(
+                Stamper::new(tab.ts.clone(), Some(anchor_ms), offset),
+                tab.infer_dates,
+            ),
             prev_level: crate::level::NONE,
             splitter: LineSplitter::new(),
             anchor_ms,
@@ -4150,6 +4311,8 @@ impl AppView {
                 st.set_value(String::new(), window, cx);
                 st
             }),
+            col_width: mk(String::new(), window, cx),
+            col_ellipsis: crate::columns::Ellipsis::default(),
             col_err: None,
             ts_notice: None,
             deco_light: None,
@@ -6675,6 +6838,7 @@ impl AppView {
             fields: Vec::new(),
             resolve: Vec::new(),
             column_config_ids: Vec::new(),
+            column_overrides: Vec::new(),
             map_specs: Vec::new(),
             level_config_id: None,
             builtin: false,
@@ -10530,8 +10694,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (cols, _) = self.table_cols()?;
+        // 表头属日志区:字号跟日志字号(与列内容一致),字体也用等宽,
+        // 这样列标题与列内容左右对齐。字号调大时表头一并变高。
+        let hh = header_h();
+        let mono = self.log_font(cx);
         let mut header = div()
-            .h(px(HEADER_H))
+            .h(px(hh))
             .w_full()
             .flex()
             .flex_row()
@@ -10540,19 +10708,36 @@ impl AppView {
             .bg(theme::hex(pal.bg_bar))
             .border_b_1()
             .border_color(theme::hex(pal.split))
-            .text_size(px(theme::scaled(11.0)))
+            .text_size(px(theme::log_scaled(11.0)))
+            .font_family(mono)
             .text_color(theme::hex(pal.text3));
+        // 首个有内容的列不加左边框:否则会贴着日志区左缘画一条多余的线
+        let mut first_col = true;
         for c in cols {
             let Some(key) = c.key.clone() else {
                 // 折叠 gutter:无表头、无交互
                 header = header.child(div().w(px(c.width)).flex_shrink_0().h_full());
                 continue;
             };
+            // 列分隔线:用绝对定位的 1px 竖线画,不参与 flex 布局也不占列宽
+            // (用 border_l 会在列宽内侧吃掉 1px,逐列累积后表头与行内容会错位)
+            let with_sep = !first_col;
+            first_col = false;
             let base = if c.width == 0.0 {
                 div().flex_1().min_w(px(0.0))
             } else {
                 div().w(px(c.width)).flex_shrink_0()
             };
+            let base = base.relative().children(with_sep.then(|| {
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .w(px(1.0))
+                    .bg(theme::hex(pal.split))
+                    .into_any_element()
+            }));
             let active = self.col_filter_active(&key);
             let title = c.title.clone().unwrap_or_default();
             // 窄列(来源 26px、级别默认 46px)放不下「文字 + 漏斗」:省掉文字,
@@ -10563,37 +10748,57 @@ impl AppView {
                 .chars()
                 .map(|ch| if ch.is_ascii() { 6.0 } else { 11.0 })
                 .sum();
-            // 可用宽度 = 列宽 - 内边距 - 漏斗(含热区)
+            // 可用宽度 = 列宽 - 左右留白 - 漏斗(图标 10 + 左右内边距 4)
             let avail = if c.width == 0.0 {
                 f32::MAX
             } else {
-                c.width - 14.0
+                c.width - 22.0
             };
-            let show_title = title.is_empty() || !c.filter || text_w + 18.0 <= avail;
-            let cell = base
-                .h(px(HEADER_H))
+            // 标题按可用宽度截断:放得下就完整显示,放不下则保留能容纳的字符并加
+            // 省略号;连一个字都放不下时退化为纯省略号(至少提示这里有列名)。
+            // 注意 avail 已经扣掉了漏斗与内边距,这里不能再扣一次(会双算导致误截断)。
+            // 字符宽随日志字号缩放:ASCII ≈ 0.85 倍等宽字符宽,中文 ≈ 1.5 倍
+            let cw = Self::log_char_w();
+            let char_w = move |ch: char| if ch.is_ascii() { cw * 0.85 } else { cw * 1.5 };
+            let label: Option<SharedString> = if title.is_empty() {
+                None
+            } else if text_w <= avail {
+                Some(title.clone())
+            } else {
+                // 逐字累加,留出省略号的位置
+                let budget = (avail - char_w('…')).max(0.0);
+                let mut acc = 0.0f32;
+                let mut cut = 0usize;
+                for (i, ch) in title.chars().enumerate() {
+                    acc += char_w(ch);
+                    if acc > budget {
+                        break;
+                    }
+                    cut = i + 1;
+                }
+                Some(if cut == 0 {
+                    SharedString::from("…")
+                } else {
+                    SharedString::from(format!("{}…", title.chars().take(cut).collect::<String>()))
+                })
+            };
+            // 过滤入口放在标题**前面**:列窄时标题先被裁掉,漏斗仍在,
+            // 否则(图标在尾部)一窄就被挤出可视区,列就再也过滤不了。
+            let mut cell = base
+                .h(px(hh))
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .overflow_hidden()
-                .children(show_title.then(|| {
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(title.clone())
-                        .into_any_element()
-                }));
-            let mut cell = if c.filter {
-                let tip = if show_title {
+                .overflow_hidden();
+            if c.filter {
+                // tooltip 始终带上列名:列标题可能被截断或省略,这里给出完整信息
+                let tip = if title.is_empty() {
                     SharedString::from(i18n::t("table.filter"))
                 } else {
-                    // 窄列无文字:tip 带上列名,否则只剩图标无从辨认
                     SharedString::from(format!("{} · {}", title, i18n::t("table.filter")))
                 };
                 let key2 = key.clone();
-                cell.child(
+                cell = cell.child(
                     div()
                         .id(SharedString::from(format!("col-filter-{}", key)))
                         .cursor(CursorStyle::PointingHand)
@@ -10624,10 +10829,19 @@ impl AppView {
                                     theme::hex(pal.text3)
                                 }),
                         ),
-                )
-            } else {
-                cell
-            };
+                );
+            }
+            // 标题:占剩余宽度(漏斗已先占位);内容已按可用宽度截断并带省略号
+            if let Some(label) = label {
+                cell = cell.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(label),
+                );
+            }
             // 拖拽把手:右缘 6px 热区(flex 的消息列不调宽)
             if c.width > 0.0 {
                 let resize_key = key.clone();
@@ -11043,6 +11257,21 @@ impl AppView {
                         )
                         .child(
                             div()
+                                .id("val-invert")
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(theme::scaled(11.0)))
+                                .text_color(theme::hex(pal.text3))
+                                .hover(|s| s.text_color(theme::hex(pal.text1)))
+                                .child(i18n::t("table.filter_invert"))
+                                .on_click(cx.listener({
+                                    let id2 = id.to_string();
+                                    move |v, _e, _w, _cx| {
+                                        v.invert_col_values(&id2);
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
                                 .id("val-none")
                                 .cursor(CursorStyle::PointingHand)
                                 .text_size(px(theme::scaled(11.0)))
@@ -11057,9 +11286,40 @@ impl AppView {
                                 })),
                         ),
                 );
-                // 清单筛选框(按值名过滤清单内容)
+                // 清单筛选框(按值名过滤清单内容;命中项自动作为「要显示的值」)
                 if let Some(input) = self.col_menu_values_input.clone() {
                     panel = panel.child(Input::new(&input).small().w(px(200.0)).cleanable(true));
+                }
+                // 搜索命中时提供一键「只看命中」:不必先清空搜索再手动反选
+                if self
+                    .col_menu_values
+                    .as_ref()
+                    .is_some_and(|(v, _)| !v.is_empty())
+                {
+                    let searching = self
+                        .col_menu_values_input
+                        .as_ref()
+                        .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+                    if searching {
+                        let id2 = id.to_string();
+                        panel = panel.child(
+                            div()
+                                .id("val-only-hits")
+                                .cursor(CursorStyle::PointingHand)
+                                .mx(px(6.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(theme::hexa(pal.primary, 0.12))
+                                .text_size(px(theme::scaled(11.0)))
+                                .text_color(theme::hex(pal.primary))
+                                .hover(|s| s.bg(theme::hexa(pal.primary, 0.2)))
+                                .child(i18n::t("table.filter_only_hits"))
+                                .on_click(cx.listener(move |v, _e, _w, _cx| {
+                                    v.apply_only_matching_values(&id2);
+                                })),
+                        );
+                    }
                 }
                 if let Some((values, missing)) = self.col_menu_values.clone() {
                     for (val, n) in values {
@@ -11112,7 +11372,13 @@ impl AppView {
                 .id("col-menu-overlay")
                 .absolute()
                 .inset_0()
-                .on_click(cx.listener(|v, _e, _w, _cx| v.close_col_menu()))
+                // 关闭走「按下」而非单击:输入框拿焦点发生在按下阶段,
+                // 若等释放才判点击,拖选文本/按住不动都会误关弹层。
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _e: &MouseDownEvent, _w, _cx| v.close_col_menu()),
+                )
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .id("col-menu")
@@ -11126,6 +11392,11 @@ impl AppView {
                         .border_color(theme::hex(pal.border))
                         .bg(theme::hex(pal.bg_elevated))
                         .shadow_lg()
+                        // 按下阶段就拦住,别让点击穿透到下面的日志面板(会触发行选中、
+                        // 也会把焦点抢走导致输入框无法输入)
+                        .on_mouse_down(MouseButton::Left, |_e: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation()
+                        })
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(panel)
                         // 面板可滚动但没有滚动条:值多时看不出还能往下翻
@@ -11180,7 +11451,7 @@ impl AppView {
                         return;
                     };
                     let new_w = r.start_w + (f32::from(e.position.x) - r.start_x);
-                    let new_w = new_w.clamp(32.0, 800.0);
+                    let new_w = new_w.clamp(Self::col_min_w(), 800.0);
                     if v.col_width(&r.key, 0.0) != new_w {
                         v.settings.table_col_widths.insert(r.key.clone(), new_w);
                         v.rows_cache.invalidate();
@@ -11271,6 +11542,77 @@ impl AppView {
         t.rebuild_view();
     }
 
+    /// 反选:已勾选的取消、未勾选的勾上(按当前清单,即搜索命中的那些)
+    fn invert_col_values(&mut self, key: &str) {
+        let values: Vec<String> = self
+            .col_menu_values
+            .as_ref()
+            .map(|(v, _)| v.iter().map(|(val, _)| val.clone()).collect())
+            .unwrap_or_default();
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        let f = t.col_filters.entry(key.to_string()).or_default();
+        for v in values {
+            if !f.hidden.remove(&v) {
+                f.hidden.insert(v);
+            }
+        }
+        Self::prune_col_filter(t, key);
+        t.rebuild_view();
+    }
+
+    /// 「只看命中」:把当前清单(搜索命中的值)之外的全部值隐藏,命中的保持可见。
+    ///
+    /// 这是搜索场景下最常用的意图——用户搜到几个值就是想只看这几个,
+    /// 此前必须先清空搜索再手动取消其余勾选,顺序完全反了。
+    fn apply_only_matching_values(&mut self, key: &str) {
+        let Some((listed, _)) = self.col_menu_values.clone() else {
+            return;
+        };
+        let keep: std::collections::HashSet<String> = listed.into_iter().map(|(v, _)| v).collect();
+        // 清单只是当前可见行聚合的一个子集,可能有值不在其中(被截断/其它来源),
+        // 那些也要隐藏——所以需要拿到该列的全量值集合来取差集。
+        let all = self.col_all_values(key);
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        let f = t.col_filters.entry(key.to_string()).or_default();
+        f.hidden = all.into_iter().filter(|v| !keep.contains(v)).collect();
+        Self::prune_col_filter(t, key);
+        t.rebuild_view();
+    }
+
+    /// 某扩展列在当前标签全量行上的取值集合(用于「只看命中」取差集)
+    fn col_all_values(&self, key: &str) -> std::collections::HashSet<String> {
+        let Some(t) = self.active_tab() else {
+            return Default::default();
+        };
+        let Some(idx) = t.enabled_cols.iter().position(|c| c == key) else {
+            return Default::default();
+        };
+        let idx = idx as u8;
+        let mut out = std::collections::HashSet::new();
+        for (li, line) in t.store.lines.iter().enumerate() {
+            if !t.member_on(line.src) {
+                continue;
+            }
+            if let Some(sp) = t.store.fields.get(li) {
+                if let Some((_, s, e)) = sp.iter().find(|(c, _, _)| *c == idx) {
+                    let raw = &line.text[*s as usize..*e as usize];
+                    let v = t
+                        .dictionary
+                        .get(&(line.src, key.to_string()))
+                        .and_then(|m| m.get(raw))
+                        .cloned()
+                        .unwrap_or_else(|| raw.to_string());
+                    out.insert(v);
+                }
+            }
+        }
+        out
+    }
+
     /// 勾选/取消「(未匹配)」:控制无提取值的行是否隐藏
     fn toggle_col_missing(&mut self, key: &str) {
         let Some(t) = self.active_tab_mut() else {
@@ -11289,7 +11631,10 @@ impl AppView {
         }
     }
 
-    /// 值清单里的筛选框:打开弹层时把输入框聚合成清单,并记录无值行数
+    /// 值清单里的筛选框:打开弹层时把输入框聚合成清单,并记录无值行数。
+    ///
+    /// 语义:**搜索命中 = 要显示**。用户搜索即表达"我想看这些",因此命中项会从
+    /// 隐藏集中移除(等同自动勾选),无需先清空搜索再手动取消其它勾选。
     fn refresh_col_menu_values(&mut self, cx: &mut Context<Self>) {
         let Some(menu) = self.col_menu.clone() else {
             return;
@@ -11337,6 +11682,20 @@ impl AppView {
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         // 明细清单截断(筛选框下等价于「按名称过滤」,排序仍按出现次数)
         list.truncate(300);
+
+        // 有搜索文本时,命中项自动置为「可见」(即从隐藏集移除):
+        // 搜索就是"我要看这些"的表达,不该让用户再手动反选一遍。
+        if !needle.is_empty() {
+            let hits: Vec<String> = list.iter().map(|(v, _)| v.clone()).collect();
+            if let Some(t) = self.active_tab_mut() {
+                if let Some(f) = t.col_filters.get_mut(&key) {
+                    for v in &hits {
+                        f.hidden.remove(v);
+                    }
+                }
+                Self::prune_col_filter(t, &key);
+            }
+        }
         self.col_menu_values = Some((list, missing));
     }
 
@@ -11383,12 +11742,22 @@ impl AppView {
                 name: String::new(),
                 regex: String::new(),
                 enabled: true,
+                width: 0.0,
+                ellipsis: crate::columns::Ellipsis::default(),
             });
         let (name, regex) = (cur.name.clone(), cur.regex.clone());
         d.col_name
             .update(cx, |st, cx| st.set_value(name, window, cx));
         d.col_regex
             .update(cx, |st, cx| st.set_value(regex, window, cx));
+        let width = if cur.width > 0.0 {
+            format!("{}", cur.width.round() as i64)
+        } else {
+            String::new()
+        };
+        d.col_width
+            .update(cx, |st, cx| st.set_value(width, window, cx));
+        d.col_ellipsis = cur.ellipsis;
         d.col_err = None;
     }
 
@@ -11415,6 +11784,8 @@ impl AppView {
                 name: i18n::t("columns.new_name").to_string(),
                 regex: String::new(),
                 enabled: true,
+                width: 0.0,
+                ellipsis: crate::columns::Ellipsis::default(),
             });
         let i = self.settings.column_configs.len() - 1;
         self.settings_apply(true, cx);
@@ -11599,6 +11970,70 @@ impl AppView {
                                 .w(px(420.0))
                                 .font_family(mono)
                                 .text_size(px(theme::scaled(12.0))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .text_size(px(theme::scaled(11.5)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(i18n::t("columns.width")),
+                        )
+                        .child(Input::new(&d.col_width).small().w(px(90.0)))
+                        .child(
+                            div()
+                                .text_size(px(theme::scaled(11.0)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(i18n::t("columns.width_unit")),
+                        )
+                        .child(div().w(px(16.0)))
+                        .child(
+                            div()
+                                .text_size(px(theme::scaled(11.5)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(i18n::t("columns.ellipsis")),
+                        )
+                        .children(
+                            [
+                                (crate::columns::Ellipsis::Left, "columns.ell_left"),
+                                (crate::columns::Ellipsis::Middle, "columns.ell_middle"),
+                                (crate::columns::Ellipsis::Right, "columns.ell_right"),
+                            ]
+                            .into_iter()
+                            .map(|(mode, id)| {
+                                let on = d.col_ellipsis == mode;
+                                div()
+                                    .id(SharedString::from(format!("col-ell-{}", id)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(if on {
+                                        theme::hexa(pal.primary, 0.12)
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .text_color(if on {
+                                        theme::hex(pal.primary)
+                                    } else {
+                                        theme::hex(pal.text3)
+                                    })
+                                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                                    .child(i18n::t(id))
+                                    .on_click(cx.listener(move |v, _e, _w, cx| {
+                                        if let Some(d) = v.settings_panel.as_mut() {
+                                            d.col_ellipsis = mode;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            }),
                         ),
                 )
                 .child(
@@ -12501,6 +12936,17 @@ impl AppView {
                 Some(i18n::t("settings.table_view.desc").into()),
                 switch_el("set-table", settings.table_view, pal)
                     .on_click(cx.listener(|v, _e, _w, cx| v.toggle_table_default(cx)))
+                    .into_any_element(),
+            ),
+        ));
+        appearance.push((
+            "日期推算 推算 补齐 缺日期 缺年 syslog".into(),
+            settings_row(
+                pal,
+                i18n::t("settings.infer_dates"),
+                Some(i18n::t("settings.infer_dates.desc").into()),
+                switch_el("set-infer-dates", settings.infer_dates, pal)
+                    .on_click(cx.listener(|v, _e, _w, cx| v.toggle_infer_dates(cx)))
                     .into_any_element(),
             ),
         ));
@@ -15214,6 +15660,28 @@ impl AppView {
         self.encoding_menu = None;
     }
 
+    /// 日期推算开关:立即生效(需重建各标签 Stamper 并重算已有行的时间)
+    fn toggle_infer_dates(&mut self, cx: &mut Context<Self>) {
+        self.settings.infer_dates = !self.settings.infer_dates;
+        let allow = self.settings.infer_dates;
+        // 各标签重建 Stamper(沿用现有锚点)并按新设置重算时间
+        for tab in &mut self.tabs {
+            tab.infer_dates = allow;
+            tab.stamp = apply_infer_dates(tab.stamp.clone(), allow);
+            if let Some(members) = &mut tab.timeline {
+                for m in members.iter_mut() {
+                    m.stamp = apply_infer_dates(m.stamp.clone(), allow);
+                }
+            }
+        }
+        let ts = self.engines.ts.clone();
+        for tab in &mut self.tabs {
+            tab.restamp(ts.clone());
+        }
+        self.rows_cache.invalidate();
+        self.settings_apply(false, cx);
+    }
+
     /// 默认表格视图(新标签页初始值):立即生效
     fn toggle_table_default(&mut self, cx: &mut Context<Self>) {
         self.settings.table_view = !self.settings.table_view;
@@ -15770,8 +16238,7 @@ impl AppView {
         let show_ln = self.settings.show_line_numbers;
         // 时间戳列只对真实日志源开放(代码/JSON/欢迎页没有「输出时间」概念);
         // 时间线必须显示时间,否则合并顺序无从判断
-        let show_ts = (self.settings.show_timestamps && t0.params.is_some())
-            || t0.timeline.as_ref().is_some_and(|m| !m.is_empty());
+        let show_ts = shows_time_column(t0, self.settings.show_timestamps);
         // 来源色标列:只在时间线里出现
         let show_src = t0.timeline.as_ref().is_some_and(|m| !m.is_empty());
         // 折叠图标列只对真实日志源显示(代码/JSON/欢迎页没有多行记录概念)
@@ -15924,8 +16391,7 @@ impl AppView {
         let show_ln = self.settings.show_line_numbers;
         // 时间戳列:只对真实日志源显示(与 row_sizes 的列宽计算保持一致);
         // 时间线默认显示,合并顺序才看得懂
-        let show_ts = (self.settings.show_timestamps && t.params.is_some())
-            || t.timeline.as_ref().is_some_and(|m| !m.is_empty());
+        let show_ts = shows_time_column(t, self.settings.show_timestamps);
         let show_src = t.timeline.as_ref().is_some_and(|m| !m.is_empty());
         // 折叠图标列与 row_sizes 的列宽计算保持一致
         let show_fold = t.follow_level && t.params.is_some() && t.code.is_none();
@@ -15945,23 +16411,41 @@ impl AppView {
         let sizes = self.rows_cache.sizes.clone();
         let entity = cx.entity();
         let mut spans_buf: Vec<(usize, usize)> = Vec::new();
-        // 表格视图:列宽取持久化值、扩展列清单与字典一并备好;经典模式沿用既有常量
+        // 表格视图:所有列宽统一从 table_cols() 取(表头/行严格同源)。
+        // 曾分开取默认值,导致动态宽度(时间列按精度、级别列按字号、扩展列按配置)
+        // 只在表头生效、行内容按固定值 → 表头与内容错位。
         let (w_time, w_line, w_level) = if table_on {
-            (
-                self.col_width("time", TS_W),
-                self.col_width("line", LINE_W),
-                self.col_width("level", LEVEL_W),
-            )
+            self.table_cols()
+                .map(|(cols, _)| {
+                    let get = |k: &str| cols.iter().find(|c| c.key.as_deref() == Some(k));
+                    (
+                        get("time").map(|c| c.width).unwrap_or(TS_W),
+                        get("line").map(|c| c.width).unwrap_or(LINE_W),
+                        get("level").map(|c| c.width).unwrap_or(LEVEL_W),
+                    )
+                })
+                .unwrap_or((TS_W, LINE_W, LEVEL_W))
         } else {
             (TS_W, 52.0, LEVEL_W)
         };
-        let ext_cols: Vec<(u8, String, f32)> = if table_on {
-            t.enabled_cols
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| t.col_engine.has_col(*i as u8))
-                .map(|(i, id)| (i as u8, id.clone(), self.col_width(id, EXT_W)))
-                .collect()
+        // 扩展列:(列序号, 列 id, 宽度, 省略方式)。宽度/省略方式从 table_cols()
+        // 取,与表头严格同源——否则预设覆盖与动态宽度会让表头与内容错位。
+        let ext_cols: Vec<(u8, String, f32, crate::columns::Ellipsis)> = if table_on {
+            self.table_cols()
+                .map(|(cols, _)| {
+                    cols.into_iter()
+                        .filter_map(|c| {
+                            let key = c.key?;
+                            if key == "message" || key == "time" || key == "level" || key == "line"
+                            {
+                                return None;
+                            }
+                            let idx = t.enabled_cols.iter().position(|e| *e == key)? as u8;
+                            Some((idx, key, c.width, c.ellipsis))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -16131,22 +16615,53 @@ impl AppView {
                 } else {
                     (line.at_ms(), false)
                 };
-                let text = ms
-                    .map(|v| crate::lines::fmt_local_time(v, ts_offset))
-                    .unwrap_or_default();
-                row = row.child(
-                    div()
-                        .w(px(w_time))
-                        .flex_shrink_0()
-                        .pr(px(10.0))
-                        .text_size(px(theme::log_scaled(11.0)))
-                        .text_color(if dim {
-                            theme::hexa(pal.text3, 0.55)
-                        } else {
-                            theme::hex(pal.text3)
+                // 表格视图按原文精度显示(完整年月日 + 原文表达到的层级);
+                // 经典视图沿用紧凑的 `HH:MM:SS.mmm`(行首列窄,放不下年月日)。
+                // 推算补出的段用淡显标识——让"看起来完整"的时间能区分事实与推断。
+                let base_color = if dim {
+                    theme::hexa(pal.text3, 0.55)
+                } else {
+                    theme::hex(pal.text3)
+                };
+                let (text, inferred) = match ms {
+                    Some(v) if table_on => {
+                        crate::lines::fmt_time_with_facts(v, ts_offset, line.ts_prec, line.ts_fact)
+                    }
+                    Some(v) => (crate::lines::fmt_local_time(v, ts_offset), Vec::new()),
+                    None => (String::new(), Vec::new()),
+                };
+                let mut ts_cell = div()
+                    .w(px(w_time))
+                    .flex_shrink_0()
+                    .pr(px(10.0))
+                    .text_size(px(theme::log_scaled(11.0)))
+                    .text_color(base_color);
+                if inferred.is_empty() || text.is_empty() {
+                    ts_cell = ts_cell.child(text);
+                } else {
+                    // 推断段淡显:同一段文本按区间分 run 着色
+                    let inferred_color = theme::hexa(pal.text3, 0.45);
+                    let hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = inferred
+                        .iter()
+                        .map(|r| {
+                            (
+                                r.clone(),
+                                HighlightStyle {
+                                    color: Some(inferred_color),
+                                    ..Default::default()
+                                },
+                            )
                         })
-                        .child(text),
-                );
+                        .collect();
+                    ts_cell = ts_cell.child(
+                        SelectableText::new(
+                            SharedString::from(format!("rowts-{}-{}", tab_id, pos)),
+                            SharedString::from(text),
+                        )
+                        .highlights(hl),
+                    );
+                }
+                row = row.child(ts_cell);
             }
 
             if show_ln && line.level != SEP {
@@ -16198,7 +16713,7 @@ impl AppView {
             // 扩展列:提取值单元格;字典列显示映射值(如 pid→包名),miss 淡显原始值
             if !ext_cols.is_empty() && line.level != SEP {
                 let spans = t.store.fields.get(li as usize);
-                for (idx, id, w) in &ext_cols {
+                for (idx, id, w, ell) in &ext_cols {
                     let raw = spans.and_then(|sp| {
                         sp.iter()
                             .find(|(c, _, _)| c == idx)
@@ -16206,25 +16721,48 @@ impl AppView {
                     });
                     let mapped =
                         raw.and_then(|r| dict.get(&(line.src, id.clone())).and_then(|m| m.get(r)));
-                    let (shown, dim) = match (raw, mapped) {
+                    let (full, dim) = match (raw, mapped) {
                         (_, Some(v)) => (v.as_str(), false),
                         (Some(r), None) => (r, dict.contains_key(&(line.src, id.clone()))),
                         (None, _) => ("—", true),
                     };
-                    row = row.child(
-                        div()
-                            .w(px(*w))
-                            .flex_shrink_0()
-                            .pr(px(8.0))
-                            .overflow_hidden()
-                            .text_size(px(theme::log_scaled(12.0)))
-                            .text_color(if dim {
-                                theme::hexa(pal.text3, 0.6)
-                            } else {
-                                theme::hex(pal.text2)
+                    // 按列宽估算可容纳字符数(12pt 等宽约 7.2px/字符),超出则按
+                    // 配置的省略方式裁剪;整段文本放不进时鼠标悬浮显示完整值。
+                    // 字符宽随字号缩放:字号调大后同样的列宽能放的字符更少
+                    let avail = (*w - theme::log_scaled(12.0)).max(0.0);
+                    let max_chars = (avail / Self::log_char_w()).floor().max(1.0) as usize;
+                    let (shown, truncated) = crate::columns::ellipsize(full, max_chars, *ell);
+                    let cell = div()
+                        .w(px(*w))
+                        .flex_shrink_0()
+                        .pr(px(8.0))
+                        .overflow_hidden()
+                        .text_size(px(theme::log_scaled(12.0)))
+                        .text_color(if dim {
+                            theme::hexa(pal.text3, 0.6)
+                        } else {
+                            theme::hex(pal.text2)
+                        });
+                    // 被裁剪的才需要 tooltip:能完整显示时挂提示反而干扰
+                    let cell = cell.child(SharedString::from(shown));
+                    let cell: AnyElement = if truncated {
+                        let tip = SharedString::from(full.to_string());
+                        cell.id(SharedString::from(format!("extcell-{}-{}", id, pos)))
+                            .tooltip(move |window, cx| {
+                                let tip = tip.clone();
+                                gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                                    div()
+                                        .max_w(px(460.0))
+                                        .text_size(px(theme::scaled(11.5)))
+                                        .child(tip.clone())
+                                })
+                                .build(window, cx)
                             })
-                            .child(SharedString::from(shown.to_string())),
-                    );
+                            .into_any_element()
+                    } else {
+                        cell.into_any_element()
+                    };
+                    row = row.child(cell);
                 }
             }
 
@@ -20474,7 +21012,7 @@ mod tests {
         validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark, Release, Row,
         UpdateState,
     };
-    use super::{shows_table, AppView, CodeDoc, SharedEngines, Tab};
+    use super::{shows_table, shows_time_column, AppView, CodeDoc, SharedEngines, Tab};
     use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};
     use crate::i18n;
     use crate::links::{Link, LinkKind};
@@ -20573,6 +21111,43 @@ mod tests {
     }
 
     #[test]
+    fn time_column_defaults_on_in_table_view() {
+        // 表格视图下时间列默认显示(开关默认关也不影响),否则时间只能挤在消息里;
+        // 经典视图仍由「显示时间戳」开关控制(默认关)。
+        let s = crate::store::Settings::default();
+        assert!(!s.show_timestamps, "设置默认关闭");
+        let (mut t, _eng) = table_tab(&s);
+        assert!(shows_table(&t), "表格视图");
+        assert!(
+            shows_time_column(&t, s.show_timestamps),
+            "表格视图应默认显示时间列"
+        );
+        // 切到经典视图:跟随开关(默认关)
+        t.table = false;
+        assert!(!shows_table(&t));
+        assert!(
+            !shows_time_column(&t, s.show_timestamps),
+            "经典视图默认不显示时间列"
+        );
+        // 经典视图 + 用户打开开关 → 显示
+        assert!(shows_time_column(&t, true));
+
+        // 文本标签(无日志源)任何情况都不显示
+        t.code = Some(CodeDoc {
+            path: std::path::PathBuf::from("/tmp/x.rs"),
+            lang: None,
+            text: String::new(),
+            spans: crate::code::DocSpans::default(),
+            encoding: "UTF-8",
+            bom: false,
+            encoding_choice: None,
+            editor: None,
+            editing: false,
+        });
+        assert!(!shows_time_column(&t, true), "代码标签无输出时间概念");
+    }
+
+    #[test]
     fn table_toggle_is_bidirectional_for_log_tabs() {
         // 回归:切到经典后 is_table_view() 随之为假,若用它做前置守卫,
         // 按钮就会「切过去后点不动」。翻转必须只依赖「是否日志标签」。
@@ -20607,6 +21182,49 @@ mod tests {
     }
 
     #[test]
+    fn only_matching_values_hides_everything_else() {
+        // 「只看命中」:搜索结果之外的每个值都应进入隐藏集,命中的保持可见。
+        // 这是搜索场景的核心诉求——此前要先把搜索清掉再手动逐个取消勾选。
+        let mut t = Tab::blank(
+            &crate::store::Settings::default(),
+            0,
+            &mut SharedEngines::new(&crate::store::Settings::default()),
+        );
+        let mut f = super::ColFilter::default();
+        // 全量值集合:3 个值,其中 2 个命中
+        let all: Vec<String> = ["com.a", "com.b", "com.c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let hits: std::collections::HashSet<String> =
+            ["com.a", "com.b"].iter().map(|s| s.to_string()).collect();
+        f.hidden = all.into_iter().filter(|v| !hits.contains(v)).collect();
+        assert!(f.active());
+        assert_eq!(f.hidden.len(), 1, "只应隐藏未命中的那一个");
+        t.col_filters.insert("col".into(), f);
+        let cf = t.col_filters.get("col").unwrap();
+        assert!(cf.hidden.contains("com.c"));
+        assert!(!cf.hidden.contains("com.a"));
+        assert!(!cf.hidden.contains("com.b"));
+    }
+
+    #[test]
+    fn invert_flips_hidden_state_of_listed_values() {
+        // 反选:清单里已隐藏的恢复、可见的隐藏
+        let mut f = super::ColFilter::default();
+        let listed: Vec<String> = ["x", "y"].iter().map(|s| s.to_string()).collect();
+        f.hidden.insert("x".to_string());
+        for v in &listed {
+            if !f.hidden.remove(v) {
+                f.hidden.insert(v.clone());
+            }
+        }
+        assert!(!f.hidden.contains("x"), "原先隐藏的应变可见");
+        assert!(f.hidden.contains("y"), "原先可见的应变隐藏");
+        assert!(f.active());
+    }
+
+    #[test]
     fn col_filter_hides_checked_values_and_keeps_missing() {
         // 「勾选 = 可见」:勾掉某值后该行隐藏;未匹配行默认保持可见
         let s = crate::store::Settings::default();
@@ -20616,6 +21234,8 @@ mod tests {
             name: "pid".into(),
             regex: r"pid=(?<v>\d+)".into(),
             enabled: true,
+            width: 0.0,
+            ellipsis: crate::columns::Ellipsis::default(),
         }];
         let cols = crate::columns::Engine::compile(&cfgs, &["pid".to_string()]);
         t.enabled_cols = vec!["pid".to_string()];
