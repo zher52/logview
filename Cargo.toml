@@ -46,7 +46,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # 与 gpui-component 内置 syntect 后端同版本同 feature,共享同一份编译产物;
 # 文法包用 two-face(default + 扩展集),覆盖 SQL/Batch/PowerShell/TOML 等。
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
-two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 # 字符编码:Mozilla 的编码实现(Firefox 同款)与配套探测器,worker 流式解码为 UTF-8
 encoding_rs = "0.8"
 chardetng = "0.1"
@@ -62,7 +62,7 @@ ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 ssh2 = { version = "0.9", features = ["openssl-on-win32", "vendored-openssl"] }
 # 主窗口左/右/下边框的缩放命中补丁（见 src/win_resize.rs）：子类化窗口过程需要
 # Win32 API 与原生 HWND；版本与 gpui-pre 使用的保持一致，避免重复编译。
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
