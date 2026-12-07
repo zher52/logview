@@ -299,7 +299,7 @@ impl Default for Settings {
             command_path_dirs: Vec::new(),
             shortcuts: Default::default(),
             table_col_widths: Default::default(),
-            column_configs: Vec::new(),
+            column_configs: crate::columns::builtin_configs(),
             cred_notice: None,
         }
     }
@@ -340,18 +340,47 @@ pub fn load() -> Settings {
             s.ts_configs.push(b);
         }
     }
+    // 扩展列配置同样按 id 补齐(内置列随升级新增)
+    for b in crate::columns::builtin_configs() {
+        if !s.column_configs.iter().any(|c| c.id == b.id) {
+            s.column_configs.push(b);
+        }
+    }
     // 命令预设同样按 id 补齐:用户自定义的保留,内置的新增项追加
     for p in builtin_presets() {
         if !s.command_presets.iter().any(|c| c.id == p.id) {
             s.command_presets.push(p);
         }
     }
+    backfill_builtin_preset_fields(&mut s);
     migrate_secrets(&mut s);
     migrate_highlight(&mut s);
     if migrate_schema(&mut s) {
         save(&s);
     }
     s
+}
+
+/// 内置预设升级后新增的字段(扩展列引用 / 字典映射)补进老配置。
+///
+/// 按 id 合并只能处理「新增预设」,已存在的预设不会更新,新能力对老用户永远
+/// 用不上。仅在用户尚未自定义过(字段为空)时补默认值,不覆盖用户改动。
+fn backfill_builtin_preset_fields(s: &mut Settings) {
+    let defaults = builtin_presets();
+    for p in s.command_presets.iter_mut().filter(|p| p.builtin) {
+        let Some(def) = defaults.iter().find(|d| d.id == p.id) else {
+            continue;
+        };
+        if p.column_config_ids.is_empty() && !def.column_config_ids.is_empty() {
+            p.column_config_ids = def.column_config_ids.clone();
+        }
+        if p.map_specs.is_empty() && !def.map_specs.is_empty() {
+            p.map_specs = def.map_specs.clone();
+        }
+        if p.level_config_id.is_none() {
+            p.level_config_id = def.level_config_id.clone();
+        }
+    }
 }
 
 /// 一次性迁移旧设置文件:
@@ -511,6 +540,66 @@ mod tests {
         let s: Settings = serde_json::from_value(v).unwrap();
         assert_eq!(s.recents_limit, 50);
         assert!(s.recents_purge_creds);
+    }
+
+    #[test]
+    fn builtin_preset_new_fields_are_backfilled_on_load() {
+        // 老配置里的内置预设(升级前写入)字段为空:载入后应补上扩展列与字典映射,
+        // 否则 0.8.0 的包名列能力对老用户永远不生效。
+        let mut s = Settings::default();
+        // 模拟旧版:内置 logcat 预设存在但没有新字段
+        for p in s.command_presets.iter_mut().filter(|p| p.builtin) {
+            p.column_config_ids.clear();
+            p.map_specs.clear();
+        }
+        // 用户自定义过某项(不该被覆盖)
+        if let Some(p) = s
+            .command_presets
+            .iter_mut()
+            .find(|p| p.id == "adb-logcat-all")
+        {
+            p.map_specs = vec![crate::command::MapSpec {
+                key: "user-own".into(),
+                argv: vec!["echo".into()],
+            }];
+        }
+
+        backfill_builtin_preset_fields(&mut s);
+
+        let all = s
+            .command_presets
+            .iter()
+            .find(|p| p.id == "adb-logcat-all")
+            .unwrap();
+        assert_eq!(
+            all.column_config_ids,
+            vec![
+                "builtin-logcat-pid".to_string(),
+                "builtin-logcat-pkg".to_string(),
+                "builtin-logcat-tag".to_string()
+            ],
+            "空字段应补上内置列引用"
+        );
+        assert_eq!(all.map_specs.len(), 1, "用户已自定义的不覆盖");
+        assert_eq!(all.map_specs[0].key, "user-own");
+    }
+
+    #[test]
+    fn builtin_column_configs_are_migrated_in() {
+        // 旧配置没有 column_configs:载入时补内置列(否则预设引用的列找不到定义)
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("column_configs");
+        let mut s: Settings = serde_json::from_value(v).unwrap();
+        assert!(s.column_configs.is_empty(), "移除后从空开始");
+        for b in crate::columns::builtin_configs() {
+            if !s.column_configs.iter().any(|c| c.id == b.id) {
+                s.column_configs.push(b);
+            }
+        }
+        assert!(s
+            .column_configs
+            .iter()
+            .any(|c| c.id == "builtin-logcat-pkg"));
     }
 
     #[test]

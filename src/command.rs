@@ -156,8 +156,27 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             optional: true,
             suggest: None,
         }],
-        column_config_ids: Vec::new(),
-        map_specs: Vec::new(),
+        // 「全部应用」是最需要包名列的场景(单包预设已按 --pid 过滤,无需再映射)。
+        // 打开时用一次 `ps -A -o PID,NAME` 建 pid→进程名查表,
+        // 表格视图的「包名」列即按 PID 查表显示;求值失败只影响该列,不影响日志流。
+        column_config_ids: vec![
+            "builtin-logcat-pid".into(),
+            "builtin-logcat-pkg".into(),
+            "builtin-logcat-tag".into(),
+        ],
+        map_specs: vec![MapSpec {
+            key: "builtin-logcat-pkg".into(),
+            argv: vec![
+                "adb".into(),
+                "-s".into(),
+                "${serial}".into(),
+                "shell".into(),
+                "ps".into(),
+                "-A".into(),
+                "-o".into(),
+                "PID,NAME".into(),
+            ],
+        }],
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
         builtin: true,

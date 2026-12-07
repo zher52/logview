@@ -2410,9 +2410,12 @@ impl AppView {
         }
     }
 
-    /// 消息列的显示投影起点(表格视图剥离行首时间戳原文;经典视图恒为 0)
-    fn message_offset(table: bool, line: &crate::lines::Line) -> usize {
-        if table && line.ts_end != crate::timestamps::TS_END_NONE {
+    /// 消息列的显示投影起点(剥离行首时间戳原文的字节偏移;不剥离时为 0)
+    ///
+    /// **必须同时满足「表格视图」与「时间列正在显示」**:只剥离不显示会让
+    /// 时间戳从界面上彻底消失(消息列裁掉、时间列又不存在),等于丢数据。
+    fn message_offset(table: bool, show_ts: bool, line: &crate::lines::Line) -> usize {
+        if table && show_ts && line.ts_end != crate::timestamps::TS_END_NONE {
             line.ts_end as usize
         } else {
             0
@@ -15817,7 +15820,7 @@ impl AppView {
                     let i = tab.heights.len();
                     // 表格视图按剥离时间戳后的显示文本测量
                     let line = &tab.store.lines[i];
-                    let off = AppView::message_offset(table_on, line);
+                    let off = AppView::message_offset(table_on, show_ts, line);
                     let text = &line.text[off..];
                     let h = measure_row_height(window, text, &font, font_size, row_h, wrap_w);
                     tab.heights.push(h);
@@ -15846,7 +15849,7 @@ impl AppView {
                 };
                 let height = if wrap {
                     let line = &tab.store.lines[li];
-                    let off = AppView::message_offset(table_on, line);
+                    let off = AppView::message_offset(table_on, show_ts, line);
                     tab.heights.get(li).copied().unwrap_or_else(|| {
                         estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
                     })
@@ -15881,7 +15884,7 @@ impl AppView {
                     None => continue,
                 };
                 let line = &tab.store.lines[li];
-                let off = AppView::message_offset(table_on, line);
+                let off = AppView::message_offset(table_on, show_ts, line);
                 let height = tab.heights.get(li).copied().unwrap_or_else(|| {
                     estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
                 });
@@ -16259,7 +16262,7 @@ impl AppView {
                         hl_bg,
                         hl_fg,
                     );
-                    let off = AppView::message_offset(table_on, line);
+                    let off = AppView::message_offset(table_on, show_ts, line);
                     project_ranges(merged, off, line.text.len() - off)
                 }
             };
@@ -16289,7 +16292,7 @@ impl AppView {
             let text_bounds = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
             // 收起态在保留前缀末行追加省略号;仅影响展示,链接/检索区间仍按原文计算。
             // 表格视图剥离行首时间戳原文(时间列已展示归一化时间,消息列不再重复)
-            let msg_off = AppView::message_offset(table_on, line);
+            let msg_off = AppView::message_offset(table_on, show_ts, line);
             let text = if fold_mark.is_some_and(|m| !m.expanded) {
                 SharedString::from(format!("{} …", &line.text[msg_off..]))
             } else {
@@ -20659,8 +20662,10 @@ mod tests {
     }
 
     #[test]
-    fn message_offset_only_applies_to_table_view() {
-        // 经典视图不剥离时间戳;表格视图按 ts_end 剥离
+    fn message_offset_requires_table_and_visible_time_column() {
+        // 三个条件缺一不可:表格视图 + 时间列在显示 + 该行确有行内时间戳。
+        // 尤其「时间列未显示时不剥离」是数据完整性的保证——否则消息列裁掉时间戳、
+        // 时间列又不存在,用户就彻底看不到时间了。
         use crate::timestamps::TS_END_NONE;
         let mut prev_level = crate::level::NONE;
         let mut line = crate::lines::annotate(
@@ -20674,10 +20679,15 @@ mod tests {
         )
         .0;
         line.ts_end = 20;
-        assert_eq!(AppView::message_offset(true, &line), 20);
-        assert_eq!(AppView::message_offset(false, &line), 0);
+        // 表格 + 时间列可见 → 剥离
+        assert_eq!(AppView::message_offset(true, true, &line), 20);
+        // 经典视图 → 不剥离
+        assert_eq!(AppView::message_offset(false, true, &line), 0);
+        // 表格但时间列未开(关闭「显示时间戳」的非时间线标签)→ 不剥离,避免丢时间
+        assert_eq!(AppView::message_offset(true, false, &line), 0);
+        // 该行本身没有可剥离时间戳 → 0
         line.ts_end = TS_END_NONE;
-        assert_eq!(AppView::message_offset(true, &line), 0);
+        assert_eq!(AppView::message_offset(true, true, &line), 0);
     }
 
     #[test]

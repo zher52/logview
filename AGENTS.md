@@ -67,7 +67,7 @@ src/
 ├── ssh_config.rs  解析系统 ssh 配置,导入已保存主机(跳过通配与 Match)
 ├── session.rs     SSH 会话层:连接复用、空闲关闭、按需重连与主机密钥校验
 ├── i18n.rs       语义 ID 取词：t/tf/td/tn；译文在 locales/*.toml，由 build.rs 编译期生成查表
-├── columns.rs     扩展列：ColumnConfig 持久化模型与提取引擎（命名分组/首捕获）
+├── columns.rs     扩展列：ColumnConfig 持久化模型、内置列定义（logcat PID/TID/Tag/包名）与提取引擎
 ├── code_input.rs  正则输入框的词法着色
 ├── code.rs        代码/配置语法高亮(syntect 引擎,16 种语言;PS1 正则兜底)、Markdown 渲染辅助、大小限制常量
 └── encoding.rs    字符编码清单与流式解码(encoding_rs + chardetng;BOM/UTF-8 直通/自动猜测)
@@ -97,12 +97,14 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 表格视图（`Tab.table`，默认取设置 `table_view`）：`table_cols()` 是列清单唯一来源（表头/行渲染/`row_sizes` gutter 共用），列宽持久化在 `table_col_widths`；表格模式下消息列按 `Line.ts_end` 剥离行首时间戳原文，ANSI/检索/链接区间经 `project_ranges`/`project_links` 平移进显示坐标系，复制整行仍给原文（选区字节与原文一致，无需映射）；代码/JSON 标签强制经典视图。
 - 列过滤全部收口在 `Tab::passes`（单一可见性谓词）：级别= `Tab.hidden`、时间= `time_from/to`、来源= `member_on`、消息= `Tab.msg_filter`、扩展列= `Tab.col_filters`（值清单在弹层打开时对可见行聚合）；状态均为每标签内存态，不落盘。
 - 扩展列：`annotate` 在逐行标注时用 `columns::Engine` 提取，结果存 `LineStore.field_spans`（与 `lines` 平行的 span 表，drain/retain_src/clear 全操作同步）；配置变更走 `reconcile_cols` → `relevel` 分帧重提取（`relevel_range` 同帧重算级别+提取）；字典列渲染时查 `Tab.dictionary`（键 `(行来源, 列 id)`，worker 经 `Msg::Map` 上报）。
+- 消息列剥离时间戳需**同时**满足「表格视图 + 时间列在显示 + 该行有行内时间戳」（`AppView::message_offset`）：只剥离不显示会让时间从界面彻底消失。改这里的判定务必连带更新该函数与 `message_offset_requires_table_and_visible_time_column`。
+- 内置扩展列（`columns::builtin_configs`，`columns.rs`）随设置载入按 id 补齐，默认 `enabled: false`，由命令预设的 `column_config_ids` 选中后才随标签启用；内置预设升级新增的字段由 `store::backfill_builtin_preset_fields` 补进老配置（仅在用户没自定义过、即字段为空时填），否则新能力对老用户不生效。
 
 ### 3. 命令源（0.3.0）
 
 - 设置页「命令预设」是图形化编辑器:名称、argv、执行方式、字段(`PresetField`)、取值命令(`ResolveSpec`)、`level_config_id` 都可维护;保存时校验字段 key 唯一。`command.rs` 是**纯数据 + 展开**：`CommandPreset { id, name, local, ssh, argv, fields, resolve, level_config_id, builtin }`；`plan()` 校验必填字段、展开 `${key}`，`resolve` 用于打开前取值（输出第一个词，如 adb PID），每次打开/重连都重新求值。
 - 持久化只存 `preset id + values + restart + raw`（`SourceParams::Command`），不存当次 PID。
-- `MapSpec { key, argv }` 是字典映射命令：预设声明目标扩展列 id 与本机/SSH 短命令，`source::open_command` 在主命令就绪后逐条执行（capture_local/capture_ssh，失败跳过该条），结果经 `Msg::Map` 上报、UI 合并进 `Tab.dictionary`；argv 来自用户预设、不经 shell，凭据约束与命令源一致。
+- `MapSpec { key, argv }` 是字典映射命令：预设声明目标扩展列 id 与本机/SSH 短命令，`source::open_command` 在主命令就绪后逐条执行（capture_local/capture_ssh，失败跳过该条），结果经 `Msg::Map` 上报、UI 合并进 `Tab.dictionary`；argv 来自用户预设、不经 shell，凭据约束与命令源一致。内置 `logcat 全部` 预设已配 `ps -A -o PID,NAME` 的 pid→进程名映射（包名列）；映射输出按「每行前两个 token」解析（`parse_map_output`），故 `ps` 必须用 `-o PID,NAME` 之类的两列格式。
 - `source::open_command`：本地先经 `program::resolve` 按「设置 `command_path_dirs` → 进程 PATH → 登录 shell PATH」解析为绝对路径，再 `Command::new(argv[0]).args(…)`（**不经过 shell**）；登录 shell 仅在前两层未命中时采样一次（`$SHELL -lic env`，2 秒超时，进程内缓存，失败按空处理）。SSH 走登录 shell，非 `raw` 时逐项单引号转义，`raw` 允许管道/重定向。新增本机执行入口必须复用该解析，不要直接 `Command::new(裸名)`。
 - 本地 stdout/stderr 由独立读线程汇入同一 channel；Windows 使用 `CREATE_NO_WINDOW` 避免黑框。
 - 命令源有本机 spool（`dirs::cache_dir()/logview/spool/`，单文件上限 128MB，0600）：`SeekStart` 从缓存开头回放，`SeekEnd` 取缓存尾部，`Clear` 截断缓存；暂停期间继续落盘、恢复后补发。缓存关闭标签/退出时删除，异常退出残留在启动时清理（超过 24h）。缓存不可写时退化为直通模式并在 UI 提示。
