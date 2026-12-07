@@ -15208,11 +15208,14 @@ impl AppView {
         section_cards[2].insert(0, config_page);
 
         // —— 单页瀑布流:8 个分类顺序堆叠,唯一滚动区;记录每个分类的顶层子项下标 ——
+        // absolute + inset_0 让滚动容器直接取父容器(body)的已确定尺寸。
+        // 不能用 flex_1:flex item 的 flex-basis 为 auto 时按内容高度计算,会把滚动容器
+        // 撑成内容高度(max_offset=0),滚轮被 clamp 回 0(祖先加 overflow_hidden 也救不回)。
         let mut page = div()
             .id("settings-scroll")
             .track_scroll(&d.page)
-            .flex_1()
-            .min_h(px(0.0))
+            .absolute()
+            .inset_0()
             .flex()
             .flex_col()
             .gap(px(28.0))
@@ -15317,11 +15320,13 @@ impl AppView {
                 cx.notify();
             }
         }));
-        // 页面级滚动条:滚动条作滚动元素的兄弟节点,不随内容滚走
+        // 页面级滚动条:滚动条作滚动元素的兄弟节点,不随内容滚走。
+        // body 必须有 overflow_hidden:否则它的自动最小高度=page 的内容高度,page 会被撑满而不滚动
         let body: AnyElement = div()
             .flex_1()
             .min_h(px(0.0))
             .relative()
+            .overflow_hidden()
             .child(page)
             .child(Scrollbar::vertical(&d.page))
             .into_any_element();
@@ -15581,19 +15586,29 @@ impl AppView {
             .w_full()
             .flex()
             .flex_col()
+            // overflow_hidden 是让 flex item 收缩到容器高度的前提:否则自动最小尺寸=内容尺寸,
+            // 滚动的 page 会被撑到内容高度,max_offset 恒为 0,滚轮无效
+            .overflow_hidden()
             .bg(theme::hex(pal.bg_layout))
             .child(header)
             .child(
-                div().flex_1().min_h(px(0.0)).flex().child(nav).child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .child(page_head)
-                        .child(body),
-                ),
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .overflow_hidden()
+                    .child(nav)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(page_head)
+                            .child(body),
+                    ),
             )
             .into_any_element()
     }
@@ -19131,6 +19146,7 @@ impl AppView {
                     .min_h(px(0.0))
                     .flex()
                     .flex_col()
+                    .overflow_hidden()
                     .child(self.render_settings_panel(cx))
             } else if is_welcome {
                 // 空白标签页:整块内容为「打开日志源」欢迎页
