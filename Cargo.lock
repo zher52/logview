@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "logview"
-version = "0.9.0-beta.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
