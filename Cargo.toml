@@ -46,7 +46,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # 与 gpui-component 内置 syntect 后端同版本同 feature,共享同一份编译产物;
 # 文法包用 two-face(default + 扩展集),覆盖 SQL/Batch/PowerShell/TOML 等。
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
-two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 # 字符编码:Mozilla 的编码实现(Firefox 同款)与配套探测器,worker 流式解码为 UTF-8
 encoding_rs = "0.8"
 chardetng = "0.1"
