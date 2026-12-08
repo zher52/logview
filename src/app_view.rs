@@ -476,6 +476,20 @@ pub enum DocKind {
 }
 
 /// 路径 → 文档类型:`.csv`/`.tsv` 优先于代码语言判定
+/// 按扩展名构造文档标签页:CSV/TSV 优先,其次代码/配置;都识别不了返回 None(调用方按日志打开)
+///
+/// 所有打开入口(CLI argv、拖入窗口、macOS「打开方式」、链接、最近打开、对话框)
+/// 都必须走这里,避免某条入口漏掉某类文档而按日志打开。
+pub fn document_tab_for_path(
+    settings: &Settings,
+    path: &str,
+    settings_rev: u64,
+    engines: &mut SharedEngines,
+) -> Option<Tab> {
+    Tab::try_csv_tab(settings, path, settings_rev, engines)
+        .or_else(|| Tab::try_code_tab(settings, path, settings_rev, engines))
+}
+
 pub fn kind_for_path(path: &str) -> DocKind {
     if crate::csv::is_csv_path(path) {
         return DocKind::Csv;
@@ -3694,24 +3708,10 @@ impl AppView {
             return;
         }
         let id = self.tabs[ti].id;
-        // CSV/TSV 文档:独立表格视图,直接用文档标签替换空白标签
+        // CSV/TSV 与代码/配置文件:直接用对应的文档视图替换空白标签
         if let SourceParams::Local { path } = &params {
             if let Some(mut t) =
-                Tab::try_csv_tab(&self.settings, path, self.settings_rev, &mut self.engines)
-            {
-                t.id = id;
-                self.tabs[ti] = t;
-                self.active = ti;
-                self.rows_cache.invalidate();
-                self.dialog = Dialog::None;
-                self.record_recent_opt(params, remember);
-                return;
-            }
-        }
-        // 代码/配置文件:直接用代码视图替换空白标签
-        if let SourceParams::Local { path } = &params {
-            if let Some(mut t) =
-                Tab::try_code_tab(&self.settings, path, self.settings_rev, &mut self.engines)
+                document_tab_for_path(&self.settings, path, self.settings_rev, &mut self.engines)
             {
                 t.id = id;
                 self.tabs[ti] = t;
@@ -4354,10 +4354,10 @@ impl AppView {
         if let Some(msg) = self.fill_from_keyring(&mut params) {
             self.cred_notice = Some(msg);
         }
-        // 本地代码/配置文件:用只读高亮视图打开,不启动 tail worker
+        // 本地 CSV/TSV 与代码/配置文件:用对应的文档视图打开,不启动 tail worker
         if let SourceParams::Local { path } = &params {
             if let Some(mut t) =
-                Tab::try_code_tab(&self.settings, path, self.settings_rev, &mut self.engines)
+                document_tab_for_path(&self.settings, path, self.settings_rev, &mut self.engines)
             {
                 t.id = self.next_tab_id;
                 self.next_tab_id += 1;
@@ -25465,6 +25465,40 @@ mod tests {
         assert!(version_newer("1.0.0", "1.0.0-rc.1"));
         assert!(!version_newer("1.0.0-rc.1", "1.0.0"));
         assert!(version_newer("1.0.0-rc.2", "1.0.0-rc.1"));
+    }
+
+    #[test]
+    fn csv_paths_route_to_csv_document_tab() {
+        // CLI argv、拖入窗口、macOS「打开方式」、最近打开、链接都经
+        // open_source / open_in_tab → document_tab_for_path,这里钉住该路由原语:
+        // .csv/.tsv 必须构造 CSV 文档标签,绝不能落到日志视图
+        let settings = crate::store::Settings::default();
+        let mut engines = SharedEngines::new(&settings);
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+        let t =
+            super::document_tab_for_path(&settings, &format!("{dir}quoted.csv"), 0, &mut engines)
+                .expect("quoted.csv 应构造文档标签");
+        assert!(t.is_csv(), "CSV 必须走表格文档视图");
+        assert!(!t.is_log() && !t.is_code(), "不能同时是日志或代码视图");
+        let t =
+            super::document_tab_for_path(&settings, &format!("{dir}sample.tsv"), 0, &mut engines)
+                .expect("sample.tsv 应构造文档标签");
+        assert!(t.is_csv());
+        // 代码文件仍走代码视图;日志文件返回 None(交给日志路径)
+        let t = super::document_tab_for_path(
+            &settings,
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+            0,
+            &mut engines,
+        )
+        .expect("Cargo.toml 应构造代码标签");
+        assert!(t.is_code() && !t.is_csv());
+        let log = concat!(env!("CARGO_MANIFEST_DIR"), "/sample/app.log");
+        let t = super::document_tab_for_path(&settings, log, 0, &mut engines);
+        assert!(t.is_none(), "日志文件不进文档视图");
+        assert_eq!(super::kind_for_path("/tmp/a.CSV"), super::DocKind::Csv);
+        assert_eq!(super::kind_for_path("/tmp/a.TSV"), super::DocKind::Csv);
+        assert_eq!(super::kind_for_path("/tmp/a.log"), super::DocKind::Log);
     }
 
     #[test]

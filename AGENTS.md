@@ -33,7 +33,7 @@
 ```bash
 cargo build                      # 调试构建(依赖按 opt-level=2 编译)
 cargo run -- sample/app.log      # 打开示例日志
-cargo test --locked              # 264 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
+cargo test --locked              # 265 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
 cargo fmt --all                  # CI 会检查
 cargo clippy --all-targets --locked
 
@@ -163,7 +163,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 解析走 `csv` crate（`flexible(true)`、`has_headers(false)`、显式分隔符与引号），覆盖引号字段、`""` 转义、字段内换行 / 分隔符、空行、参差行、行尾空字段、单列 / 空文件 / 仅表头等形态；`visible_rows` 把显示行映射回源行，过滤 / 编辑 / 复制始终命中正确的源记录。
 - 编辑命令 `CsvEdit::{Cell, InsertRows, DeleteRows, InsertColumn, DeleteColumn, RenameColumn, MoveColumn}`，撤销 / 重做栈上限 200 步，同一单元格的连续击键合并为一步；每列过滤 `ColumnFilter { text, regex, case_sensitive }` 按 AND 组合（空 = 不筛），列可隐藏（仍保留在模型与写回文件中），列宽按列独立；矩形选区复制为 TSV，TSV 粘贴锚定当前单元格并把行列数自动扩展到超出当前边界的位置。
 - 保存：模型未修改时原样写回打开时的原始字节（字节级一致）；修改后按当前分隔符 / 引号 / 行尾与表头设置序列化，按文件探测或用户选定的编码回写（`encoding::first_unencodable` 用于定位无法表示的字符并中止），先写同目录临时文件、复制原文件权限，再原子替换（Unix `rename`，Windows 删除后重命名回退）；保存前比对 `mtime` 与长度以发现外部修改。单测在 `csv.rs` 的 `#[cfg(test)]` 内，样本在 `tests/fixtures/`（`gen_large_csv.sh` 供本机生成大文件，说明见 `tests/fixtures/README.md`）。
-- `app_view.rs`：`DocView { Log, Code, Csv }` 与 `Tab::is_log() / is_code() / is_csv()`，原先用 `code.is_none()` 推断「日志」的分支改走这些谓词；`DocKind { Log, Code(Lang), Csv }` + `kind_for_path(path)` 统一路由所有打开入口（CLI argv、拖入窗口、macOS `openURLs`、最近打开、文件选择器、欢迎页），`.csv` / `.tsv`（大小写不敏感）进 CSV 视图，其余回退既有代码语言识别，未识别仍按日志打开。
+- `app_view.rs`：`DocView { Log, Code, Csv }` 与 `Tab::is_log() / is_code() / is_csv()`，原先用 `code.is_none()` 推断「日志」的分支改走这些谓词；`DocKind { Log, Code(Lang), Csv }` + `kind_for_path(path)` 统一判定文档类型，`.csv` / `.tsv`（大小写不敏感）进 CSV 视图，其余回退既有代码语言识别，未识别仍按日志打开。标签页构造统一收口在自由函数 `document_tab_for_path`（先 `Tab::try_csv_tab` 再 `Tab::try_code_tab`，都返回 None 才按日志打开），`open_source`（CLI argv / 拖入窗口 / macOS「打开方式」/ 日志内链接 / 最近打开 / 各对话框都走它）与 `open_in_tab`（占用当前空白标签页）都必须经该函数——新增打开入口或文档类型时只改这里，不要再直接调 `try_csv_tab` / `try_code_tab`（漏调会让 CSV 掉回日志视图，`csv_paths_route_to_csv_document_tab` 钉住该路由原语）。
 - 时间线标签里打开或拖入 CSV 会新建独立 CSV 标签（不加入时间线），聚合标签列表只列日志标签；`Tab::try_csv_tab()` 读文件（经 `StreamDecoder` 解码原始字节，带二进制内容守卫），`Tab::csv_file()` 构造文档标签，CSV 标签不启动 tail worker。
 - CSV 视图有独立工具栏（类型徽标 `CSV`/`TSV`、只读 / 编辑开关、表格 / 代码分段切换、分隔符下拉、表头开关、列显隐清单、撤销、重做、保存、清除过滤）、独立状态栏（总 / 可见行数、列数、选区、分隔符、编码、解析告警数、截断提示）与独立表格网格（吸顶表头、行号列、可拖拽列宽、横向滚动、`v_virtual_list` 纵向虚拟滚动、默认只读）；超出行数 / 字节上限时截断并转只读。状态栏编码菜单新增 CSV 分支：重读文件并按所选编码重建模型。
 - 代码页在表格未修改时显示原文、修改后显示重新序列化的文本；从代码切回表格会解析编辑缓冲并替换模型（解析失败则留在代码页），面板切换按表头名恢复列顺序 / 隐藏列 / 过滤。新快捷键：`⌘/Ctrl+E` 切换编辑模式、`⌘/Ctrl+S` 保存、`⌘/Ctrl+Z` / `Shift+⌘/Ctrl+Z` 撤销 / 重做表格编辑、`⌘/Ctrl+F` 聚焦当前列过滤、`Tab` / `Shift+Tab` 在单元格间移动、`Enter` 进入编辑或提交、`Esc` 取消。
