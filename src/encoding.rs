@@ -8,7 +8,7 @@
 //! 指定编码并重建 worker。每个来源持有一个 [`StreamDecoder`],时间线聚合时
 //! 各来源的编码互不影响。
 
-use chardetng::EncodingDetector;
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{CoderResult, Decoder, Encoding as RsEncoding, WINDOWS_1252};
 
 /// 单块解码用的栈上搬运缓冲(避免按输入长度放大输出预留)
@@ -138,9 +138,11 @@ fn detect(sample: &[u8]) -> (&'static str, usize) {
     if std::str::from_utf8(body).is_ok() {
         return ("UTF-8", bom_len);
     }
-    let mut d = EncodingDetector::new();
+    // chardetng 1.0 把两个隐式开关改为显式枚举:ISO-2022-JP 沿用 0.1.x 的默认(允许),
+    // UTF-8 猜测与旧版 `guess(None, true)` 等价
+    let mut d = EncodingDetector::new(Iso2022JpDetection::Allow);
     d.feed(body, true);
-    let guess = Encoding::parse(d.guess(None, true).name())
+    let guess = Encoding::parse(d.guess(None, Utf8Detection::Allow).name())
         .map(|e| e.name())
         .unwrap_or("Windows-1252");
     // 小样本(≤4KiB)chardetng 不可靠:结构校验唯一命中才覆盖猜测;
