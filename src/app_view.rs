@@ -19587,6 +19587,8 @@ impl AppView {
         if let Some(u) = self.csv_ui.get_mut(&tab) {
             u.filter = None;
             u.filter_input = None;
+            // 筛选已清空,「新增行被当前筛选隐藏」的反馈不再成立
+            u.hint = None;
         }
         self.csv_touch(tab, cx);
     }
@@ -20617,8 +20619,11 @@ impl AppView {
                 theme::hex(pal.warning),
             ));
         }
-        if let Some(h) = self.csv_ui.get(&tab).and_then(|u| u.hint.clone()) {
-            segs.push((i18n::td(&h), theme::hex(pal.warning)));
+        // 操作反馈只在筛选仍生效时展示:清除筛选后不应残留「新增行被筛掉」的误导
+        if d.filters_active() {
+            if let Some(h) = self.csv_ui.get(&tab).and_then(|u| u.hint.clone()) {
+                segs.push((i18n::td(&h), theme::hex(pal.warning)));
+            }
         }
         if d.dirty {
             segs.push((i18n::t("csv.dirty").to_string(), theme::hex(pal.primary)));
@@ -20893,9 +20898,12 @@ impl AppView {
                     .child(rows.flex_1().min_h(px(0.0))),
             );
 
+        // 外层必须给确定高度:父容器不是 flex 容器,仅 flex_1 会让高度退化为内容高度,
+        // 行体虚拟列表拿不到视口高度 → 数据行不渲染(只出表头)
         div()
             .flex_1()
             .min_h(px(0.0))
+            .h_full()
             .w_full()
             .relative()
             .overflow_hidden()
@@ -21003,7 +21011,9 @@ impl AppView {
                         cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
                             let p = e.position;
                             let pos = (f32::from(p.x), f32::from(p.y));
-                            // 右键命中选区外时先落选区,后续操作以该格为准
+                            // 右键命中选区外时先落选区,后续操作以该格为准;
+                            // 无选区时同样要落(用 is_some_and,不能用 is_none_or,否则
+                            // 菜单会退化成只读的三项复制)
                             let inside = v
                                 .active_csv()
                                 .and_then(|(_, tab)| {
@@ -21011,7 +21021,7 @@ impl AppView {
                                     let u = v.csv_ui.get(&tab)?;
                                     Self::csv_rect(d, u)
                                 })
-                                .is_none_or(|(r0, r1, c0, c1)| {
+                                .is_some_and(|(r0, r1, c0, c1)| {
                                     src >= r0 && src <= r1 && ix >= c0 && ix <= c1
                                 });
                             if !inside {

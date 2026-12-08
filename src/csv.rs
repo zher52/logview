@@ -2212,4 +2212,22 @@ mod tests {
         assert_eq!(Delimiter::for_path("a/b.TsV"), Some(Delimiter::Tab));
         assert_eq!(Delimiter::for_path("a.log"), None);
     }
+
+    #[test]
+    fn gb18030_payload_round_trips_and_utf8_bom_is_prepended() {
+        // 有修改保存按当前编码回写:GB18030 能无损表示中文,解回与模型文本一致
+        let mut doc = load("a,b\n中文,2\n", Delimiter::Comma, HeaderMode::Always);
+        doc.encoding = "GB18030";
+        doc.bom = false;
+        doc.dirty = true;
+        let gb = doc.payload();
+        let (txt, _, had_errors) = encoding_rs::GB18030.decode(&gb);
+        assert!(!had_errors, "GB18030 回写不应丢字");
+        assert_eq!(txt.to_string(), doc.to_text());
+        // UTF-8 时保留 BOM:payload 前置 EF BB BF
+        doc.encoding = "UTF-8";
+        doc.bom = true;
+        let utf = doc.payload();
+        assert_eq!(&utf[..3], &[0xEF, 0xBB, 0xBF]);
+    }
 }
