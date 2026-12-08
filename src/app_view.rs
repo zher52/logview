@@ -512,6 +512,19 @@ impl Drop for Tab {
     }
 }
 
+/// 命令源预设声明的字典映射列 id(不含预设/命令源时为空)
+fn command_map_keys(presets: &[CommandPreset], params: &SourceParams) -> Vec<String> {
+    let SourceParams::Command {
+        preset: Some(id), ..
+    } = params
+    else {
+        return Vec::new();
+    };
+    command::find(presets, id)
+        .map(|p| p.map_specs.iter().map(|m| m.key.clone()).collect())
+        .unwrap_or_default()
+}
+
 impl Tab {
     /// 新建标签页时的配置启用集合(快照设置里的全局默认值)
     fn default_enabled(settings: &Settings) -> Vec<String> {
@@ -567,6 +580,23 @@ impl Tab {
             .and_then(|id| command::find(&settings.command_presets, id))
             .map(|p| p.column_config_ids.clone())
             .unwrap_or_default()
+    }
+
+    /// 本标签所有来源声明的字典映射列 id
+    fn map_keys(&self, presets: &[CommandPreset]) -> Vec<String> {
+        let mut keys = self
+            .params
+            .as_ref()
+            .map(|p| command_map_keys(presets, p))
+            .unwrap_or_default();
+        if let Some(members) = &self.timeline {
+            for m in members {
+                keys.extend(command_map_keys(presets, &m.params));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     /// 用最新设置重建扩展列引擎(设置里的列被删除时同步收敛启用集)
@@ -10868,6 +10898,35 @@ impl AppView {
         Some(header.into_any_element())
     }
 
+    /// 重新执行指定列对应的字典映射。
+    ///
+    /// 通用逻辑:按预设声明的 `map_specs` 找列,不假设具体列名或命令。
+    /// 单源直接通知;时间线只通知声明了该映射的成员。
+    fn refresh_col_map(&mut self, key: &str) {
+        let presets = self.settings.command_presets.clone();
+        if !self
+            .active_tab()
+            .is_some_and(|t| t.map_keys(&presets).iter().any(|k| k == key))
+        {
+            return;
+        }
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        if let Some(members) = t.timeline.as_ref() {
+            for m in members {
+                if command_map_keys(&presets, &m.params)
+                    .iter()
+                    .any(|k| k == key)
+                {
+                    let _ = m.cmd_tx.send(Cmd::RefreshMaps);
+                }
+            }
+        } else {
+            let _ = t.cmd_tx.send(Cmd::RefreshMaps);
+        }
+    }
+
     /// 打开列过滤弹层:聚合扩展列的当前可见值清单(按出现次数降序,截断 200)
     fn open_col_menu(
         &mut self,
@@ -11235,6 +11294,10 @@ impl AppView {
                 let hidden = f.map(|f| f.hidden.clone()).unwrap_or_default();
                 let hide_missing = f.map(|f| f.hide_missing).unwrap_or(false);
                 let active = f.is_some_and(|f| f.active());
+                let has_map = t
+                    .map_keys(&self.settings.command_presets)
+                    .iter()
+                    .any(|k| k == id);
                 panel = panel.child(self.menu_title(pal, &name)).child(
                     div()
                         .flex()
@@ -11286,6 +11349,26 @@ impl AppView {
                                 })),
                         ),
                 );
+                if has_map {
+                    let id2 = id.to_string();
+                    panel = panel.child(
+                        div()
+                            .id("val-refresh-map")
+                            .cursor(CursorStyle::PointingHand)
+                            .mx(px(6.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.primary))
+                            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                            .child(i18n::t("table.refresh_map"))
+                            .on_click(cx.listener(move |v, _e, _w, _cx| {
+                                v.refresh_col_map(&id2);
+                                v.close_col_menu();
+                            })),
+                    );
+                }
                 // 清单筛选框(按值名过滤清单内容;命中项自动作为「要显示的值」)
                 if let Some(input) = self.col_menu_values_input.clone() {
                     panel = panel.child(Input::new(&input).small().w(px(200.0)).cleanable(true));

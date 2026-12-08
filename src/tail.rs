@@ -8,12 +8,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::command::CommandPlan;
 use crate::encoding::StreamDecoder;
 use crate::session::{AuthPromptInfo, ConnAsk, HostKeyDecision, HostKeyInfo};
-use crate::source::{self, Opened, SourceParams};
+use crate::source::{self, ExecTarget, Opened, SourceParams};
 
 #[derive(Clone)]
 pub enum Cmd {
@@ -23,6 +24,8 @@ pub enum Cmd {
     SeekEnd,   // 跳到末尾:取尾部 tail_cap 字节
     /// 清屏:命令源同时清空输出缓存(临时文件)
     Clear,
+    /// 重新执行命令源的字典映射(设备后接入、进程表变化或用户手动触发)
+    RefreshMaps,
     /// 对未知 SSH 主机密钥的确认结果(TOFU)
     HostKeyDecision {
         accept: bool,
@@ -373,6 +376,8 @@ fn worker(
             Ok(Cmd::Stop) => return,
             Ok(Cmd::Pause(p)) => paused = p,
             Ok(Cmd::HostKeyDecision { .. }) => {}
+            // 字典映射只属于命令源;文件源忽略刷新请求
+            Ok(Cmd::RefreshMaps) => {}
             // 文件源清屏只清视图,不需要动文件
             Ok(Cmd::Clear) => {}
             Ok(Cmd::SeekStart) => {
@@ -801,7 +806,7 @@ fn idle_stream(
         match cmd_rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Cmd::Stop) => return false,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return false,
-            Ok(Cmd::Pause(_)) | Ok(Cmd::HostKeyDecision { .. }) => {}
+            Ok(Cmd::Pause(_)) | Ok(Cmd::HostKeyDecision { .. }) | Ok(Cmd::RefreshMaps) => {}
             Ok(Cmd::SeekStart) => {
                 *sent = 0;
                 let size = spool.len;
@@ -838,6 +843,20 @@ fn idle_stream(
     }
 }
 
+/// 映射刷新最多尝试次数(设备启动/授权可能需要几十秒)
+const MAP_RETRY_MAX: u32 = 8;
+
+/// 映射刷新退避:1s、2s、4s、8s,之后每 15s 一次
+fn map_retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(match attempt {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 15,
+    })
+}
+
 /// 命令源主循环:读线程 → spool → UI。
 /// 暂停时继续落盘但不再补发,恢复后从上次位置补发,日志不会丢。
 fn worker_stream(
@@ -866,6 +885,18 @@ fn worker_stream(
             None
         }
     };
+
+    let SourceParams::Command { target, .. } = &params else {
+        let _ = tx.send(Msg::Error {
+            msg: "命令源参数缺失".into(),
+            fatal: true,
+        });
+        return;
+    };
+    // SSH 共享会话不是线程安全的:刷新映射时与读线程串行使用同一会话。
+    // 本地命令各自是独立进程,不需要互斥。
+    let read_gate: Option<Arc<Mutex<()>>> =
+        matches!(target, ExecTarget::Ssh { .. }).then(|| Arc::new(Mutex::new(())));
 
     loop {
         let Some(plan) = plan.clone() else {
@@ -926,15 +957,33 @@ fn worker_stream(
         let stop = handle.stop.clone();
         let mut child = handle.child.take();
         let reader = std::mem::replace(&mut handle.reader, Box::new(std::io::empty()));
-        // 字典映射结果先于数据流上报:UI 拿到后合并进标签查表
+        // 字典映射结果先于数据流上报:UI 拿到后合并进标签查表。
+        // 设备尚未就绪时映射可能为空,记录缺失项并在流运行期间退避重试。
+        let mut map_pending: Vec<String> = plan
+            .maps
+            .iter()
+            .map(|m| m.key.clone())
+            .filter(|k| {
+                !handle
+                    .maps
+                    .iter()
+                    .any(|(hk, pairs)| hk == k && !pairs.is_empty())
+            })
+            .collect();
+        map_pending.sort();
+        map_pending.dedup();
         for (key, pairs) in std::mem::take(&mut handle.maps) {
             let _ = tx.send(Msg::Map { key, pairs });
         }
+        let mut map_attempt: u32 = 0;
+        let mut map_next_at =
+            (!map_pending.is_empty()).then(|| Instant::now() + Duration::from_millis(500));
 
         // 读线程:阻塞读由 MergedReader/非阻塞 SSH 读端负责,这里只管攒批转发
         let (rtx, rrx) = crossbeam_channel::bounded::<ReaderMsg>(64);
         {
             let stop = stop.clone();
+            let gate = read_gate.clone();
             let _ = std::thread::Builder::new()
                 .name("cmd-read".into())
                 .spawn(move || {
@@ -944,7 +993,13 @@ fn worker_stream(
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        match r.read(&mut buf) {
+                        let read = {
+                            let _g = gate
+                                .as_ref()
+                                .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+                            r.read(&mut buf)
+                        };
+                        match read {
                             Ok(0) => {
                                 let _ = rtx.send(ReaderMsg::Eof);
                                 return;
@@ -979,6 +1034,13 @@ fn worker_stream(
                     }
                     Ok(Cmd::Pause(p)) => paused = p,
                     Ok(Cmd::HostKeyDecision { .. }) => {}
+                    Ok(Cmd::RefreshMaps) => {
+                        map_pending = plan.maps.iter().map(|m| m.key.clone()).collect();
+                        map_pending.sort();
+                        map_pending.dedup();
+                        map_attempt = 0;
+                        map_next_at = Some(Instant::now());
+                    }
                     Ok(Cmd::SeekStart) => {
                         // 从头加载:清空视图后由 pump 按块补发,期间不受暂停影响
                         if let Some(sp) = spool.as_ref() {
@@ -1123,6 +1185,36 @@ fn worker_stream(
 
             if eof {
                 break;
+            }
+            // 映射刷新:设备后接入、进程表变化或用户手动触发时补算。
+            // 失败的映射不清空 UI 旧字典,只保留在待刷新集合里继续退避。
+            if !map_pending.is_empty() && map_next_at.is_some_and(|t| Instant::now() >= t) {
+                let got = {
+                    let _g = read_gate
+                        .as_ref()
+                        .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+                    source::run_maps(
+                        target,
+                        &plan.maps,
+                        ConnAsk {
+                            host: &mut host_ask,
+                            auth: &mut auth_ask,
+                        },
+                    )
+                };
+                let got_keys: Vec<String> = got.iter().map(|(k, _)| k.clone()).collect();
+                for (key, pairs) in got {
+                    let _ = tx.send(Msg::Map { key, pairs });
+                }
+                if !got_keys.is_empty() {
+                    map_pending.retain(|k| !got_keys.iter().any(|gk| gk == k));
+                }
+                if map_pending.is_empty() || map_attempt + 1 >= MAP_RETRY_MAX {
+                    map_next_at = None;
+                } else {
+                    map_attempt += 1;
+                    map_next_at = Some(Instant::now() + map_retry_delay(map_attempt));
+                }
             }
             if let Some(sp) = spool.as_mut() {
                 // 暂停时停止补发;SeekStart 的补发不受暂停影响
@@ -1416,5 +1508,66 @@ mod tests {
         }
         assert!(cleared, "清屏应收到空 Replace");
         let _ = cmd_tx.send(Cmd::Stop);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn map_refresh_retries_after_initial_failure() {
+        use crate::command::MapSpec;
+        // 模拟“打开时设备未就绪”:映射命令首次失败,流启动后应自动补算。
+        let dir = temp_dir("map-retry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ready");
+        let script = dir.join("map.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "if [ -f '{}' ]; then printf '42 demo\\n'; else : > '{}'; exit 1; fi\n",
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let maps = vec![MapSpec {
+            key: "unit".into(),
+            argv: vec!["/bin/sh".into(), script.to_string_lossy().into_owned()],
+        }];
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf 'hello\\n'; sleep 3".into(),
+        ];
+        let params = SourceParams::Command {
+            target: ExecTarget::Local,
+            argv: argv.clone(),
+            preset: None,
+            values: Default::default(),
+            restart: false,
+            raw: true,
+        };
+        let plan = Some(CommandPlan {
+            argv,
+            resolve: Vec::new(),
+            maps,
+            raw: true,
+        });
+        let (cmd_tx, msg_rx) = spawn(params, plan, 1000, 1 << 20, 1 << 20, None);
+        let mut got = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Msg::Map { key, pairs }) = msg_rx.recv_timeout(Duration::from_millis(100)) {
+                if key == "unit" {
+                    got = Some(pairs);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            got,
+            Some(vec![("42".into(), "demo".into())]),
+            "首次失败后应自动重试并上报映射"
+        );
+        let _ = cmd_tx.send(Cmd::Stop);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

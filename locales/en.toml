@@ -950,6 +950,7 @@
 "table.filter_all" = "Show all"
 "table.filter_none" = "Hide all"
 "table.filter_values_ph" = "Find in list…"
+"table.refresh_map" = "Refresh mapped values"
 
 # ---- column value list: invert / only-matches ----
 "table.filter_invert" = "Invert"

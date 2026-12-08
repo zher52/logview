@@ -950,6 +950,7 @@
 "table.filter_all" = "全部显示"
 "table.filter_none" = "全部隐藏"
 "table.filter_values_ph" = "在清单中查找…"
+"table.refresh_map" = "重新识别该列"
 
 # ---- column value list: invert / only-matches ----
 "table.filter_invert" = "反选"
