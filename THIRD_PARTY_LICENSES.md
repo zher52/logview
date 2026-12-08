@@ -38,6 +38,10 @@ https://github.com/ionic-team/ionicons
 | ropey | 2.0.0-beta.1 | MIT OR Apache-2.0 |
 | keyring | 3 | MIT OR Apache-2.0 |
 | chrono | 0.4 | MIT OR Apache-2.0 |
+| csv | 1 | MIT OR Unlicense |
+| csv-core | 0.1 | MIT OR Unlicense |
+
+`csv` 解析为 1.4.0（CSV/TSV 解析与序列化），传递依赖 `csv-core` 0.1.13，两者许可同为 MIT OR Unlicense。
 
 完整传递依赖清单可由以下任一方式生成（建议在发布流程中执行）：
 

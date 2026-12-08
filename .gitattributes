@@ -13,3 +13,7 @@
 *.icns    binary
 *.figcraft binary
 *.log     text eol=lf
+# CSV 测试样本按字节原样入库:样本刻意包含 CRLF / 裸 CR / UTF-16LE BOM / GB18030,
+# 经 eol 规范化会破坏被检验的形态
+tests/fixtures/*.csv -text
+tests/fixtures/*.tsv -text

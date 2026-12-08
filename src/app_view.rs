@@ -41,6 +41,8 @@ use gpui_kit::{AnyElement, ClipboardItem, PathPromptOptions};
 
 use crate::ansi::{AnsiColor, AnsiSpan};
 use crate::command::{self, CommandPlan, CommandPreset, PresetField};
+// 注意:外部 `csv` crate 只在本仓库的 `crate::csv` 模块内使用,这里以本地模块为准
+use crate::csv;
 use crate::i18n;
 use crate::level::{level_names, Engine, LevelConfig, LEVEL_COUNT, SEP};
 use crate::lines::{LineSplitter, LineStore};
@@ -55,12 +57,15 @@ use crate::tail::{Cmd, Msg};
 use crate::theme::{self, Palette};
 use crate::timestamps::{Engine as TsEngine, Stamper, TimestampConfig};
 
-/// 设置页分类数(外观 / 日志 / 分析配置 / 连接 / 快捷键 / 关于)
+/// 设置页分类数(外观 / 日志 / 分析配置 / 连接 / 快捷键 / 关于 / CSV)
 /// 新增分类时:同步更新 page_titles、page_descs、侧栏导航与 groups_all 的页码
-const SETTINGS_PAGE_COUNT: usize = 8;
+const SETTINGS_PAGE_COUNT: usize = 9;
 
 /// 设置页「命令预设」页码(选择器底部的「管理预设」入口跳这里)
 const SETTINGS_PRESET_PAGE: usize = 4;
+
+/// 设置页「CSV/TSV」页码(CSV 文档视图的默认值)
+const SETTINGS_CSV_PAGE: usize = 8;
 
 /// 预设选择器列表高度上限:超出后在列表内滚动,对话框不被撑高
 const PRESET_PICKER_MAX_H: f32 = 300.0;
@@ -450,6 +455,35 @@ pub struct Tab {
     /// 字典映射(pid→包名 等):(来源号, 列 id)→ 键值表;
     /// worker 每次打开/重连命令时执行映射命令并上报
     dictionary: BTreeMap<(u8, String), BTreeMap<String, String>>,
+    /// CSV/TSV 文档标签页(Some = 独立文档视图;与 `code` 互斥,由 `kind_for_path` 决定)
+    csv: Option<Box<crate::csv::CsvDoc>>,
+}
+
+/// 文档视图类型:由标签页持有的字段推导(日志 / 代码 / CSV)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DocView {
+    Log,
+    Code,
+    Csv,
+}
+
+/// 打开文件时按路径判定的文档类型(所有打开入口共用同一判定)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DocKind {
+    Log,
+    Code(crate::code::Lang),
+    Csv,
+}
+
+/// 路径 → 文档类型:`.csv`/`.tsv` 优先于代码语言判定
+pub fn kind_for_path(path: &str) -> DocKind {
+    if crate::csv::is_csv_path(path) {
+        return DocKind::Csv;
+    }
+    match crate::code::lang_for_path(path) {
+        Some(lang) => DocKind::Code(lang),
+        None => DocKind::Log,
+    }
 }
 
 /// 消息列过滤状态(表格视图)
@@ -766,6 +800,7 @@ impl Tab {
             col_filters: BTreeMap::new(),
             hidden_cols: Vec::new(),
             dictionary: BTreeMap::new(),
+            csv: None,
         }
     }
 
@@ -857,6 +892,7 @@ impl Tab {
             col_filters: BTreeMap::new(),
             hidden_cols: Vec::new(),
             dictionary: BTreeMap::new(),
+            csv: None,
         }
     }
 
@@ -983,6 +1019,132 @@ impl Tab {
         }
         Some(Tab::code_file(
             settings, path, lang, &text, encoding, bom, rev, shared,
+        ))
+    }
+
+    /// 本标签页的文档视图类型(日志 / 代码 / CSV)
+    fn view(&self) -> DocView {
+        if self.csv.is_some() {
+            DocView::Csv
+        } else if self.code.is_some() {
+            DocView::Code
+        } else {
+            DocView::Log
+        }
+    }
+
+    /// 日志标签页(既不是代码也不是 CSV 文档)
+    fn is_log(&self) -> bool {
+        self.csv.is_none() && self.code.is_none()
+    }
+
+    /// 代码/配置文件标签页
+    fn is_code(&self) -> bool {
+        self.code.is_some()
+    }
+
+    /// CSV/TSV 文档标签页
+    fn is_csv(&self) -> bool {
+        self.csv.is_some()
+    }
+
+    pub fn csv_doc(&self) -> Option<&crate::csv::CsvDoc> {
+        self.csv.as_deref()
+    }
+
+    pub fn csv_doc_mut(&mut self) -> Option<&mut crate::csv::CsvDoc> {
+        self.csv.as_deref_mut()
+    }
+
+    /// CSV/TSV 文档标签页:表格 + 代码双面板,不启动 worker
+    #[allow(clippy::too_many_arguments)]
+    fn csv_file(
+        settings: &Settings,
+        path: &str,
+        text: String,
+        bytes: Option<Vec<u8>>,
+        encoding: &'static str,
+        bom: bool,
+        truncated: bool,
+        rev: u64,
+        shared: &mut SharedEngines,
+    ) -> Tab {
+        let mut t = Tab::blank(settings, rev, shared);
+        t.welcome = false;
+        t.title_id = None;
+        t.title = std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        t.follow = false;
+        t.no_follow = true;
+        // CSV 有独立的表格渲染,不走日志的表格视图开关
+        t.table = false;
+        let prefer_tab = crate::csv::Delimiter::for_path(path) == Some(crate::csv::Delimiter::Tab);
+        let doc = crate::csv::CsvDoc::load(
+            std::path::PathBuf::from(path),
+            crate::csv::CsvLoad {
+                text,
+                bytes,
+                encoding,
+                bom,
+                delimiter: crate::csv::Delimiter::parse(&settings.csv.delimiter),
+                header: crate::csv::HeaderMode::parse(&settings.csv.header),
+                max_rows: settings.csv.max_rows.max(1),
+                prefer_tab,
+                truncated,
+            },
+        );
+        t.csv = Some(Box::new(doc));
+        // 记录磁盘指纹,用于保存前的外部修改检测
+        if let Some(d) = t.csv_doc_mut() {
+            let (mtime, len) = crate::csv::disk_state(&d.path);
+            d.disk = crate::csv::DiskState { mtime, len };
+        }
+        t
+    }
+
+    /// 可识别为 CSV/TSV 文档时构造文档标签;否则返回 None(交给日志路径)
+    ///
+    /// 字节上限(设置 `csv.max_mb`)超出后截断读取并转为只读。
+    fn try_csv_tab(
+        settings: &Settings,
+        path: &str,
+        rev: u64,
+        shared: &mut SharedEngines,
+    ) -> Option<Tab> {
+        if !crate::csv::is_csv_path(path) {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        let max_bytes = settings.csv.max_mb.max(1) << 20;
+        let (bytes, truncated) = if meta.len() > max_bytes {
+            use std::io::Read as _;
+            let f = std::fs::File::open(path).ok()?;
+            let mut buf = Vec::with_capacity(max_bytes as usize);
+            f.take(max_bytes).read_to_end(&mut buf).ok()?;
+            (buf, true)
+        } else {
+            (std::fs::read(path).ok()?, false)
+        };
+        let mut dec = crate::encoding::StreamDecoder::new(None);
+        let decoded = dec.push(&bytes, true);
+        let encoding = dec.encoding_name().unwrap_or("UTF-8");
+        let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        let text = String::from_utf8(decoded).ok()?;
+        if Self::looks_binary(&text) {
+            return None;
+        }
+        Some(Tab::csv_file(
+            settings,
+            path,
+            text,
+            Some(bytes),
+            encoding,
+            bom,
+            truncated,
+            rev,
+            shared,
         ))
     }
 
@@ -1501,6 +1663,113 @@ struct ColResize {
     key: String,
     start_x: f32,
     start_w: f32,
+}
+
+/// CSV 单元格坐标(源行下标, 源列下标)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CsvCell {
+    row: usize,
+    col: usize,
+}
+
+/// CSV 列宽拖拽状态(按列 id 记宽度,不落盘)
+#[derive(Clone)]
+struct CsvResize {
+    tab: u64,
+    col: crate::csv::ColumnId,
+    start_x: f32,
+    start_w: f32,
+}
+
+/// CSV 表格的列几何:每帧只算一次,行渲染与列宽拖拽共用
+struct CsvLayout {
+    /// (列 id, 源列下标, 宽度, 起始 x)
+    cols: Vec<(crate::csv::ColumnId, usize, f32, f32)>,
+    /// 行号列宽度(未显示为 0)
+    row_num_w: f32,
+    /// 内容总宽(行号列 + 全部可见列)
+    total_w: f32,
+    /// 单行高(不换行时)
+    row_h: f32,
+    /// 表头高
+    header_h: f32,
+    /// 单元格字号
+    font: f32,
+}
+
+/// CSV 文档视图的每标签临时界面状态(选区/就地编辑/列过滤弹层,均不落盘)
+struct CsvUi {
+    /// 矩形选区起点(与 `cursor` 合成矩形范围)
+    anchor: Option<CsvCell>,
+    /// 当前单元格(键盘导航与粘贴锚点)
+    cursor: Option<CsvCell>,
+    /// 就地编辑中的单元格与输入框
+    editing: Option<(CsvCell, Entity<InputState>)>,
+    /// 打开的列过滤弹层(列 id, 弹出位置)
+    filter: Option<(crate::csv::ColumnId, f32, f32)>,
+    /// 列显隐下拉的弹出位置
+    cols_menu: Option<(f32, f32)>,
+    /// 分隔符下拉的弹出位置
+    delim_menu: Option<(f32, f32)>,
+    /// 过滤弹层里的输入框(关闭即丢弃)
+    filter_input: Option<Entity<InputState>>,
+    /// 过滤弹层里的匹配开关(正则 / 区分大小写)
+    filter_regex: bool,
+    filter_cs: bool,
+    /// 纵向虚拟列表滚动句柄
+    list: VirtualListScrollHandle,
+    /// 横向滚动句柄(表头与网格共用,保证左右同步)
+    h: ScrollHandle,
+    /// 行尺寸缓存签名(可见行数/换行/字号/列宽总和/模型代数)
+    sig: u64,
+    /// 缓存的虚拟列表行尺寸
+    sizes: Option<std::rc::Rc<Vec<Size<Pixels>>>>,
+    /// 本帧的列几何(行渲染与列宽拖拽共用,每帧只算一次)
+    layout: Option<std::rc::Rc<CsvLayout>>,
+    /// 右键菜单弹出位置
+    ctx: Option<(f32, f32)>,
+    /// 最近一次单元格点击位置(⌘F 打开列过滤时用)
+    last: Option<(f32, f32)>,
+    /// 待确认的破坏性操作(删除多行 / 删除有数据的列)
+    confirm: Option<CsvConfirm>,
+    /// 列重命名:目标列下标与输入框
+    rename: Option<(usize, Entity<InputState>)>,
+    /// 操作反馈(如新增行被当前筛选隐藏),显示在状态栏
+    hint: Option<String>,
+}
+
+/// CSV 表格里需要二次确认的操作
+enum CsvConfirm {
+    /// 删除若干行(按 id)
+    DeleteRows(Vec<crate::csv::RowId>),
+    /// 删除某列(模型下标)
+    DeleteColumn(usize),
+}
+
+impl Default for CsvUi {
+    fn default() -> Self {
+        CsvUi {
+            anchor: None,
+            cursor: None,
+            editing: None,
+            filter: None,
+            cols_menu: None,
+            delim_menu: None,
+            filter_input: None,
+            filter_regex: false,
+            filter_cs: false,
+            list: VirtualListScrollHandle::new(),
+            h: ScrollHandle::new(),
+            sig: 0,
+            sizes: None,
+            layout: None,
+            ctx: None,
+            last: None,
+            confirm: None,
+            rename: None,
+            hint: None,
+        }
+    }
 }
 
 enum Dialog {
@@ -2097,6 +2366,13 @@ struct SettingsDialog {
     recents_limit: Entity<InputState>,
     /// 多行记录折叠行数
     fold_lines: Entity<InputState>,
+    // —— CSV/TSV 文档视图默认值(分隔符/表头用按钮组,无需输入框)——
+    /// 表格字号(pt)
+    csv_font_size: Entity<InputState>,
+    /// 自动加载的行数上限
+    csv_max_rows: Entity<InputState>,
+    /// 自动加载的字节上限(MB)
+    csv_max_mb: Entity<InputState>,
     // 字形:界面/日志字号 + 字体族(空 = 系统默认)
     ui_font_size: Entity<InputState>,
     log_font_size: Entity<InputState>,
@@ -2243,6 +2519,12 @@ enum SetField {
     RecentsLimit,
     /// 多行记录折叠行数
     FoldLines,
+    /// CSV 表格字号(pt)
+    CsvFontSize,
+    /// CSV 自动加载行数上限
+    CsvMaxRows,
+    /// CSV 自动加载字节上限(MB)
+    CsvMaxMb,
 }
 
 /// 虚拟列表行尺寸缓存
@@ -2395,7 +2677,7 @@ impl AppView {
             cols.push(spec);
         };
         let def_el = crate::columns::Ellipsis::default();
-        if t.follow_level && t.params.is_some() && t.code.is_none() {
+        if t.follow_level && t.params.is_some() && t.is_log() {
             push(
                 ColumnSpec {
                     width: FOLD_W,
@@ -2669,7 +2951,7 @@ fn shows_time_column(t: &Tab, setting_on: bool) -> bool {
     }
     // 代码/JSON 文本标签与欢迎页/设置页没有「输出时间」的概念。
     // 注意代码标签是有 params 的(Local 文件),所以判 code 而不是 params。
-    if t.code.is_some() || t.params.is_none() {
+    if t.is_code() || t.params.is_none() {
         return false;
     }
     shows_table(t) || setting_on
@@ -2680,7 +2962,7 @@ fn shows_time_column(t: &Tab, setting_on: bool) -> bool {
 /// 三个条件缺一不可——`table` 会从 `blank()` 携带默认值进入代码/JSON 文本标签,
 /// 只靠标志会让代码视图套上日志表头(且工具栏切换对它隐藏,用户无法自救)。
 fn shows_table(t: &Tab) -> bool {
-    t.table && t.params.is_some() && t.code.is_none()
+    t.table && t.params.is_some() && t.is_log()
 }
 
 /// 某列 key 是否被本标签页手动隐藏。
@@ -2691,6 +2973,15 @@ fn col_hidden(key: Option<&str>, hidden: &[String]) -> bool {
     match key {
         Some(k) if k != "message" => hidden.iter().any(|h| h == k),
         _ => false,
+    }
+}
+
+/// 把 `csv::CsvDoc` 的解析错误文本拆成(行号, 说明)。约定格式为 `"行号|说明"`,
+/// 无分隔符时整串作为说明(`csv.rs` 只在解析失败时产生该格式)。
+fn split_parse_error(e: &str) -> (String, String) {
+    match e.split_once('|') {
+        Some((line, msg)) => (line.to_string(), msg.to_string()),
+        None => (String::new(), e.to_string()),
     }
 }
 
@@ -3135,6 +3426,10 @@ pub struct AppView {
     col_vis_menu: Option<(u64, f32, f32)>,
     /// 表格视图列宽拖拽中的状态(拖拽期间渲染全窗覆盖层接鼠标移动)
     col_resize: Option<ColResize>,
+    /// CSV 列宽拖拽中的状态
+    csv_resize: Option<CsvResize>,
+    /// CSV 文档视图的临时界面状态(按标签 id;关标签时清理)
+    csv_ui: HashMap<u64, CsvUi>,
     /// 列过滤弹层里消息列的输入框状态(弹层关闭即丢弃)
     col_menu_input: Option<Entity<InputState>>,
     /// 打开弹层时聚合的扩展列值清单(值, 行数) + 无值行数
@@ -3151,6 +3446,10 @@ pub struct AppView {
     cred_notice: Option<String>,
     /// 欢迎页「清除最近打开」的二次确认状态
     recents_confirm: bool,
+    /// CSV 保存前发现磁盘被外部改动时的覆盖确认状态
+    confirm_overwrite: bool,
+    /// 关闭前待确认未保存修改的 CSV 标签 id(保存 / 放弃 / 取消)
+    csv_close_ask: Option<u64>,
     /// 是否已有一次防抖落盘在排队(避免每次改动都写文件)
     save_scheduled: bool,
     /// 文本输入防抖的代数:同一设置项只有最后一次定时器生效
@@ -3230,6 +3529,8 @@ impl AppView {
             col_menu: None,
             col_vis_menu: None,
             col_resize: None,
+            csv_resize: None,
+            csv_ui: HashMap::new(),
             col_menu_input: None,
             col_menu_values: None,
             col_menu_values_input: None,
@@ -3238,6 +3539,8 @@ impl AppView {
             engines,
             cred_notice,
             recents_confirm: false,
+            confirm_overwrite: false,
+            csv_close_ask: None,
             save_scheduled: false,
             debounce_gen: 0,
             pending_commits: Vec::new(),
@@ -3373,10 +3676,10 @@ impl AppView {
         if ti >= self.tabs.len() {
             return;
         }
-        // 时间线标签:打开动作变成「追加一个来源」;代码文件不适合按时间合并,退回新标签页
+        // 时间线标签:打开动作变成「追加一个来源」;代码/CSV 文件不适合按时间合并,退回新标签页
         if self.tabs[ti].timeline.is_some() {
             let is_code = matches!(&params, SourceParams::Local { path }
-                if crate::code::lang_for_path(path).is_some());
+                if kind_for_path(path) != DocKind::Log);
             if is_code {
                 self.open_source(params, remember);
             } else {
@@ -3391,6 +3694,20 @@ impl AppView {
             return;
         }
         let id = self.tabs[ti].id;
+        // CSV/TSV 文档:独立表格视图,直接用文档标签替换空白标签
+        if let SourceParams::Local { path } = &params {
+            if let Some(mut t) =
+                Tab::try_csv_tab(&self.settings, path, self.settings_rev, &mut self.engines)
+            {
+                t.id = id;
+                self.tabs[ti] = t;
+                self.active = ti;
+                self.rows_cache.invalidate();
+                self.dialog = Dialog::None;
+                self.record_recent_opt(params, remember);
+                return;
+            }
+        }
         // 代码/配置文件:直接用代码视图替换空白标签
         if let SourceParams::Local { path } = &params {
             if let Some(mut t) =
@@ -3507,7 +3824,7 @@ impl AppView {
 
     /// 能否被聚合:已打开具体来源的普通标签(时间线/欢迎页/设置页/代码页除外)
     fn can_aggregate(t: &Tab) -> bool {
-        t.timeline.is_none() && t.params.is_some() && !t.welcome && !t.settings && t.code.is_none()
+        t.timeline.is_none() && t.params.is_some() && !t.welcome && !t.settings && t.is_log()
     }
 
     /// 把若干已打开的标签聚合成一个新的时间线标签
@@ -3963,7 +4280,7 @@ impl AppView {
                 continue;
             };
             match tl.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
-                Some(ti) if crate::code::lang_for_path(&s).is_none() => {
+                Some(ti) if kind_for_path(&s) == DocKind::Log => {
                     self.add_timeline_member(ti, SourceParams::Local { path: s }, None);
                 }
                 _ => self.open_local(s),
@@ -4172,6 +4489,20 @@ impl AppView {
         if i >= self.tabs.len() {
             return;
         }
+        // CSV 文档有未保存修改时先征求「保存 / 放弃 / 取消」,避免直接丢改动
+        if let Some(id) = self.tabs.get(i).map(|t| t.id) {
+            let dirty = self
+                .tabs
+                .get(i)
+                .is_some_and(|t| t.is_csv() && t.csv_doc().is_some_and(|d| d.dirty));
+            if dirty && self.csv_close_ask != Some(id) {
+                self.active = i;
+                self.csv_close_ask = Some(id);
+                cx.notify();
+                return;
+            }
+        }
+        self.csv_close_ask = None;
         let was_settings = self.tabs.get(i).is_some_and(|t| t.settings);
         let closed_id = self.tabs.get(i).map(|t| t.id);
         if let Some(t) = self.tabs.get(i) {
@@ -4435,6 +4766,30 @@ impl AppView {
                 window,
                 cx,
             ),
+            csv_font_size: mkn(
+                format_size(s.csv.font_size),
+                0.5,
+                Some(theme::FONT_SIZE_MIN as f64),
+                Some(theme::FONT_SIZE_MAX as f64),
+                window,
+                cx,
+            ),
+            csv_max_rows: mkn(
+                s.csv.max_rows.to_string(),
+                1000.0,
+                Some(1000.0),
+                None,
+                window,
+                cx,
+            ),
+            csv_max_mb: mkn(
+                s.csv.max_mb.to_string(),
+                1.0,
+                Some(1.0),
+                Some(4096.0),
+                window,
+                cx,
+            ),
             ui_font_size: mkn(
                 format_size(s.ui_font_size),
                 0.5,
@@ -4520,6 +4875,9 @@ impl AppView {
         self.watch_set_field(&dlg.tail_mb, SetField::TailMb, cx);
         self.watch_set_field(&dlg.recents_limit, SetField::RecentsLimit, cx);
         self.watch_set_field(&dlg.fold_lines, SetField::FoldLines, cx);
+        self.watch_set_field(&dlg.csv_font_size, SetField::CsvFontSize, cx);
+        self.watch_set_field(&dlg.csv_max_rows, SetField::CsvMaxRows, cx);
+        self.watch_set_field(&dlg.csv_max_mb, SetField::CsvMaxMb, cx);
         self.watch_set_field(&dlg.ui_font_size, SetField::UiFontSize, cx);
         self.watch_set_field(&dlg.log_font_size, SetField::LogFontSize, cx);
         self.watch_set_field(&dlg.ui_font_family, SetField::FontFamily, cx);
@@ -4635,6 +4993,13 @@ impl AppView {
         self.settings.tail_mb = self.settings.tail_mb.clamp(1, 512);
         self.settings.recents_limit = self.settings.recents_limit.clamp(1, 500);
         self.settings.fold_lines = self.settings.fold_lines.clamp(1, 99);
+        self.settings.csv.font_size = self
+            .settings
+            .csv
+            .font_size
+            .clamp(theme::FONT_SIZE_MIN, theme::FONT_SIZE_MAX);
+        self.settings.csv.max_rows = self.settings.csv.max_rows.max(1000);
+        self.settings.csv.max_mb = self.settings.csv.max_mb.clamp(1, 4096);
         self.settings.ui_font_size = self
             .settings
             .ui_font_size
@@ -4764,6 +5129,9 @@ impl AppView {
                 read(&d.log_font_family),
                 read(&d.recents_limit),
                 read(&d.fold_lines),
+                read(&d.csv_font_size),
+                read(&d.csv_max_rows),
+                read(&d.csv_max_mb),
             )
         };
         let (
@@ -4778,6 +5146,9 @@ impl AppView {
             log_fam,
             recents_n,
             fold_n,
+            csv_size,
+            csv_rows,
+            csv_mb,
         ) = vals;
         match field {
             SetField::TsFormat => {}
@@ -4816,6 +5187,22 @@ impl AppView {
                 if let Ok(v) = log_size.parse::<f32>() {
                     self.settings.log_font_size =
                         v.clamp(theme::FONT_SIZE_MIN, theme::FONT_SIZE_MAX);
+                }
+            }
+            SetField::CsvFontSize => {
+                if let Ok(v) = csv_size.parse::<f32>() {
+                    self.settings.csv.font_size =
+                        v.clamp(theme::FONT_SIZE_MIN, theme::FONT_SIZE_MAX);
+                }
+            }
+            SetField::CsvMaxRows => {
+                if let Ok(v) = csv_rows.parse::<usize>() {
+                    self.settings.csv.max_rows = v.max(1000);
+                }
+            }
+            SetField::CsvMaxMb => {
+                if let Ok(v) = csv_mb.parse::<u64>() {
+                    self.settings.csv.max_mb = v.clamp(1, 4096);
                 }
             }
             SetField::FontFamily => {
@@ -10699,15 +11086,15 @@ impl AppView {
                     .hover(|s| s.bg(theme::hex(pal.fill_hover)))
                     .on_click(cx.listener(move |v, _e, _w, cx| {
                         v.encoding_menu = None;
-                        let is_code = v
+                        let kind = v
                             .tabs
                             .get(v.active)
-                            .map(|t| t.code.is_some())
-                            .unwrap_or(false);
-                        if is_code {
-                            v.switch_code_encoding(v.active, choice.clone(), cx);
-                        } else {
-                            v.switch_source_encoding(v.active, choice.clone(), cx);
+                            .map(|t| t.view())
+                            .unwrap_or(DocView::Log);
+                        match kind {
+                            DocView::Csv => v.switch_csv_encoding(v.active, choice.clone(), cx),
+                            DocView::Code => v.switch_code_encoding(v.active, choice.clone(), cx),
+                            DocView::Log => v.switch_source_encoding(v.active, choice.clone(), cx),
                         }
                     }))
                     .child(
@@ -10736,8 +11123,8 @@ impl AppView {
 
         // 状态栏贴近窗口底部:菜单以点击点为锚向上展开;左边界防溢出
         let viewport = window.viewport_size();
-        let left = f32::from(x).min(f32::from(viewport.width) - 232.0).max(8.0);
-        let bottom = px((f32::from(viewport.height) - f32::from(y) + 6.0).max(8.0));
+        let left = x.min(f32::from(viewport.width) - 232.0).max(8.0);
+        let bottom = px((f32::from(viewport.height) - y + 6.0).max(8.0));
 
         Some(
             div()
@@ -12046,7 +12433,7 @@ impl AppView {
             return;
         };
         // 文本标签(代码/JSON)豁免:没有日志源就没有表格可言
-        if t.params.is_none() || t.code.is_some() {
+        if t.params.is_none() || t.is_code() {
             return;
         }
         t.table = !t.table;
@@ -13002,6 +13389,9 @@ impl AppView {
         let follow_level = settings.follow_prev_level;
         let fold_multi = settings.fold_multiline;
         let fold_n_e = d.fold_lines.clone();
+        let csv_font_e = d.csv_font_size.clone();
+        let csv_rows_e = d.csv_max_rows.clone();
+        let csv_mb_e = d.csv_max_mb.clone();
         let configs: Vec<(String, bool, bool, usize)> = settings
             .configs
             .iter()
@@ -14920,6 +15310,157 @@ impl AppView {
             ));
         }
 
+        // —— CSV/TSV 显示参数:只作新文档默认值,不影响已打开文档与日志视图 ——
+        let mut csv_cfg: Vec<(String, AnyElement)> = Vec::new();
+        {
+            // 分隔符:auto 表示按内容探测
+            let cur_delim = csv::Delimiter::parse(&settings.csv.delimiter);
+            let mut delim_row = div().flex().items_center().gap(px(6.0));
+            let mut opts: Vec<(&'static str, &'static str, bool)> = vec![(
+                "csv-delim-auto",
+                i18n::t("csv.delimiter.auto"),
+                cur_delim.is_none(),
+            )];
+            for d in csv::Delimiter::ALL {
+                opts.push((
+                    match d {
+                        csv::Delimiter::Comma => "csv-delim-comma",
+                        csv::Delimiter::Tab => "csv-delim-tab",
+                        csv::Delimiter::Semicolon => "csv-delim-semicolon",
+                        csv::Delimiter::Pipe => "csv-delim-pipe",
+                    },
+                    d.label(),
+                    cur_delim == Some(d),
+                ));
+            }
+            for (id, label, active) in opts {
+                let key = if id == "csv-delim-auto" {
+                    "auto".to_string()
+                } else {
+                    label.to_string()
+                };
+                delim_row = delim_row.child(
+                    host_btn(SharedString::from(id), label, active, pal).on_click(cx.listener(
+                        move |v, _e, _w, cx| {
+                            v.set_csv_delimiter(&key, cx);
+                        },
+                    )),
+                );
+            }
+            csv_cfg.push((
+                "默认分隔符 逗号 制表符 分号 竖线 csv delimiter".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.delimiter"),
+                    Some(i18n::t("settings.csv.delimiter.desc").into()),
+                    delim_row.into_any_element(),
+                ),
+            ));
+            // 表头策略
+            let cur_hdr = csv::HeaderMode::parse(&settings.csv.header);
+            let mut hdr_row = div().flex().items_center().gap(px(6.0));
+            for (id, label, mode) in [
+                (
+                    "csv-hdr-auto",
+                    i18n::t("csv.header.auto"),
+                    csv::HeaderMode::Auto,
+                ),
+                (
+                    "csv-hdr-always",
+                    i18n::t("csv.header.always"),
+                    csv::HeaderMode::Always,
+                ),
+                (
+                    "csv-hdr-never",
+                    i18n::t("csv.header.never"),
+                    csv::HeaderMode::Never,
+                ),
+            ] {
+                let key = mode.key().to_string();
+                hdr_row = hdr_row.child(
+                    host_btn(SharedString::from(id), label, cur_hdr == mode, pal).on_click(
+                        cx.listener(move |v, _e, _w, cx| {
+                            v.set_csv_header(&key, cx);
+                        }),
+                    ),
+                );
+            }
+            csv_cfg.push((
+                "默认表头 首行 总是 从不 csv header".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.header"),
+                    Some(i18n::t("settings.csv.header.desc").into()),
+                    hdr_row.into_any_element(),
+                ),
+            ));
+            csv_cfg.push((
+                "表格字号 字体 csv font".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.font"),
+                    Some(i18n::t("settings.csv.font.desc").into()),
+                    num_input(&csv_font_e, 100.0, "pt", pal),
+                ),
+            ));
+            csv_cfg.push((
+                "单元格自动换行 换行 csv wrap".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.wrap"),
+                    Some(i18n::t("settings.csv.wrap.desc").into()),
+                    switch_el("csv-set-wrap", settings.csv.wrap, pal)
+                        .on_click(cx.listener(|v, _e, _w, cx| v.toggle_csv_wrap(cx)))
+                        .into_any_element(),
+                ),
+            ));
+            csv_cfg.push((
+                "显示行号列 行号 csv row numbers".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.row_numbers"),
+                    Some(i18n::t("settings.csv.row_numbers.desc").into()),
+                    switch_el("csv-set-rownum", settings.csv.show_row_numbers, pal)
+                        .on_click(cx.listener(|v, _e, _w, cx| v.toggle_csv_row_numbers(cx)))
+                        .into_any_element(),
+                ),
+            ));
+            csv_cfg.push((
+                "行数上限 max rows csv 截断".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.max_rows"),
+                    Some(i18n::t("settings.csv.max_rows.desc").into()),
+                    num_input(&csv_rows_e, 154.0, i18n::t("unit.lines"), pal),
+                ),
+            ));
+            csv_cfg.push((
+                "字节上限 max mb csv 截断".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.max_mb"),
+                    Some(i18n::t("settings.csv.max_mb.desc").into()),
+                    num_input(&csv_mb_e, 134.0, "MB", pal),
+                ),
+            ));
+            csv_cfg.push((
+                "恢复默认 csv 重置".into(),
+                settings_row(
+                    pal,
+                    i18n::t("settings.csv.reset"),
+                    Some(i18n::t("settings.csv.reset.desc").into()),
+                    host_btn(
+                        SharedString::from("csv-set-reset"),
+                        i18n::t("settings.csv.reset"),
+                        false,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, w, cx| v.reset_csv_settings(w, cx)))
+                    .into_any_element(),
+                ),
+            ));
+        }
+
         // —— 分组数据:按分类/分组组织,搜索时跨分类过滤 ——
         type SettingsGroup = (
             usize,
@@ -14957,6 +15498,12 @@ impl AppView {
             (7, i18n::t("about.group.app"), about_rows, None),
             (7, i18n::t("about.group.links"), link_rows, github_action),
             (7, i18n::t("about.group.oss"), oss_rows, None),
+            (
+                SETTINGS_CSV_PAGE,
+                i18n::t("settings.group.csv"),
+                csv_cfg,
+                None,
+            ),
         ];
         let page_titles = [
             i18n::t("settings.group.appearance"),
@@ -14967,6 +15514,7 @@ impl AppView {
             i18n::t("common.connect"),
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
+            i18n::t("settings.group.csv"),
         ];
         let page_descs = [
             i18n::t("settings.section.appearance.desc"),
@@ -14977,9 +15525,10 @@ impl AppView {
             i18n::t("settings.section.connections.desc"),
             i18n::t("settings.section.shortcuts.desc"),
             i18n::t("settings.section.about.desc"),
+            i18n::t("settings.section.csv.desc"),
         ];
 
-        // —— 按分类聚合卡片:瀑布流里 8 个分类顺序堆叠,每个分类是一组连续卡片 ——
+        // —— 按分类聚合卡片:瀑布流里 9 个分类顺序堆叠,每个分类是一组连续卡片 ——
         // 非搜索态保留全部分类;搜索态同样全部分类参与(命中的卡片才保留),导航高亮首个命中分类
         let mut matched = 0usize;
         // 每个分类的卡片(含大标题在外层拼装),按 SETTINGS_PAGE_COUNT 对齐
@@ -16178,6 +16727,7 @@ impl AppView {
             i18n::t("common.connect"),
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
+            i18n::t("settings.group.csv"),
         ]
         .iter()
         .enumerate()
@@ -16373,6 +16923,55 @@ impl AppView {
     /// 默认自动换行(新标签页初始值):立即生效
     fn toggle_wrap_default(&mut self, cx: &mut Context<Self>) {
         self.settings.wrap = !self.settings.wrap;
+        self.settings_apply(false, cx);
+    }
+
+    /// CSV 默认分隔符(仅作为新文档默认值):改设置不影响已打开文档
+    fn set_csv_delimiter(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.settings.csv.delimiter = if csv::Delimiter::parse(key).is_some() {
+            key.to_string()
+        } else {
+            "auto".to_string()
+        };
+        self.settings_apply(false, cx);
+    }
+
+    /// CSV 默认表头策略(仅作为新文档默认值)
+    fn set_csv_header(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.settings.csv.header = csv::HeaderMode::parse(key).key().to_string();
+        self.settings_apply(false, cx);
+    }
+
+    /// CSV 单元格自动换行(默认值,新文档生效)
+    fn toggle_csv_wrap(&mut self, cx: &mut Context<Self>) {
+        self.settings.csv.wrap = !self.settings.csv.wrap;
+        self.settings_apply(false, cx);
+    }
+
+    /// CSV 行号列(默认值,新文档生效)
+    fn toggle_csv_row_numbers(&mut self, cx: &mut Context<Self>) {
+        self.settings.csv.show_row_numbers = !self.settings.csv.show_row_numbers;
+        self.settings_apply(false, cx);
+    }
+
+    /// CSV 设置恢复默认,并同步回设置页输入框
+    fn reset_csv_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.csv = crate::store::CsvSettings::default();
+        if let Some(d) = self.settings_panel.as_ref() {
+            let (f, r, m) = (
+                d.csv_font_size.clone(),
+                d.csv_max_rows.clone(),
+                d.csv_max_mb.clone(),
+            );
+            let (fv, rv, mv) = (
+                format_size(self.settings.csv.font_size),
+                self.settings.csv.max_rows.to_string(),
+                self.settings.csv.max_mb.to_string(),
+            );
+            f.update(cx, |s, cx| s.set_value(fv, window, cx));
+            r.update(cx, |s, cx| s.set_value(rv, window, cx));
+            m.update(cx, |s, cx| s.set_value(mv, window, cx));
+        }
         self.settings_apply(false, cx);
     }
 
@@ -16924,7 +17523,7 @@ impl AppView {
         // 来源色标列:只在时间线里出现
         let show_src = t0.timeline.as_ref().is_some_and(|m| !m.is_empty());
         // 折叠图标列只对真实日志源显示(代码/JSON/欢迎页没有多行记录概念)
-        let show_fold = t0.follow_level && t0.params.is_some() && t0.code.is_none();
+        let show_fold = t0.follow_level && t0.params.is_some() && t0.is_log();
         // 可用文本宽度:优先用滚动区实际宽度(首帧回退到窗口宽度)
         let viewport_w = {
             let w = self.list.bounds().size.width;
@@ -16951,7 +17550,7 @@ impl AppView {
         // 自动换行:增量测量每行的真实高度(每帧限量,未测到的先用估算)
         // 表格标志先算好:下面的测量对 tab 是可借用,不能在里面调 &self 的判定
         let table_on =
-            self.tabs[ti].table && self.tabs[ti].params.is_some() && self.tabs[ti].code.is_none();
+            self.tabs[ti].table && self.tabs[ti].params.is_some() && self.tabs[ti].is_log();
         {
             let tab = &mut self.tabs[ti];
             if wrap {
@@ -17076,7 +17675,7 @@ impl AppView {
         let show_ts = shows_time_column(t, self.settings.show_timestamps);
         let show_src = t.timeline.as_ref().is_some_and(|m| !m.is_empty());
         // 折叠图标列与 row_sizes 的列宽计算保持一致
-        let show_fold = t.follow_level && t.params.is_some() && t.code.is_none();
+        let show_fold = t.follow_level && t.params.is_some() && t.is_log();
         // 时区偏移每帧取一次,避免逐行查时区
         let ts_offset = if show_ts {
             crate::lines::local_offset_secs()
@@ -18050,6 +18649,3017 @@ impl AppView {
         cx.notify();
     }
 
+    /// CSV 文档切换编码:按新编码重新读取磁盘内容并按当前分隔符/表头重建模型
+    fn switch_csv_encoding(&mut self, ti: usize, choice: Option<String>, cx: &mut Context<Self>) {
+        self.csv_reload_text(ti, choice, false, cx);
+    }
+
+    /// 重新读取 CSV 文件并按 `choice` 解码重建模型(None = 自动检测);
+    /// `force` 为真时即便编码未变也重读(「重新加载」用)
+    fn csv_reload_text(
+        &mut self,
+        ti: usize,
+        choice: Option<String>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (path, current) = match self.tabs.get(ti).and_then(|t| t.csv_doc()) {
+            Some(d) => (d.path.clone(), d.encoding_choice.clone()),
+            None => return,
+        };
+        if !force && current == choice {
+            return;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(t) = self.tabs.get_mut(ti) {
+                    t.err = Some(i18n::tf("error.file_read", &[("e", e.to_string())]));
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let mut dec = crate::encoding::StreamDecoder::new(choice.as_deref());
+        let decoded = dec.push(&bytes, true);
+        // 解码器输出恒为合法 UTF-8(无效序列已替换)
+        let Ok(text) = String::from_utf8(decoded) else {
+            return;
+        };
+        let name = dec.encoding_name().unwrap_or("UTF-8");
+        let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        let header = crate::csv::HeaderMode::parse(&self.settings.csv.header);
+        let max_rows = self.settings.csv.max_rows.max(1);
+        let Some(t) = self.tabs.get_mut(ti) else {
+            return;
+        };
+        let res = match t.csv_doc_mut() {
+            Some(d) => d.reload(text, Some(bytes), name, bom, header, max_rows, d.truncated),
+            None => return,
+        };
+        match res {
+            Ok(()) => {
+                if let Some(d) = t.csv_doc_mut() {
+                    d.encoding_choice = choice.clone();
+                }
+                t.encoding_choice = choice;
+                t.err = None;
+                self.rows_cache.invalidate();
+            }
+            Err(e) => {
+                let (line, msg) = match e.split_once('|') {
+                    Some((l, m)) => (l.to_string(), m.to_string()),
+                    None => (String::new(), e.clone()),
+                };
+                t.err = Some(i18n::tf("csv.parse_error", &[("line", line), ("msg", msg)]));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 「覆盖确认」里的重新加载:丢弃本地改动,按当前编码重读磁盘
+    fn csv_reload_tab(&mut self, tab: u64, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ti) = self.tabs.iter().position(|t| t.id == tab) else {
+            return;
+        };
+        let choice = match self.tabs.get(ti).and_then(|t| t.csv_doc()) {
+            Some(d) => d.encoding_choice.clone(),
+            None => return,
+        };
+        self.confirm_overwrite = false;
+        self.csv_close_ask = None;
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.editing = None;
+            u.confirm = None;
+            u.rename = None;
+            u.hint = None;
+            u.sizes = None;
+        }
+        self.csv_reload_text(ti, choice, true, cx);
+    }
+
+    /// 关闭确认:保存后关闭标签
+    fn csv_save_then_close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.csv_save(window, cx);
+        let clean = self.csv_doc_of(id).is_some_and(|d| !d.dirty) && !self.confirm_overwrite;
+        if clean {
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.csv_close_ask = None;
+                self.close_tab(i, window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 关闭确认:放弃修改并关闭标签
+    fn csv_close_discard(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.csv_close_ask = None;
+        match self.tabs.iter().position(|t| t.id == id) {
+            Some(i) => self.close_tab(i, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    // —— CSV/TSV 文档视图:状态与编辑 ——
+
+    /// CSV 标签的界面状态(不存在则新建)
+    fn csv_ui_mut(&mut self, tab: u64) -> &mut CsvUi {
+        self.csv_ui.entry(tab).or_default()
+    }
+
+    /// 当前激活标签若是 CSV 文档,返回(标签下标, 标签 id)
+    fn active_csv(&self) -> Option<(usize, u64)> {
+        let ti = self.active.min(self.tabs.len().saturating_sub(1));
+        let t = self.tabs.get(ti)?;
+        t.csv.is_some().then_some((ti, t.id))
+    }
+
+    /// 按标签 id 取 CSV 文档(只读)
+    fn csv_doc_of(&self, tab: u64) -> Option<&crate::csv::CsvDoc> {
+        self.tabs.iter().find(|t| t.id == tab)?.csv_doc()
+    }
+
+    /// 按标签 id 取 CSV 文档(可变)
+    fn csv_doc_of_mut(&mut self, tab: u64) -> Option<&mut crate::csv::CsvDoc> {
+        self.tabs.iter_mut().find(|t| t.id == tab)?.csv_doc_mut()
+    }
+
+    /// CSV 文档的错误提示写入(标签级 err,状态栏/横幅展示)
+    fn csv_set_err(&mut self, tab: u64, msg: Option<String>) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            t.err = msg;
+        }
+    }
+
+    /// 模型或列宽变化后让行尺寸缓存失效
+    fn csv_touch(&mut self, tab: u64, cx: &mut Context<Self>) {
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.sizes = None;
+        }
+        cx.notify();
+    }
+
+    /// 文档是否处于可编辑态(编辑开关已打开且未被上限截断)
+    fn csv_editable(&self, tab: u64) -> bool {
+        self.csv_doc_of(tab)
+            .is_some_and(|d| d.editing && !d.truncated)
+    }
+
+    /// 在一次结构性编辑后收口:结束单元格会话、失效缓存
+    fn csv_after_edit(&mut self, tab: u64, cx: &mut Context<Self>) {
+        if let Some(d) = self.csv_doc_of_mut(tab) {
+            d.end_cell_session();
+        }
+        self.csv_touch(tab, cx);
+    }
+
+    /// 只读/编辑开关(截断时不可切)
+    fn csv_toggle_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let mut on = false;
+        if let Some(d) = self.csv_doc_of_mut(tab) {
+            if d.truncated {
+                return;
+            }
+            d.editing = !d.editing;
+            on = d.editing;
+        }
+        // 退出编辑态:丢弃就地编辑与会话
+        if !on {
+            if let Some(u) = self.csv_ui.get_mut(&tab) {
+                u.editing = None;
+            }
+            if let Some(d) = self.csv_doc_of_mut(tab) {
+                d.end_cell_session();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 表格 / 代码面板切换;切回表格时先把代码缓冲解析进模型
+    fn csv_set_pane(
+        &mut self,
+        pane: crate::csv::CsvPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        match pane {
+            crate::csv::CsvPane::Table => {
+                let buf = self
+                    .csv_doc_of(tab)
+                    .filter(|d| d.pane == crate::csv::CsvPane::Code)
+                    .and_then(|d| d.code_editor.as_ref())
+                    .map(|e| e.read(cx).value().to_string());
+                if let Some(text) = buf {
+                    let res = match self.csv_doc_of_mut(tab) {
+                        Some(d) => d.replace_from_text(&text),
+                        None => return,
+                    };
+                    if let Err(e) = res {
+                        let (line, msg) = split_parse_error(&e);
+                        let text = i18n::tf("csv.parse_error", &[("line", line), ("msg", msg)]);
+                        self.csv_set_err(tab, Some(text));
+                        cx.notify();
+                        // 解析失败:留在代码面板
+                        return;
+                    }
+                }
+                if let Some(d) = self.csv_doc_of_mut(tab) {
+                    d.pane = crate::csv::CsvPane::Table;
+                }
+                self.csv_touch(tab, cx);
+            }
+            crate::csv::CsvPane::Code => {
+                if self
+                    .csv_doc_of(tab)
+                    .is_some_and(|d| d.pane != crate::csv::CsvPane::Code)
+                {
+                    let text = self
+                        .csv_doc_of(tab)
+                        .map(|d| d.editor_text())
+                        .unwrap_or_default();
+                    let ed = match self.csv_doc_of(tab).and_then(|d| d.code_editor.clone()) {
+                        Some(ed) => {
+                            ed.update(cx, |s, cx| s.set_value(text, window, cx));
+                            ed
+                        }
+                        None => {
+                            let ed = cx.new(|cx| EditorState::new(window, cx));
+                            ed.update(cx, |s, cx| s.set_value(text, window, cx));
+                            ed
+                        }
+                    };
+                    if let Some(d) = self.csv_doc_of_mut(tab) {
+                        d.code_editor = Some(ed);
+                        d.pane = crate::csv::CsvPane::Code;
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// 撤销表格编辑
+    fn csv_undo(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        if let Some(d) = self.csv_doc_of_mut(tab) {
+            d.undo();
+        }
+        self.csv_after_edit(tab, cx);
+    }
+
+    /// 重做表格编辑
+    fn csv_redo(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        if let Some(d) = self.csv_doc_of_mut(tab) {
+            d.redo();
+        }
+        self.csv_after_edit(tab, cx);
+    }
+
+    /// 保存失败的用户可读文案
+    fn csv_save_error_text(e: &crate::csv::SaveError) -> String {
+        match e {
+            crate::csv::SaveError::Unencodable { row, col, encoding } => i18n::tf(
+                "csv.save_unencodable",
+                &[
+                    ("row", (row + 1).to_string()),
+                    ("col", (col + 1).to_string()),
+                    ("enc", encoding.clone()),
+                ],
+            ),
+            crate::csv::SaveError::Io(m) => i18n::tf("error.save_failed", &[("e", m.clone())]),
+        }
+    }
+
+    /// 保存 CSV 文档:磁盘上已被外部改动时先确认
+    fn csv_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        // 代码面板:先把缓冲解析进模型(失败则只报错,不落盘)
+        let buf = self
+            .csv_doc_of(tab)
+            .filter(|d| d.pane == crate::csv::CsvPane::Code)
+            .and_then(|d| d.code_editor.as_ref())
+            .map(|e| e.read(cx).value().to_string());
+        if let Some(text) = buf {
+            let res = match self.csv_doc_of_mut(tab) {
+                Some(d) => d.replace_from_text(&text),
+                None => return,
+            };
+            if let Err(e) = res {
+                let (line, msg) = split_parse_error(&e);
+                let text = i18n::tf("csv.parse_error", &[("line", line), ("msg", msg)]);
+                self.csv_set_err(tab, Some(text));
+                cx.notify();
+                return;
+            }
+        }
+        if self
+            .csv_doc_of(tab)
+            .is_some_and(|d| d.externally_modified())
+            && !self.confirm_overwrite
+        {
+            self.confirm_overwrite = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_overwrite = false;
+        let res = match self.csv_doc_of_mut(tab) {
+            Some(d) => {
+                d.end_cell_session();
+                d.save()
+            }
+            None => return,
+        };
+        match res {
+            Ok(()) => {
+                self.csv_set_err(tab, None);
+                // 代码面板同步为保存后的文本(序列化结果)
+                if let Some(d) = self.csv_doc_of_mut(tab) {
+                    if let Some(ed) = d.code_editor.clone() {
+                        let text = d.editor_text();
+                        ed.update(cx, |s, cx| s.set_value(text, window, cx));
+                    }
+                }
+                self.csv_touch(tab, cx);
+            }
+            Err(e) => {
+                let text = Self::csv_save_error_text(&e);
+                self.csv_set_err(tab, Some(text));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 覆盖写确认按钮(保存前发现磁盘被外部改动)
+    fn csv_save_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_overwrite = false;
+        self.csv_save(window, cx);
+    }
+
+    /// 当前单元格(优先光标,其次选区左上角)
+    fn csv_cursor_cell(&self, tab: u64) -> Option<CsvCell> {
+        let ui = self.csv_ui.get(&tab)?;
+        ui.cursor
+    }
+
+    /// 选区覆盖的模型行 id
+    fn csv_selected_row_ids(&self, tab: u64) -> Vec<crate::csv::RowId> {
+        let (Some(d), Some(u)) = (self.csv_doc_of(tab), self.csv_ui.get(&tab)) else {
+            return Vec::new();
+        };
+        match Self::csv_rect(d, u) {
+            Some((r0, r1, _, _)) => (r0..=r1).filter_map(|r| d.row_id_at(r)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 复制命中的整行(按可见列拼 TSV)
+    fn csv_copy_row(&mut self, at: Option<gpui_kit::Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some(text) = ({
+            let Some(d) = self.csv_doc_of(tab) else {
+                return;
+            };
+            let Some(cur) = self.csv_cursor_cell(tab) else {
+                return;
+            };
+            let cols = d.visible_columns();
+            (!cols.is_empty()).then(|| d.copy_tsv(&[cur.row], &cols))
+        }) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(at) = at {
+            self.show_toast(i18n::t("csv.copied"), at, cx);
+        }
+    }
+
+    /// 复制命中的整列(按可见行拼 TSV)
+    fn csv_copy_col(&mut self, at: Option<gpui_kit::Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some(text) = ({
+            let Some(d) = self.csv_doc_of(tab) else {
+                return;
+            };
+            let Some(cur) = self.csv_cursor_cell(tab) else {
+                return;
+            };
+            let rows: Vec<usize> = d.visible_rows().to_vec();
+            (!rows.is_empty()).then(|| d.copy_tsv(&rows, &[cur.col]))
+        }) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(at) = at {
+            self.show_toast(i18n::t("csv.copied"), at, cx);
+        }
+    }
+
+    /// 插入行:`at = None` 追加到末尾,否则插到该模型下标之前
+    fn csv_insert_row(&mut self, at: Option<usize>, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let ix = at.unwrap_or_else(|| self.csv_doc_of(tab).map(|d| d.row_count()).unwrap_or(0));
+        let added = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.insert_rows(ix, 1),
+            None => return,
+        };
+        if added.is_empty() {
+            return;
+        }
+        // 新增行若被当前筛选隐藏,状态栏给出提示(否则用户以为没插入成功)
+        let hidden_by_filter = added
+            .first()
+            .and_then(|id| self.csv_doc_of(tab).and_then(|d| d.row_index(*id)))
+            .is_some_and(|rix| self.csv_doc_of(tab).is_some_and(|d| !d.row_visible(rix)));
+        self.csv_ui_mut(tab).hint = if hidden_by_filter {
+            Some(i18n::t("csv.hint.row_hidden").to_string())
+        } else {
+            None
+        };
+        // 新行落在插入点,跟随光标到该行首列
+        if let (Some(new), Some(d)) = (added.first().copied(), self.csv_doc_of(tab)) {
+            if let Some(rix) = d.row_index(new) {
+                let col = self
+                    .csv_cursor_cell(tab)
+                    .map(|c| c.col)
+                    .unwrap_or(0)
+                    .min(d.column_count().saturating_sub(1));
+                let ui = self.csv_ui_mut(tab);
+                ui.cursor = Some(CsvCell { row: rix, col });
+                ui.anchor = ui.cursor;
+            }
+        }
+        self.csv_after_edit(tab, cx);
+    }
+
+    /// 删除选中行:多行先二次确认
+    fn csv_request_delete_rows(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let ids = self.csv_selected_row_ids(tab);
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() == 1 {
+            let removed = match self.csv_doc_of_mut(tab) {
+                Some(d) => d.delete_rows(&ids),
+                None => return,
+            };
+            if removed > 0 {
+                self.csv_clear_selection(tab);
+                self.csv_after_edit(tab, cx);
+            }
+            return;
+        }
+        let ui = self.csv_ui_mut(tab);
+        ui.confirm = Some(CsvConfirm::DeleteRows(ids));
+        cx.notify();
+    }
+
+    /// 插入列:插到选中列左侧 / 右侧
+    fn csv_insert_column(&mut self, left: bool, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let Some(cur) = self.csv_cursor_cell(tab) else {
+            return;
+        };
+        let at = if left { cur.col } else { cur.col + 1 };
+        let (id, ix) = match self.csv_doc_of_mut(tab) {
+            Some(d) => {
+                let id = d.insert_column(at, None);
+                (id, d.column_index(id))
+            }
+            None => return,
+        };
+        // 新列默认空表头:按「列N」自动命名(与列显隐菜单的展示口径一致)
+        if let Some(ix) = ix {
+            let name = i18n::tf("csv.column_unnamed", &[("n", (ix + 1).to_string())]);
+            if let Some(d) = self.csv_doc_of_mut(tab) {
+                let _ = d.rename_column(ix, &name);
+            }
+            let ui = self.csv_ui_mut(tab);
+            ui.cursor = Some(CsvCell {
+                row: cur.row,
+                col: ix,
+            });
+            ui.anchor = ui.cursor;
+        }
+        let _ = id;
+        self.csv_after_edit(tab, cx);
+    }
+
+    /// 左移 / 右移选中列(`dir` 为 -1 / +1)
+    fn csv_move_column(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let Some(cur) = self.csv_cursor_cell(tab) else {
+            return;
+        };
+        let to = cur.col as i32 + dir;
+        if to < 0 {
+            return;
+        }
+        let to = to as usize;
+        let moved = match self.csv_doc_of_mut(tab) {
+            Some(d) => to < d.column_count() && d.move_column(cur.col, to),
+            None => return,
+        };
+        if !moved {
+            return;
+        }
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.cursor = Some(CsvCell {
+                row: cur.row,
+                col: to,
+            });
+            u.anchor = u.cursor;
+        }
+        self.csv_after_edit(tab, cx);
+    }
+
+    /// 删除列:列内还有数据时先二次确认
+    fn csv_request_delete_column(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let Some(cur) = self.csv_cursor_cell(tab) else {
+            return;
+        };
+        let has_data = self
+            .csv_doc_of(tab)
+            .is_some_and(|d| (0..d.row_count()).any(|r| !d.cell(r, cur.col).is_empty()));
+        if has_data {
+            let ui = self.csv_ui_mut(tab);
+            ui.confirm = Some(CsvConfirm::DeleteColumn(cur.col));
+            cx.notify();
+            return;
+        }
+        self.csv_delete_column_now(cur.col, cx);
+    }
+
+    /// 立即删除某列(已确认)
+    fn csv_delete_column_now(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let ok = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.delete_column(ix),
+            None => return,
+        };
+        if !ok {
+            return;
+        }
+        if let Some(d) = self.csv_doc_of(tab) {
+            let col = ix.min(d.column_count().saturating_sub(1));
+            let row = self
+                .csv_cursor_cell(tab)
+                .map(|c| c.row)
+                .unwrap_or(0)
+                .min(d.row_count().saturating_sub(1));
+            let ui = self.csv_ui_mut(tab);
+            ui.cursor = Some(CsvCell { row, col });
+            ui.anchor = ui.cursor;
+        }
+        self.csv_after_edit(tab, cx);
+    }
+
+    /// 执行待确认操作
+    fn csv_confirm_apply(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some(pending) = self.csv_ui.get_mut(&tab).and_then(|u| u.confirm.take()) else {
+            return;
+        };
+        match pending {
+            CsvConfirm::DeleteRows(ids) => {
+                let removed = match self.csv_doc_of_mut(tab) {
+                    Some(d) => d.delete_rows(&ids),
+                    None => return,
+                };
+                if removed > 0 {
+                    self.csv_clear_selection(tab);
+                    self.csv_after_edit(tab, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            CsvConfirm::DeleteColumn(ix) => self.csv_delete_column_now(ix, cx),
+        }
+    }
+
+    /// 打开列重命名输入框
+    fn csv_begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let Some(cur) = self.csv_cursor_cell(tab) else {
+            return;
+        };
+        let init = self
+            .csv_doc_of(tab)
+            .map(|d| d.column_name(cur.col).to_string())
+            .unwrap_or_default();
+        let ed =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("csv.rename.placeholder")));
+        if !init.is_empty() {
+            ed.update(cx, |s, cx| s.set_value(init, window, cx));
+        }
+        let h = ed.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+        cx.subscribe_in(&ed, window, |v, _e, ev: &InputEvent, w, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                v.csv_commit_rename(w, cx);
+            }
+        })
+        .detach();
+        let ui = self.csv_ui_mut(tab);
+        ui.rename = Some((cur.col, ed));
+        cx.notify();
+    }
+
+    /// 提交列重命名(空名自动命名「列N」,重名给出提示)
+    fn csv_commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some((ix, ed)) = self.csv_ui.get_mut(&tab).and_then(|u| u.rename.take()) else {
+            return;
+        };
+        let mut name = ed.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            name = i18n::tf("csv.column_unnamed", &[("n", (ix + 1).to_string())]);
+        }
+        let res = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.rename_column(ix, &name),
+            None => return,
+        };
+        let h = self.focus_handle.clone();
+        window.focus(&h, cx);
+        match res {
+            Ok(()) => self.csv_touch(tab, cx),
+            Err(e) => {
+                let msg = if e == "duplicate" {
+                    i18n::t("csv.column_duplicate").to_string()
+                } else {
+                    i18n::t("columns.name_required").to_string()
+                };
+                self.csv_set_err(tab, Some(msg));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 取消列重命名
+    fn csv_cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, tab)) = self.active_csv() {
+            if let Some(u) = self.csv_ui.get_mut(&tab) {
+                u.rename = None;
+            }
+        }
+        let h = self.focus_handle.clone();
+        window.focus(&h, cx);
+        cx.notify();
+    }
+
+    /// 清空选区与光标
+    fn csv_clear_selection(&mut self, tab: u64) {
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.anchor = None;
+            u.cursor = None;
+        }
+    }
+
+    /// CSV 视图的快捷键:命中返回 true(不再走日志/代码快捷键)
+    fn csv_handle_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &e.keystroke;
+        let Some((_, tab)) = self.active_csv() else {
+            return false;
+        };
+        let ui_state = self.csv_ui.get(&tab);
+        let editing = ui_state.is_some_and(|u| u.editing.is_some());
+        let renaming = ui_state.is_some_and(|u| u.rename.is_some());
+        // 就地编辑/重命名中:按键交给输入框,只吞 Esc 取消与 Tab 提交并横向移动
+        if editing || renaming {
+            if ks.key == "escape" {
+                if editing {
+                    self.csv_cancel_edit(window, cx);
+                } else {
+                    self.csv_cancel_rename(window, cx);
+                }
+                return true;
+            }
+            if editing && ks.key == "tab" {
+                let dir = if ks.modifiers.shift { -1 } else { 1 };
+                self.csv_commit_edit(false, window, cx);
+                self.csv_move_cursor(0, dir, false, cx);
+                return true;
+            }
+            return false;
+        }
+        if ks.key == "escape" {
+            let has_menu = ui_state.is_some_and(|u| {
+                u.delim_menu.is_some()
+                    || u.cols_menu.is_some()
+                    || u.filter.is_some()
+                    || u.ctx.is_some()
+                    || u.confirm.is_some()
+            });
+            let has_sel = ui_state.is_some_and(|u| u.cursor.is_some());
+            if self.encoding_menu.is_some() {
+                self.close_encoding_menu();
+                return true;
+            }
+            if has_menu {
+                if let Some(u) = self.csv_ui.get_mut(&tab) {
+                    u.ctx = None;
+                    u.confirm = None;
+                }
+                self.csv_close_menus();
+                cx.notify();
+                return true;
+            }
+            if has_sel {
+                self.csv_clear_selection(tab);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        let sec = ks.modifiers.secondary(cx);
+        let shift = ks.modifiers.shift;
+        match ks.key.as_str() {
+            // 表格内移动单元格
+            "tab" if !sec => {
+                self.csv_move_cursor(0, if shift { -1 } else { 1 }, false, cx);
+                true
+            }
+            "enter" => {
+                if let Some(cur) = self.csv_cursor_cell(tab) {
+                    if self.csv_editable(tab) {
+                        self.csv_begin_edit(cur, window, cx);
+                    }
+                }
+                true
+            }
+            "z" if sec => {
+                if shift {
+                    self.csv_redo(cx);
+                } else {
+                    self.csv_undo(cx);
+                }
+                true
+            }
+            "e" if sec => {
+                self.csv_toggle_edit(cx);
+                true
+            }
+            "s" if sec => {
+                self.csv_save(window, cx);
+                true
+            }
+            "f" if sec => {
+                // 打开并聚焦当前列的过滤输入框
+                let (ix, pos) = match (self.csv_cursor_cell(tab), self.csv_ui.get(&tab)) {
+                    (Some(cur), Some(u)) => (Some(cur.col), u.last.unwrap_or((260.0, 150.0))),
+                    _ => (None, (260.0, 150.0)),
+                };
+                let ix = ix.or_else(|| {
+                    self.csv_doc_of(tab)
+                        .and_then(|d| d.visible_columns().first().copied())
+                });
+                if let Some(ix) = ix {
+                    self.csv_open_filter_menu(ix, pos.0, pos.1, window, cx);
+                }
+                true
+            }
+            "a" if sec => {
+                // 全选:覆盖全部可见行与可见列
+                if let Some(d) = self.csv_doc_of(tab) {
+                    let (r0, r1) = match (d.visible_rows().first(), d.visible_rows().last()) {
+                        (Some(a), Some(b)) => (Some(*a), Some(*b)),
+                        _ => (None, None),
+                    };
+                    let (c0, c1) = match (d.visible_columns().first(), d.visible_columns().last()) {
+                        (Some(a), Some(b)) => (Some(*a), Some(*b)),
+                        _ => (None, None),
+                    };
+                    if let (Some(r0), Some(r1), Some(c0), Some(c1)) = (r0, r1, c0, c1) {
+                        let ui = self.csv_ui_mut(tab);
+                        ui.anchor = Some(CsvCell { row: r0, col: c0 });
+                        ui.cursor = Some(CsvCell { row: r1, col: c1 });
+                    }
+                }
+                cx.notify();
+                true
+            }
+            "c" if sec => {
+                self.csv_copy(None, cx);
+                true
+            }
+            "v" if sec => {
+                self.csv_paste(cx);
+                true
+            }
+            // 方向键在可见行列之间移动(Shift 扩展选区)
+            "up" => {
+                self.csv_move_cursor(-1, 0, shift, cx);
+                true
+            }
+            "down" => {
+                self.csv_move_cursor(1, 0, shift, cx);
+                true
+            }
+            "left" => {
+                self.csv_move_cursor(0, -1, shift, cx);
+                true
+            }
+            "right" => {
+                self.csv_move_cursor(0, 1, shift, cx);
+                true
+            }
+            _ => {
+                // 直接键入进入编辑:以敲入的字符为初值
+                if !sec && !ks.modifiers.control && !ks.modifiers.alt {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                            if let Some(cur) = self.csv_cursor_cell(tab) {
+                                if self.csv_editable(tab) {
+                                    self.csv_begin_edit_with(cur, ch, window, cx);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// 清除全部列过滤
+    fn csv_clear_filters(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if let Some(d) = self.csv_doc_of_mut(tab) {
+            d.clear_filters();
+        }
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.filter = None;
+            u.filter_input = None;
+        }
+        self.csv_touch(tab, cx);
+    }
+
+    /// 列显隐切换(隐藏列仍写回文件)
+    fn csv_toggle_column(&mut self, col: crate::csv::ColumnId, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if let Some(d) = self.csv_doc_of_mut(tab) {
+            let hidden = d.is_hidden(col);
+            d.set_hidden(col, !hidden);
+        }
+        self.csv_touch(tab, cx);
+    }
+
+    /// 切换当前文档的分隔符(按新分隔符重新解析当前文本)
+    fn csv_set_delimiter(&mut self, dlm: crate::csv::Delimiter, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let (text, bytes, enc, bom, truncated) = match self.csv_doc_of(tab) {
+            Some(d) => (
+                if d.dirty {
+                    d.to_text()
+                } else {
+                    d.editor_text()
+                },
+                // 文本已重新序列化时不能保留原始字节,否则保存会写回旧内容
+                if d.dirty {
+                    None
+                } else {
+                    d.original_bytes.clone()
+                },
+                d.encoding,
+                d.bom,
+                d.truncated,
+            ),
+            None => return,
+        };
+        let header = crate::csv::HeaderMode::parse(&self.settings.csv.header);
+        let max_rows = self.settings.csv.max_rows.max(1);
+        let res = match self.csv_doc_of_mut(tab) {
+            Some(d) => {
+                d.delimiter = dlm;
+                d.reload(text, bytes, enc, bom, header, max_rows, truncated)
+            }
+            None => return,
+        };
+        match res {
+            Ok(()) => {
+                if let Some(u) = self.csv_ui.get_mut(&tab) {
+                    u.sizes = None;
+                    u.cursor = None;
+                    u.anchor = None;
+                    u.editing = None;
+                }
+                self.csv_set_err(tab, None);
+                cx.notify();
+            }
+            Err(e) => {
+                let (line, msg) = split_parse_error(&e);
+                let text = i18n::tf("csv.parse_error", &[("line", line), ("msg", msg)]);
+                self.csv_set_err(tab, Some(text));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 首行表头开关(按相反策略重新解析)
+    fn csv_toggle_header(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let (text, bytes, enc, bom, truncated, has_header) = match self.csv_doc_of(tab) {
+            Some(d) => (
+                if d.dirty {
+                    d.to_text()
+                } else {
+                    d.editor_text()
+                },
+                if d.dirty {
+                    None
+                } else {
+                    d.original_bytes.clone()
+                },
+                d.encoding,
+                d.bom,
+                d.truncated,
+                d.has_header,
+            ),
+            None => return,
+        };
+        let header = if has_header {
+            crate::csv::HeaderMode::Never
+        } else {
+            crate::csv::HeaderMode::Always
+        };
+        let max_rows = self.settings.csv.max_rows.max(1);
+        let res = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.reload(text, bytes, enc, bom, header, max_rows, truncated),
+            None => return,
+        };
+        match res {
+            Ok(()) => {
+                if let Some(u) = self.csv_ui.get_mut(&tab) {
+                    u.sizes = None;
+                    u.cursor = None;
+                    u.anchor = None;
+                    u.editing = None;
+                }
+                self.csv_set_err(tab, None);
+                cx.notify();
+            }
+            Err(e) => {
+                let (line, msg) = split_parse_error(&e);
+                let text = i18n::tf("csv.parse_error", &[("line", line), ("msg", msg)]);
+                self.csv_set_err(tab, Some(text));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 选区矩形(源行区间, 源列区间);无光标时返回 None
+    fn csv_rect(d: &crate::csv::CsvDoc, ui: &CsvUi) -> Option<(usize, usize, usize, usize)> {
+        if d.row_count() == 0 || d.column_count() == 0 {
+            return None;
+        }
+        let cur = ui.cursor.or(ui.anchor)?;
+        let anc = ui.anchor.unwrap_or(cur);
+        let mut r0 = cur.row.min(anc.row);
+        let mut r1 = cur.row.max(anc.row);
+        let mut c0 = cur.col.min(anc.col);
+        let mut c1 = cur.col.max(anc.col);
+        r0 = r0.min(d.row_count() - 1);
+        r1 = r1.min(d.row_count() - 1);
+        c0 = c0.min(d.column_count() - 1);
+        c1 = c1.min(d.column_count() - 1);
+        Some((r0, r1, c0, c1))
+    }
+
+    /// 复制选区为 TSV(只取可见行/列,隐藏列与过滤掉的行不参与)
+    fn csv_copy(&mut self, at: Option<gpui_kit::Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some(text) = ({
+            let Some(d) = self.csv_doc_of(tab) else {
+                return;
+            };
+            let Some(ui) = self.csv_ui.get(&tab) else {
+                return;
+            };
+            let rect = Self::csv_rect(d, ui);
+            rect.map(|(r0, r1, c0, c1)| {
+                let rows: Vec<usize> = d
+                    .visible_rows()
+                    .iter()
+                    .copied()
+                    .filter(|r| *r >= r0 && *r <= r1)
+                    .collect();
+                let cols: Vec<usize> = d
+                    .visible_columns()
+                    .into_iter()
+                    .filter(|c| *c >= c0 && *c <= c1)
+                    .collect();
+                (!rows.is_empty() && !cols.is_empty()).then(|| d.copy_tsv(&rows, &cols))
+            })
+        })
+        .flatten() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(at) = at {
+            self.show_toast(i18n::t("csv.copied"), at, cx);
+        }
+    }
+
+    /// 以当前单元格为锚点粘贴 TSV(需要编辑态)
+    fn csv_paste(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let Some(cell) = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.cursor)
+            .or(Some(CsvCell { row: 0, col: 0 }))
+        else {
+            return;
+        };
+        let changed = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.paste_tsv(cell.row, cell.col, &text),
+            None => return,
+        };
+        if changed {
+            self.csv_after_edit(tab, cx);
+        }
+    }
+
+    /// 点击单元格:选中并（可选）扩展选区
+    fn csv_click_cell(&mut self, cell: CsvCell, extend: bool, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        // 切换单元格即结束上一格的编辑会话(连续编辑同一格才合并撤销)
+        let same = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.cursor)
+            .is_some_and(|c| c.row == cell.row && c.col == cell.col);
+        if !same {
+            if let Some(d) = self.csv_doc_of_mut(tab) {
+                d.end_cell_session();
+            }
+        }
+        let ui = self.csv_ui_mut(tab);
+        if !extend || ui.anchor.is_none() {
+            ui.anchor = Some(cell);
+        }
+        ui.cursor = Some(cell);
+        cx.notify();
+    }
+
+    /// 单元格就地编辑:进入编辑态
+    fn csv_begin_edit(&mut self, cell: CsvCell, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        let init = self
+            .csv_doc_of(tab)
+            .map(|d| d.cell(cell.row, cell.col).to_string())
+            .unwrap_or_default();
+        let ed = cx.new(|cx| InputState::new(window, cx));
+        ed.update(cx, |s, cx| s.set_value(init, window, cx));
+        let h = ed.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+        // 回车提交、失焦提交(取消走 Esc,在 handle_key 里处理)
+        cx.subscribe_in(&ed, window, |v, _e, ev: &InputEvent, w, cx| match ev {
+            InputEvent::PressEnter { .. } => v.csv_commit_edit(true, w, cx),
+            InputEvent::Blur => v.csv_commit_edit(false, w, cx),
+            _ => {}
+        })
+        .detach();
+        self.csv_ui_mut(tab).editing = Some((cell, ed));
+        cx.notify();
+    }
+
+    /// 直接键入进入编辑:以敲入的首个字符作为初值
+    fn csv_begin_edit_with(
+        &mut self,
+        cell: CsvCell,
+        ch: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.csv_begin_edit(cell, window, cx);
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let ed = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.editing.as_ref())
+            .filter(|(c, _)| *c == cell)
+            .map(|(_, ed)| ed.clone());
+        if let Some(ed) = ed {
+            let ch = ch.to_string();
+            ed.update(cx, |st, cx| st.set_value(ch, window, cx));
+        }
+    }
+
+    /// 提交就地编辑(保留会话:连续编辑同一单元格合并成一条撤销)
+    fn csv_commit_edit(&mut self, advance: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some((cell, ed)) = self.csv_ui.get_mut(&tab).and_then(|u| u.editing.take()) else {
+            return;
+        };
+        let value = ed.read(cx).value().to_string();
+        let changed = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.set_cell(cell.row, cell.col, &value, true),
+            None => return,
+        };
+        let h = self.focus_handle.clone();
+        window.focus(&h, cx);
+        if changed {
+            self.csv_touch(tab, cx);
+        } else {
+            cx.notify();
+        }
+        // Enter 提交后按当前筛选下移到下一个可见单元格
+        if advance {
+            self.csv_move_cursor(1, 0, false, cx);
+        }
+    }
+
+    /// 取消就地编辑
+    fn csv_cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.editing = None;
+        }
+        let h = self.focus_handle.clone();
+        window.focus(&h, cx);
+        cx.notify();
+    }
+
+    /// 键盘导航:在可见行列之间移动当前单元格
+    fn csv_move_cursor(&mut self, drow: i32, dcol: i32, extend: bool, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let (rows, cols, cur) = {
+            let Some(d) = self.csv_doc_of(tab) else {
+                return;
+            };
+            let rows: Vec<usize> = d.visible_rows().to_vec();
+            let cols = d.visible_columns();
+            let cur = self.csv_ui.get(&tab).and_then(|u| u.cursor);
+            (rows, cols, cur)
+        };
+        if rows.is_empty() || cols.is_empty() {
+            return;
+        }
+        let start = cur.unwrap_or(CsvCell {
+            row: rows[0],
+            col: cols[0],
+        });
+        let ri = rows
+            .iter()
+            .position(|r| *r == start.row)
+            .unwrap_or(0)
+            .saturating_add_signed(drow as isize)
+            .min(rows.len() - 1);
+        let ci = cols
+            .iter()
+            .position(|c| *c == start.col)
+            .unwrap_or(0)
+            .saturating_add_signed(dcol as isize)
+            .min(cols.len() - 1);
+        let cell = CsvCell {
+            row: rows[ri],
+            col: cols[ci],
+        };
+        let same = cur.is_some_and(|c| c.row == cell.row && c.col == cell.col);
+        if !same {
+            if let Some(d) = self.csv_doc_of_mut(tab) {
+                d.end_cell_session();
+            }
+        }
+        let ui = self.csv_ui_mut(tab);
+        if !extend || ui.anchor.is_none() {
+            ui.anchor = Some(cell);
+        }
+        ui.cursor = Some(cell);
+        // 让当前行保持在视口内
+        if drow != 0 {
+            if let Some(u) = self.csv_ui.get(&tab) {
+                u.list.scroll_to_item(ri, ScrollStrategy::Nearest);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 行尺寸缓存签名:可见行数 + 换行/字号/列宽总和(模型变更由 `sizes = None` 直接失效)
+    fn csv_sizes_sig(rows: usize, wrap: bool, font: f32, total_w: f32) -> u64 {
+        let mut h: u64 = rows as u64;
+        h = h.wrapping_mul(31).wrapping_add(wrap as u64);
+        h = h.wrapping_mul(31).wrapping_add(font.to_bits() as u64);
+        h = h.wrapping_mul(31).wrapping_add(total_w.to_bits() as u64);
+        h
+    }
+
+    // ---------- CSV/TSV 文档视图:几何 ----------
+
+    /// 行号列宽
+    const CSV_ROWNUM_W: f32 = 52.0;
+
+    /// 计算列几何:可见列宽 + 行号列 + 内容总宽(每帧只算一次)
+    fn csv_layout(d: &csv::CsvDoc, row_numbers: bool, font: f32, row_h: f32) -> CsvLayout {
+        let row_num_w = if row_numbers { Self::CSV_ROWNUM_W } else { 0.0 };
+        let mut cols = Vec::with_capacity(d.columns.len());
+        let mut x = row_num_w;
+        for ix in d.visible_columns() {
+            let Some(id) = d.column_id_at(ix) else {
+                continue;
+            };
+            let w = d.column_width(ix);
+            cols.push((id, ix, w, x));
+            x += w;
+        }
+        CsvLayout {
+            cols,
+            row_num_w,
+            total_w: x.max(1.0),
+            row_h,
+            header_h: (row_h + 8.0).max(28.0),
+            font,
+        }
+    }
+
+    /// 单行高:不换行时固定行高,换行时按各单元格估算取最大
+    fn csv_row_height(d: &csv::CsvDoc, row_ix: usize, layout: &CsvLayout, wrap: bool) -> f32 {
+        if !wrap {
+            return layout.row_h;
+        }
+        let char_w = (layout.font * 0.6).max(1.0);
+        let mut h = layout.row_h;
+        for (_, ix, w, _) in &layout.cols {
+            let text = d.cell(row_ix, *ix);
+            h = h.max(estimate_row_height(
+                text,
+                (w - 12.0).max(16.0),
+                char_w,
+                layout.row_h,
+            ));
+        }
+        h
+    }
+
+    /// 计算全部可见行的尺寸(虚拟列表只取高度,宽度统一为内容总宽)
+    fn csv_compute_sizes(&self, tab: u64, layout: &CsvLayout, wrap: bool) -> Vec<Size<Pixels>> {
+        let Some(d) = self.csv_doc_of(tab) else {
+            return Vec::new();
+        };
+        let w = px(layout.total_w);
+        d.visible_rows()
+            .iter()
+            .map(|src| Size {
+                width: w,
+                height: px(Self::csv_row_height(d, *src, layout, wrap)),
+            })
+            .collect()
+    }
+
+    // ---------- CSV/TSV 文档视图:渲染 ----------
+
+    /// CSV 工具栏文字按钮(与日志工具栏图标按钮同高)
+    fn csv_text_btn(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        enabled: bool,
+        pal: &'static Palette,
+    ) -> Stateful<Div> {
+        let color = if !enabled {
+            theme::hexa(pal.text3, 0.45)
+        } else if active {
+            theme::hex(pal.primary)
+        } else {
+            theme::hex(pal.text1)
+        };
+        let mut d = div()
+            .id(id)
+            .h(px(24.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .rounded(px(4.0))
+            .text_size(px(theme::scaled(11.5)))
+            .text_color(color)
+            .bg(if active {
+                theme::hexa(pal.primary, 0.12)
+            } else {
+                gpui_kit::transparent_black()
+            });
+        if enabled {
+            d = d
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(theme::hex(pal.fill_hover)));
+        }
+        d.child(label.into())
+    }
+
+    /// CSV 工具栏:类型徽标、表格|代码、只读/编辑、分隔符、表头、列显隐、撤销/重做/保存
+    fn render_csv_toolbar(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let Some((_, tab)) = self.active_csv() else {
+            return div().into_any_element();
+        };
+        // 先取完渲染数据(不可变借用),再挂监听
+        let info = self.csv_doc_of(tab).map(|d| {
+            (
+                d.delimiter,
+                d.has_header,
+                d.editing,
+                d.pane,
+                d.truncated,
+                d.dirty,
+                d.can_undo(),
+                d.can_redo(),
+                d.filters_active(),
+                d.columns
+                    .iter()
+                    .map(|c| (c.id, c.name.clone(), d.is_hidden(c.id)))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let Some((
+            delimiter,
+            header_on,
+            editing,
+            pane,
+            truncated,
+            dirty,
+            can_undo,
+            can_redo,
+            filters_on,
+            columns,
+        )) = info
+        else {
+            return div().into_any_element();
+        };
+        let (delim_open, cols_open) = self
+            .csv_ui
+            .get(&tab)
+            .map(|u| (u.delim_menu.is_some(), u.cols_menu.is_some()))
+            .unwrap_or((false, false));
+        let wrap = self.settings.csv.wrap;
+        let row_numbers = self.settings.csv.show_row_numbers;
+        let editable = editing && !truncated;
+        let is_tsv = delimiter == csv::Delimiter::Tab;
+        // 隐藏列只在按钮提示里计数,清单本身在浮层内渲染
+        let hidden_n = columns.iter().filter(|(_, _, h)| *h).count();
+
+        let mut seg = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            // 类型徽标
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme::hex(pal.fill))
+                    .text_size(px(theme::scaled(10.5)))
+                    .text_color(theme::hex(pal.text2))
+                    .child(if is_tsv { "TSV" } else { "CSV" }),
+            )
+            // 表格 | 代码
+            .child(
+                div()
+                    .flex()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme::hex(pal.border))
+                    .overflow_hidden()
+                    .child(
+                        Self::csv_text_btn(
+                            "csv-pane-table",
+                            i18n::t("csv.pane.table"),
+                            pane == csv::CsvPane::Table,
+                            true,
+                            pal,
+                        )
+                        .rounded(px(0.0))
+                        .on_click(
+                            cx.listener(|v, _e, w, cx| v.csv_set_pane(csv::CsvPane::Table, w, cx)),
+                        ),
+                    )
+                    .child(
+                        Self::csv_text_btn(
+                            "csv-pane-code",
+                            i18n::t("csv.pane.code"),
+                            pane == csv::CsvPane::Code,
+                            true,
+                            pal,
+                        )
+                        .rounded(px(0.0))
+                        .on_click(
+                            cx.listener(|v, _e, w, cx| v.csv_set_pane(csv::CsvPane::Code, w, cx)),
+                        ),
+                    ),
+            )
+            // 只读 / 编辑
+            .child(
+                toolbar_icon_btn(
+                    "csv-edit",
+                    "icons/edit.svg",
+                    SharedString::from(if truncated {
+                        i18n::t("csv.truncated_hint")
+                    } else if editing {
+                        i18n::t("csv.edit_hint")
+                    } else {
+                        i18n::t("csv.readonly_hint")
+                    }),
+                    editing,
+                    pal,
+                )
+                .on_click(cx.listener(|v, _e, _w, cx| v.csv_toggle_edit(cx))),
+            )
+            .child(
+                toolbar_icon_btn(
+                    "csv-save",
+                    "icons/save.svg",
+                    SharedString::from(i18n::t("common.save")),
+                    dirty,
+                    pal,
+                )
+                .on_click(cx.listener(|v, _e, w, cx| v.csv_save(w, cx))),
+            )
+            .child(div().w(px(6.0)))
+            // 分隔符
+            .child(
+                Self::csv_text_btn(
+                    "csv-delim",
+                    format!("{} {}", i18n::t("csv.delimiter"), delimiter.label()),
+                    delim_open,
+                    true,
+                    pal,
+                )
+                .on_click(cx.listener(|v, e: &ClickEvent, _w, _cx| {
+                    let p = e.position();
+                    v.csv_open_delim_menu(f32::from(p.x), f32::from(p.y));
+                })),
+            )
+            // 表头开关
+            .child(
+                Self::csv_text_btn(
+                    "csv-header-toggle",
+                    i18n::t("csv.header.toggle"),
+                    header_on,
+                    true,
+                    pal,
+                )
+                .on_click(cx.listener(|v, _e, _w, cx| v.csv_toggle_header(cx))),
+            )
+            // 列显隐
+            .child(
+                toolbar_icon_btn(
+                    "csv-cols",
+                    "icons/list.svg",
+                    SharedString::from(if hidden_n > 0 {
+                        format!("{} ({})", i18n::t("csv.columns.hint"), hidden_n)
+                    } else {
+                        i18n::t("csv.columns.hint").to_string()
+                    }),
+                    cols_open,
+                    pal,
+                )
+                .on_click(cx.listener(|v, e: &ClickEvent, _w, _cx| {
+                    let p = e.position();
+                    v.csv_open_cols_menu(f32::from(p.x), f32::from(p.y));
+                })),
+            )
+            // 换行
+            .child(
+                toolbar_icon_btn(
+                    "csv-wrap",
+                    "icons/wrap.svg",
+                    SharedString::from(i18n::t("csv.wrap.hint")),
+                    wrap,
+                    pal,
+                )
+                .on_click(cx.listener(|v, _e, _w, cx| v.csv_toggle_wrap(cx))),
+            )
+            // 行号
+            .child(
+                Self::csv_text_btn(
+                    "csv-rownum",
+                    i18n::t("csv.col.numbers"),
+                    row_numbers,
+                    true,
+                    pal,
+                )
+                .on_click(cx.listener(|v, _e, _w, cx| v.csv_toggle_row_numbers(cx))),
+            )
+            .child(div().w(px(6.0)))
+            // 撤销 / 重做
+            .child(
+                Self::csv_text_btn("csv-undo", "↺", false, can_undo, pal).on_click(cx.listener(
+                    |v, _e, _w, cx| {
+                        if let Some((_, tab)) = v.active_csv() {
+                            if v.csv_editable(tab) {
+                                v.csv_undo(cx);
+                            }
+                        }
+                    },
+                )),
+            )
+            .child(
+                Self::csv_text_btn("csv-redo", "↻", false, can_redo, pal).on_click(cx.listener(
+                    |v, _e, _w, cx| {
+                        if let Some((_, tab)) = v.active_csv() {
+                            if v.csv_editable(tab) {
+                                v.csv_redo(cx);
+                            }
+                        }
+                    },
+                )),
+            )
+            .child(div().flex_1());
+        // 清除过滤
+        seg = seg.child(
+            Self::csv_text_btn(
+                "csv-clear-filters",
+                i18n::t("csv.clear_filters"),
+                filters_on,
+                filters_on,
+                pal,
+            )
+            .on_click(cx.listener(|v, _e, _w, cx| {
+                if let Some((_, tab)) = v.active_csv() {
+                    if v.csv_editable(tab) || v.csv_doc_of(tab).is_some() {
+                        v.csv_clear_filters(cx);
+                    }
+                }
+            })),
+        );
+        let _ = editable;
+        seg.into_any_element()
+    }
+
+    /// CSV 内容区:表格网格 / 代码面板
+    ///
+    /// 代码面板固定用可编辑的 `Editor`(gpui-kit 的输入组件没有只读态);
+    /// 「只读 / 编辑」开关管的是表格单元格编辑,代码面板的改动在切回表格时
+    /// 经 `csv_set_pane(Table)` 解析提交。
+    fn render_csv_pane(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (_, tab) = self.active_csv()?;
+        let notice = self.render_csv_notice(tab, cx);
+        let body: AnyElement = match self.csv_doc_of(tab).map(|d| d.pane)? {
+            crate::csv::CsvPane::Table => self.render_csv_grid(tab, cx),
+            crate::csv::CsvPane::Code => {
+                let ed = self.csv_doc_of(tab).and_then(|d| d.code_editor.clone())?;
+                let mono = theme::mono_family();
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .h_full()
+                    .w_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .size_full()
+                            .p(px(10.0))
+                            .text_size(px(theme::log_scaled(13.0)))
+                            .font_family(mono)
+                            .child(Editor::new(&ed)),
+                    )
+                    .into_any_element()
+            }
+        };
+        let mut root = div().flex().flex_col().size_full();
+        if let Some(bar) = notice {
+            root = root.child(bar);
+        }
+        Some(
+            root.child(div().flex_1().min_h(px(0.0)).w_full().child(body))
+                .into_any_element(),
+        )
+    }
+
+    /// CSV 视图顶部的内联提示条:覆盖保存确认 / 删除确认 / 列重命名输入
+    fn render_csv_notice(&mut self, tab: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let pending = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.confirm.as_ref())
+            .map(|c| match c {
+                CsvConfirm::DeleteRows(ids) => {
+                    i18n::tf("csv.confirm.delete_rows", &[("n", ids.len().to_string())])
+                }
+                CsvConfirm::DeleteColumn(_) => i18n::t("csv.confirm.delete_col").to_string(),
+            });
+        let rename = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.rename.as_ref().map(|(_, ed)| ed.clone()));
+        let overwrite = self.confirm_overwrite;
+        // 关闭确认只对「当前活动的那个 CSV 标签」生效;切走即失效
+        let mut close_id = self.csv_close_ask;
+        if let Some(id) = close_id {
+            let still_active = self.tabs.get(self.active).map(|t| t.id) == Some(id);
+            if !still_active {
+                self.csv_close_ask = None;
+                close_id = None;
+            }
+        }
+        if pending.is_none() && rename.is_none() && !overwrite && close_id.is_none() {
+            return None;
+        }
+        let mut bar = div()
+            .w_full()
+            .h(px(30.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .bg(theme::hexa(pal.warning, 0.12))
+            .border_b_1()
+            .border_color(theme::hexa(pal.split, 0.6))
+            .text_size(px(theme::scaled(11.5)))
+            .text_color(theme::hex(pal.text1));
+        if overwrite {
+            bar = bar
+                .child(SharedString::from(i18n::t("csv.overwrite_confirm")))
+                .child(div().flex_1())
+                .child(
+                    Self::csv_text_btn("csv-ow-yes", i18n::t("csv.overwrite_yes"), true, true, pal)
+                        .on_click(cx.listener(|v, _e, w, cx| v.csv_save_confirmed(w, cx))),
+                )
+                .child(
+                    Self::csv_text_btn(
+                        "csv-ow-reload",
+                        i18n::t("csv.overwrite_reload"),
+                        false,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |v, _e, w, cx| v.csv_reload_tab(tab, w, cx))),
+                )
+                .child(
+                    Self::csv_text_btn("csv-ow-no", i18n::t("common.cancel"), false, true, pal)
+                        .on_click(cx.listener(|v, _e, _w, cx| {
+                            v.confirm_overwrite = false;
+                            cx.notify();
+                        })),
+                );
+        } else if let Some(id) = close_id {
+            bar = bar
+                .child(SharedString::from(i18n::t("csv.close_confirm")))
+                .child(div().flex_1())
+                .child(
+                    Self::csv_text_btn(
+                        "csv-close-save",
+                        i18n::t("csv.close_save"),
+                        true,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |v, _e, w, cx| v.csv_save_then_close(id, w, cx))),
+                )
+                .child(
+                    Self::csv_text_btn(
+                        "csv-close-discard",
+                        i18n::t("csv.close_discard"),
+                        false,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |v, _e, w, cx| v.csv_close_discard(id, w, cx))),
+                )
+                .child(
+                    Self::csv_text_btn(
+                        "csv-close-cancel",
+                        i18n::t("common.cancel"),
+                        false,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, _w, cx| {
+                        v.csv_close_ask = None;
+                        cx.notify();
+                    })),
+                );
+        } else if let Some(text) = pending {
+            bar = bar
+                .child(SharedString::from(text))
+                .child(div().flex_1())
+                .child(
+                    Self::csv_text_btn(
+                        "csv-confirm-yes",
+                        i18n::t("common.confirm"),
+                        true,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, _w, cx| v.csv_confirm_apply(cx))),
+                )
+                .child(
+                    Self::csv_text_btn(
+                        "csv-confirm-no",
+                        i18n::t("common.cancel"),
+                        false,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, _w, cx| {
+                        if let Some((_, tab)) = v.active_csv() {
+                            if let Some(u) = v.csv_ui.get_mut(&tab) {
+                                u.confirm = None;
+                            }
+                        }
+                        cx.notify();
+                    })),
+                );
+        } else if let (Some(ed), Some(ix)) = (
+            rename,
+            self.csv_ui
+                .get(&tab)
+                .and_then(|u| u.rename.as_ref().map(|(ix, _)| *ix)),
+        ) {
+            let hint = i18n::tf("csv.rename.title", &[("n", (ix + 1).to_string())]);
+            bar = bar
+                .child(SharedString::from(hint))
+                .child(Input::new(&ed).small().w(px(200.0)))
+                .child(div().flex_1())
+                .child(
+                    Self::csv_text_btn(
+                        "csv-rename-yes",
+                        i18n::t("common.confirm"),
+                        true,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, w, cx| v.csv_commit_rename(w, cx))),
+                )
+                .child(
+                    Self::csv_text_btn("csv-rename-no", i18n::t("common.cancel"), false, true, pal)
+                        .on_click(cx.listener(|v, _e, w, cx| v.csv_cancel_rename(w, cx))),
+                );
+        }
+        Some(bar.into_any_element())
+    }
+
+    /// CSV 状态栏:行 / 列计数、选区、分隔符、编码菜单、解析告警与截断 / 未保存提示
+    fn render_csv_status(&mut self, pal: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some((_, tab)) = self.active_csv() else {
+            return div().into_any_element();
+        };
+        let Some(d) = self.csv_doc_of(tab) else {
+            return div().into_any_element();
+        };
+        let size = px(theme::scaled(11.0));
+        let mut segs: Vec<(String, Hsla)> = Vec::new();
+        segs.push((
+            i18n::tf(
+                "csv.status.rows",
+                &[
+                    ("total", d.row_count().to_string()),
+                    ("visible", d.visible_row_count().to_string()),
+                ],
+            ),
+            theme::hex(pal.text2),
+        ));
+        segs.push((
+            i18n::tf("csv.status.columns", &[("n", d.column_count().to_string())]),
+            theme::hex(pal.text3),
+        ));
+        if let Some((r0, r1, c0, c1)) = self.csv_ui.get(&tab).and_then(|u| Self::csv_rect(d, u)) {
+            segs.push((
+                i18n::tf(
+                    "csv.status.selection",
+                    &[
+                        ("rows", (r1 - r0 + 1).to_string()),
+                        ("cols", (c1 - c0 + 1).to_string()),
+                    ],
+                ),
+                theme::hex(pal.primary),
+            ));
+        }
+        segs.push((
+            i18n::tf(
+                "csv.status.delimiter",
+                &[("d", d.delimiter.label().to_string())],
+            ),
+            theme::hex(pal.text3),
+        ));
+        if !d.issues.is_empty() {
+            segs.push((
+                i18n::tn(d.issues.len() as u64, "csv.status.issues"),
+                theme::hex(pal.warning),
+            ));
+        }
+        if let Some(h) = self.csv_ui.get(&tab).and_then(|u| u.hint.clone()) {
+            segs.push((i18n::td(&h), theme::hex(pal.warning)));
+        }
+        if d.dirty {
+            segs.push((i18n::t("csv.dirty").to_string(), theme::hex(pal.primary)));
+        }
+        if d.truncated {
+            segs.push((
+                i18n::t("csv.truncated_hint").to_string(),
+                theme::hex(pal.warning),
+            ));
+        }
+        if !d.editing {
+            segs.push((i18n::t("csv.readonly").to_string(), theme::hex(pal.text3)));
+        }
+        // 解析 / 保存错误(日志视图的 err 段在 CSV 分支不渲染,这里补上)
+        if let Some(e) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .and_then(|t| t.err.clone())
+        {
+            segs.push((i18n::td(&e), theme::hex(pal.error)));
+        }
+        // 编码:显示判定结果,点击切换(CSV 标签的菜单项走重读文件分支)
+        let enc_label = d.encoding.to_string();
+        let enc_el = div()
+            .id("csv-status-encoding")
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .px(px(4.0))
+            .rounded(px(4.0))
+            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+            .text_size(size)
+            .text_color(theme::hex(pal.text2))
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                    div()
+                        .text_size(px(theme::scaled(11.0)))
+                        .child(i18n::t("status.encoding_hint"))
+                })
+                .build(window, cx)
+            })
+            .on_click(cx.listener(|v, e: &ClickEvent, _w, _cx| {
+                let p = e.position();
+                v.open_encoding_menu(f32::from(p.x), f32::from(p.y));
+            }))
+            .child(SharedString::from(enc_label))
+            .child(
+                div()
+                    .text_size(px(theme::scaled(9.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child("▾"),
+            );
+        let path = d.path.display().to_string();
+        let path_tip = path.clone();
+        let path_el = div()
+            .id("csv-status-path")
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
+            .text_size(size)
+            .text_color(theme::hex(pal.text3))
+            .text_ellipsis()
+            .tooltip(move |window, cx| {
+                let tip = path_tip.clone();
+                gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                    div()
+                        .text_size(px(theme::scaled(11.0)))
+                        .child(SharedString::from(tip.clone()))
+                })
+                .build(window, cx)
+            })
+            .child(SharedString::from(path));
+        div()
+            .w_full()
+            .h(px(24.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(10.0))
+            .bg(theme::hex(pal.bg_bar))
+            .border_t_1()
+            .border_color(theme::hex(pal.split))
+            .overflow_hidden()
+            .children(
+                segs.into_iter()
+                    .map(|(txt, color)| {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(size)
+                            .text_color(color)
+                            .whitespace_nowrap()
+                            .child(SharedString::from(txt))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .child(enc_el)
+            .child(div().flex_1())
+            .child(path_el)
+            .into_any_element()
+    }
+
+    /// CSV 表格网格:吸顶表头 + 行号列 + 列宽拖拽 + 横向滚动 + 纵向虚拟列表
+    fn render_csv_grid(&mut self, tab: u64, cx: &mut Context<Self>) -> AnyElement {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let wrap = self.settings.csv.wrap;
+        let row_numbers = self.settings.csv.show_row_numbers;
+        let font = theme::log_scaled(self.settings.csv.font_size);
+        let row_h = (font * 1.9).max(theme::row_h());
+        let Some((vh, hh)) = self.csv_ui.get(&tab).map(|u| (u.list.clone(), u.h.clone())) else {
+            return div().into_any_element();
+        };
+        // 列几何每帧只算一次(column_width 会采样可见行)
+        let layout = match self.csv_doc_of(tab) {
+            Some(d) => Rc::new(Self::csv_layout(d, row_numbers, font, row_h)),
+            None => return div().into_any_element(),
+        };
+        let sig = self
+            .csv_doc_of(tab)
+            .map(|d| Self::csv_sizes_sig(d.visible_row_count(), wrap, font, layout.total_w))
+            .unwrap_or(0);
+        let sizes = match self
+            .csv_ui
+            .get(&tab)
+            .filter(|u| u.sig == sig)
+            .and_then(|u| u.sizes.clone())
+        {
+            Some(s) => s,
+            None => {
+                let s = Rc::new(self.csv_compute_sizes(tab, &layout, wrap));
+                let ui = self.csv_ui_mut(tab);
+                ui.sig = sig;
+                ui.sizes = Some(s.clone());
+                s
+            }
+        };
+        self.csv_ui_mut(tab).layout = Some(layout.clone());
+        // 表头数据(与 layout.cols 一一对应)
+        let header_info: Vec<(String, bool)> = match self.csv_doc_of(tab) {
+            Some(d) => layout
+                .cols
+                .iter()
+                .map(|(id, ix, _, _)| {
+                    let name = if d.has_header {
+                        d.column_name(*ix).to_string()
+                    } else {
+                        format!("{}", ix + 1)
+                    };
+                    (name, d.filters.contains_key(id))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let mono = theme::mono_family();
+        // —— 表头 ——
+        let mut header = div()
+            .id("csv-header")
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .w(px(layout.total_w))
+            .h(px(layout.header_h))
+            .bg(theme::hex(pal.bg_bar))
+            .border_b_1()
+            .border_color(theme::hex(pal.border));
+        if row_numbers {
+            header = header.child(
+                div()
+                    .w(px(layout.row_num_w))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr(px(6.0))
+                    .text_size(px((font - 1.5).max(9.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child("#"),
+            );
+        }
+        for ((id, ix, w, _), (name, filtered)) in layout.cols.clone().into_iter().zip(header_info) {
+            let mut cell = div()
+                .id(SharedString::from(format!("csv-h-{id}")))
+                .relative()
+                .w(px(w))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .px(px(6.0))
+                .border_r_1()
+                .border_color(theme::hexa(pal.split, 0.7))
+                .bg(if filtered {
+                    theme::hexa(pal.primary, 0.10)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+                    let p = e.position();
+                    v.csv_open_filter_menu(ix, f32::from(p.x), f32::from(p.y), w, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(if filtered {
+                            theme::hex(pal.primary)
+                        } else {
+                            theme::hex(pal.text2)
+                        })
+                        .child(SharedString::from(name)),
+                )
+                // 拖拽把手:右缘 6px 热区
+                .child(
+                    div()
+                        .id(SharedString::from(format!("csv-resize-{id}")))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .w(px(6.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
+                                cx.stop_propagation();
+                                v.csv_begin_resize(id, f32::from(e.position.x), w, cx);
+                            }),
+                        ),
+                );
+            if filtered {
+                cell = cell.child(
+                    div()
+                        .text_size(px(theme::scaled(9.0)))
+                        .text_color(theme::hex(pal.primary))
+                        .child("▼"),
+                );
+            }
+            header = header.child(cell);
+        }
+
+        // —— 行体:虚拟列表 ——
+        let entity = cx.entity();
+        let rows_layout = layout.clone();
+        let rows = v_virtual_list(
+            entity,
+            SharedString::from(format!("csv-list-{tab}")),
+            sizes,
+            move |this, range, _w, cx| this.render_csv_rows(tab, rows_layout.clone(), range, cx),
+        )
+        .track_scroll(&vh);
+
+        let body = div()
+            .id("csv-hscroll")
+            .size_full()
+            .overflow_x_scroll()
+            .track_scroll(&hh)
+            .child(
+                div()
+                    .w(px(layout.total_w))
+                    .min_w(px(layout.total_w))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(rows.flex_1().min_h(px(0.0))),
+            );
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(mono)
+            .text_size(px(font))
+            .child(body)
+            .child(Scrollbar::vertical(&vh))
+            .child(Scrollbar::horizontal(&hh))
+            .into_any_element()
+    }
+
+    /// CSV 行体:每行 = 行号格 + 各列单元格(就地编辑 / 选区高亮)
+    fn render_csv_rows(
+        &mut self,
+        tab: u64,
+        layout: Rc<CsvLayout>,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let wrap = self.settings.csv.wrap;
+        let Some(d) = self.csv_doc_of(tab) else {
+            return Vec::new();
+        };
+        let rect = self.csv_ui.get(&tab).and_then(|u| Self::csv_rect(d, u));
+        let editing = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.editing.as_ref().map(|(c, e)| (*c, e.clone())));
+        let has_header = d.has_header;
+        let font = layout.font;
+        let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
+        for vix in range {
+            let Some(src) = d.source_row(vix) else {
+                continue;
+            };
+            let h = Self::csv_row_height(d, src, &layout, wrap);
+            let mut row = div()
+                .id(SharedString::from(format!("csv-row-{vix}")))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .w(px(layout.total_w))
+                .h(px(h))
+                .border_b_1()
+                .border_color(theme::hexa(pal.split, 0.5));
+            if layout.row_num_w > 0.0 {
+                let no = if has_header { src + 2 } else { src + 1 };
+                row = row.child(
+                    div()
+                        .w(px(layout.row_num_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(6.0))
+                        .text_size(px((font - 1.5).max(9.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(SharedString::from(no.to_string())),
+                );
+            }
+            for (_, ix, w, _) in layout.cols.iter() {
+                let (ix, w) = (*ix, *w);
+                let selected = rect
+                    .is_some_and(|(r0, r1, c0, c1)| src >= r0 && src <= r1 && ix >= c0 && ix <= c1);
+                let is_editing = editing
+                    .as_ref()
+                    .is_some_and(|(c, _)| c.row == src && c.col == ix);
+                let mut cell = div()
+                    .id(SharedString::from(format!("csv-c-{src}-{ix}")))
+                    .w(px(w))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(theme::hexa(pal.split, 0.4))
+                    .bg(if selected {
+                        theme::hex(pal.bg_selected)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
+                            let p = e.position;
+                            if let Some((_, tab)) = v.active_csv() {
+                                v.csv_ui_mut(tab).last = Some((f32::from(p.x), f32::from(p.y)));
+                            }
+                            v.csv_click_cell(CsvCell { row: src, col: ix }, e.modifiers.shift, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+                        // 双击进入就地编辑(只读态无效)
+                        if e.click_count() >= 2 {
+                            v.csv_begin_edit(CsvCell { row: src, col: ix }, w, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
+                            let p = e.position;
+                            let pos = (f32::from(p.x), f32::from(p.y));
+                            // 右键命中选区外时先落选区,后续操作以该格为准
+                            let inside = v
+                                .active_csv()
+                                .and_then(|(_, tab)| {
+                                    let d = v.csv_doc_of(tab)?;
+                                    let u = v.csv_ui.get(&tab)?;
+                                    Self::csv_rect(d, u)
+                                })
+                                .is_none_or(|(r0, r1, c0, c1)| {
+                                    src >= r0 && src <= r1 && ix >= c0 && ix <= c1
+                                });
+                            if !inside {
+                                v.csv_click_cell(CsvCell { row: src, col: ix }, false, cx);
+                            }
+                            if let Some((_, tab)) = v.active_csv() {
+                                let ui = v.csv_ui_mut(tab);
+                                ui.ctx = Some(pos);
+                                ui.last = Some(pos);
+                                ui.delim_menu = None;
+                                ui.cols_menu = None;
+                                ui.filter = None;
+                                ui.filter_input = None;
+                            }
+                            cx.notify();
+                        }),
+                    );
+                if is_editing {
+                    if let Some((_, ed)) = editing.as_ref() {
+                        cell = cell.child(Input::new(ed).small().w(px((w - 4.0).max(40.0))));
+                    }
+                } else {
+                    let raw = d.cell(src, ix).to_string();
+                    // 字段内含换行时行内只显示首行并加 ⏎ 标记,完整内容走悬停提示
+                    let multiline = raw.contains('\n');
+                    let text = if multiline {
+                        format!("{} ⏎", raw.split('\n').next().unwrap_or(""))
+                    } else {
+                        raw.clone()
+                    };
+                    let mut txt = div()
+                        .id(SharedString::from(format!("csv-t-{src}-{ix}")))
+                        .w(px((w - 12.0).max(8.0)))
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(font))
+                        .text_color(theme::hex(pal.text1))
+                        .child(SharedString::from(text));
+                    if multiline || raw.chars().count() > 24 {
+                        let tip = raw.clone();
+                        txt = txt.tooltip(move |window, cx| {
+                            let tip = tip.clone();
+                            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                                div()
+                                    .max_w(px(420.0))
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .child(SharedString::from(tip.clone()))
+                            })
+                            .build(window, cx)
+                        });
+                    }
+                    cell = cell.child(txt);
+                }
+                row = row.child(cell);
+            }
+            out.push(row.into_any_element());
+        }
+        out
+    }
+
+    /// CSV 浮层:分隔符下拉 / 列显隐 / 列过滤
+    fn render_csv_menus(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let light = !cx.theme().mode.is_dark();
+        let pal = theme::palette(light);
+        let Some((_, tab)) = self.active_csv() else {
+            return Vec::new();
+        };
+        let mut out: Vec<AnyElement> = Vec::new();
+        // —— 分隔符 ——
+        if let Some((x, y)) = self.csv_ui.get(&tab).and_then(|u| u.delim_menu) {
+            let cur = self.csv_doc_of(tab).map(|d| d.delimiter);
+            let mut list = div().flex().flex_col().gap(px(2.0));
+            list = list.child(
+                csv_menu_item("csv-delim-auto", i18n::t("csv.delimiter.auto"), false, pal)
+                    .on_click(cx.listener(|v, _e, _w, cx| {
+                        v.csv_close_menus();
+                        v.csv_auto_delimiter(cx);
+                    })),
+            );
+            for d in csv::Delimiter::ALL {
+                let name = match d {
+                    csv::Delimiter::Comma => i18n::t("csv.delimiter.comma"),
+                    csv::Delimiter::Tab => i18n::t("csv.delimiter.tab"),
+                    csv::Delimiter::Semicolon => i18n::t("csv.delimiter.semicolon"),
+                    csv::Delimiter::Pipe => i18n::t("csv.delimiter.pipe"),
+                };
+                let checked = cur == Some(d);
+                list = list.child(
+                    csv_menu_item(
+                        SharedString::from(format!("csv-delim-{}", d.key())),
+                        format!("{}  {}", name, d.label()),
+                        checked,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |v, _e, _w, cx| {
+                        v.csv_close_menus();
+                        v.csv_set_delimiter(d, cx);
+                    })),
+                );
+            }
+            out.push(Self::csv_menu_panel(
+                "csv-delim",
+                (x, y),
+                pal,
+                list,
+                window,
+                cx,
+            ));
+        }
+        // —— 列显隐 ——
+        if let Some((x, y)) = self.csv_ui.get(&tab).and_then(|u| u.cols_menu) {
+            let cols: Vec<(csv::ColumnId, String, bool)> = self
+                .csv_doc_of(tab)
+                .map(|d| {
+                    d.columns
+                        .iter()
+                        .map(|c| (c.id, c.name.clone(), d.is_hidden(c.id)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut list = div().flex().flex_col().gap(px(2.0));
+            for (i, (id, name, hidden)) in cols.into_iter().enumerate() {
+                let label = if name.is_empty() {
+                    i18n::tf("csv.column_unnamed", &[("n", (i + 1).to_string())])
+                } else {
+                    name
+                };
+                list = list.child(
+                    csv_menu_item(
+                        SharedString::from(format!("csv-col-{id}")),
+                        i18n::tf("csv.hide_column", &[("name", label)]),
+                        !hidden,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |v, _e, _w, cx| v.csv_toggle_column(id, cx))),
+                );
+            }
+            out.push(Self::csv_menu_panel(
+                "csv-cols",
+                (x, y),
+                pal,
+                list,
+                window,
+                cx,
+            ));
+        }
+        // —— 列过滤 ——
+        if let Some((col, x, y)) = self.csv_ui.get(&tab).and_then(|u| u.filter) {
+            let (input, regex, cs) = self
+                .csv_ui
+                .get(&tab)
+                .map(|u| (u.filter_input.clone(), u.filter_regex, u.filter_cs))
+                .unwrap_or((None, false, false));
+            let err = self
+                .csv_doc_of(tab)
+                .and_then(|d| d.filter_err.clone())
+                .filter(|(c, _)| *c == col)
+                .map(|(_, m)| m);
+            // 过滤目标列名:空名回退「列N」(按模型下标)
+            let col_name = self
+                .csv_doc_of(tab)
+                .and_then(|d| {
+                    let named = d
+                        .columns
+                        .iter()
+                        .find(|c| c.id == col)
+                        .map(|c| c.name.clone())
+                        .filter(|n| !n.is_empty());
+                    named.or_else(|| {
+                        let ix = d.columns.iter().position(|c| c.id == col)?;
+                        Some(i18n::tf(
+                            "csv.column_unnamed",
+                            &[("n", (ix + 1).to_string())],
+                        ))
+                    })
+                })
+                .unwrap_or_else(|| i18n::tf("csv.column_unnamed", &[("n", "?".to_string())]));
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w(px(236.0))
+                .child(
+                    div()
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .child(i18n::tf("csv.filter.title", &[("name", col_name)])),
+                )
+                .children(input.map(|e| Input::new(&e).small().w_full()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Self::csv_text_btn("csv-filter-regex", ".*", regex, true, pal)
+                                .on_click(cx.listener(|v, _e, _w, cx| {
+                                    if let Some((_, tab)) = v.active_csv() {
+                                        if let Some(u) = v.csv_ui.get_mut(&tab) {
+                                            u.filter_regex = !u.filter_regex;
+                                        }
+                                    }
+                                    v.csv_apply_filter(cx);
+                                })),
+                        )
+                        .child(
+                            Self::csv_text_btn("csv-filter-case", "Aa", cs, true, pal).on_click(
+                                cx.listener(|v, _e, _w, cx| {
+                                    if let Some((_, tab)) = v.active_csv() {
+                                        if let Some(u) = v.csv_ui.get_mut(&tab) {
+                                            u.filter_cs = !u.filter_cs;
+                                        }
+                                    }
+                                    v.csv_apply_filter(cx);
+                                }),
+                            ),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Self::csv_text_btn(
+                                "csv-filter-clear",
+                                i18n::t("csv.filter.clear"),
+                                false,
+                                true,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                move |v, _e, _w, cx| {
+                                    if let Some((_, tab)) = v.active_csv() {
+                                        if let Some(u) = v.csv_ui.get_mut(&tab) {
+                                            u.filter = None;
+                                            u.filter_input = None;
+                                        }
+                                        if let Some(d) = v.csv_doc_of_mut(tab) {
+                                            d.set_filter(col, None);
+                                        }
+                                        v.csv_touch(tab, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
+            if let Some(msg) = err {
+                panel = panel.child(
+                    div()
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.error))
+                        .child(SharedString::from(msg)),
+                );
+            }
+            out.push(Self::csv_menu_panel(
+                "csv-filter",
+                (x, y),
+                pal,
+                panel,
+                window,
+                cx,
+            ));
+        }
+        // —— 单元格 / 行列右键菜单(只读态只保留复制) ——
+        if let Some((x, y)) = self.csv_ui.get(&tab).and_then(|u| u.ctx) {
+            let editable = self.csv_editable(tab);
+            let cur = self.csv_cursor_cell(tab);
+            let div_line = || {
+                div()
+                    .h(px(1.0))
+                    .w_full()
+                    .my(px(2.0))
+                    .bg(theme::hexa(pal.split, 0.7))
+            };
+            let mut list = div().flex().flex_col().gap(px(2.0)).min_w(px(168.0));
+            list = list
+                .child(
+                    csv_menu_item(
+                        "csv-ctx-copy-cell",
+                        i18n::t("csv.menu.copy_cell"),
+                        false,
+                        pal,
+                    )
+                    .on_click(cx.listener(|v, _e, _w, cx| {
+                        v.csv_close_menus();
+                        v.csv_copy(None, cx);
+                    })),
+                )
+                .child(
+                    csv_menu_item("csv-ctx-copy-row", i18n::t("csv.menu.copy_row"), false, pal)
+                        .on_click(cx.listener(|v, _e, _w, cx| {
+                            v.csv_close_menus();
+                            v.csv_copy_row(None, cx);
+                        })),
+                )
+                .child(
+                    csv_menu_item("csv-ctx-copy-col", i18n::t("csv.menu.copy_col"), false, pal)
+                        .on_click(cx.listener(|v, _e, _w, cx| {
+                            v.csv_close_menus();
+                            v.csv_copy_col(None, cx);
+                        })),
+                );
+            if editable {
+                if let Some(cur) = cur {
+                    let row = cur.row;
+                    list = list
+                        .child(div_line())
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-row-above",
+                                i18n::t("csv.menu.insert_row_above"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                move |v, _e, _w, cx| {
+                                    v.csv_close_menus();
+                                    v.csv_insert_row(Some(row), cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-row-below",
+                                i18n::t("csv.menu.insert_row_below"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                move |v, _e, _w, cx| {
+                                    v.csv_close_menus();
+                                    v.csv_insert_row(Some(row + 1), cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-row-append",
+                                i18n::t("csv.menu.append_row"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|v, _e, _w, cx| {
+                                v.csv_close_menus();
+                                v.csv_insert_row(None, cx);
+                            })),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-row-del",
+                                i18n::t("csv.menu.delete_rows"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|v, _e, _w, cx| {
+                                v.csv_close_menus();
+                                v.csv_request_delete_rows(cx);
+                            })),
+                        )
+                        .child(div_line())
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-col-left",
+                                i18n::t("csv.menu.insert_col_left"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|v, _e, _w, cx| {
+                                v.csv_close_menus();
+                                v.csv_insert_column(true, cx);
+                            })),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-col-right",
+                                i18n::t("csv.menu.insert_col_right"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|v, _e, _w, cx| {
+                                v.csv_close_menus();
+                                v.csv_insert_column(false, cx);
+                            })),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-col-rename",
+                                i18n::t("csv.menu.rename_col"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                move |v, _e, w, cx| {
+                                    v.csv_close_menus();
+                                    v.csv_begin_rename(w, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-col-left",
+                                i18n::t("csv.menu.move_col_left"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|v, _e, _w, cx| {
+                                v.csv_close_menus();
+                                v.csv_move_column(-1, cx);
+                            })),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-col-right",
+                                i18n::t("csv.menu.move_col_right"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|v, _e, _w, cx| {
+                                v.csv_close_menus();
+                                v.csv_move_column(1, cx);
+                            })),
+                        )
+                        .child(
+                            csv_menu_item(
+                                "csv-ctx-col-del",
+                                i18n::t("csv.menu.delete_col"),
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(|v, _e, _w, cx| {
+                                v.csv_close_menus();
+                                v.csv_request_delete_column(cx);
+                            })),
+                        );
+                }
+            }
+            out.push(Self::csv_menu_panel(
+                "csv-ctx",
+                (x, y),
+                pal,
+                list,
+                window,
+                cx,
+            ));
+        }
+        out
+    }
+
+    /// CSV 浮层外壳(点击空白关闭,内部点击不透传)
+    fn csv_menu_panel(
+        id: &'static str,
+        (x, y): (f32, f32),
+        pal: &'static Palette,
+        content: impl IntoElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let vp = window.viewport_size();
+        div()
+            .id(SharedString::from(format!("{id}-overlay")))
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|v, _e, _w, _cx| v.csv_close_menus()))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-panel")))
+                    .absolute()
+                    .left(px((f32::from(vp.width) - 248.0).max(8.0).min(x.max(8.0))))
+                    .top(px((y + 8.0).max(8.0)))
+                    .w(px(232.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme::hex(pal.border))
+                    .bg(theme::hex(pal.bg_elevated))
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    /// CSV 列宽拖拽覆盖层(与表格视图同款)
+    fn render_csv_resize_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.csv_resize.as_ref()?;
+        Some(
+            div()
+                .id("csv-resize-overlay")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, |_e: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation()
+                })
+                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _w, cx| {
+                    let Some(r) = v.csv_resize.clone() else {
+                        return;
+                    };
+                    let w = (r.start_w + (f32::from(e.position.x) - r.start_x)).clamp(48.0, 800.0);
+                    let changed = match v.csv_doc_of_mut(r.tab) {
+                        Some(d) => {
+                            let diff = d.widths.get(&r.col).copied() != Some(w);
+                            if diff {
+                                d.set_column_width(r.col, w);
+                            }
+                            diff
+                        }
+                        None => false,
+                    };
+                    if changed {
+                        if let Some(u) = v.csv_ui.get_mut(&r.tab) {
+                            u.sizes = None;
+                        }
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|v, _e, _w, _cx| {
+                        v.csv_resize = None;
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 开始拖拽列宽
+    fn csv_begin_resize(
+        &mut self,
+        col: csv::ColumnId,
+        start_x: f32,
+        start_w: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        self.csv_resize = Some(CsvResize {
+            tab,
+            col,
+            start_x,
+            start_w,
+        });
+        cx.notify();
+    }
+
+    /// 打开分隔符下拉
+    fn csv_open_delim_menu(&mut self, x: f32, y: f32) {
+        if let Some((_, tab)) = self.active_csv() {
+            let ui = self.csv_ui_mut(tab);
+            ui.delim_menu = Some((x, y));
+            ui.cols_menu = None;
+            ui.filter = None;
+            ui.filter_input = None;
+        }
+    }
+
+    /// 打开列显隐下拉
+    fn csv_open_cols_menu(&mut self, x: f32, y: f32) {
+        if let Some((_, tab)) = self.active_csv() {
+            let ui = self.csv_ui_mut(tab);
+            ui.cols_menu = Some((x, y));
+            ui.delim_menu = None;
+            ui.filter = None;
+            ui.filter_input = None;
+        }
+    }
+
+    /// 关闭全部 CSV 浮层
+    fn csv_close_menus(&mut self) {
+        if let Some((_, tab)) = self.active_csv() {
+            let ui = self.csv_ui_mut(tab);
+            ui.delim_menu = None;
+            ui.cols_menu = None;
+            ui.filter = None;
+            ui.filter_input = None;
+            ui.ctx = None;
+        }
+    }
+
+    /// 打开列过滤弹层(带上该列已保存的条件)
+    fn csv_open_filter_menu(
+        &mut self,
+        ix: usize,
+        x: f32,
+        y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some(d) = self.csv_doc_of(tab) else {
+            return;
+        };
+        let Some(col) = d.column_id_at(ix) else {
+            return;
+        };
+        let text = d
+            .filters
+            .get(&col)
+            .map(|f| f.text.clone())
+            .unwrap_or_default();
+        let (regex, cs) = self
+            .csv_ui
+            .get(&tab)
+            .map(|u| (u.filter_regex, u.filter_cs))
+            .unwrap_or((false, false));
+        let ed =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("csv.filter.placeholder")));
+        if !text.is_empty() {
+            ed.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
+        cx.subscribe_in(&ed, window, |v, _e, ev: &InputEvent, _w, cx| {
+            if matches!(ev, InputEvent::Change) {
+                v.csv_apply_filter(cx);
+            }
+        })
+        .detach();
+        // 打开即聚焦,⌘F 可直接输入条件
+        let h = ed.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+        let ui = self.csv_ui_mut(tab);
+        ui.filter = Some((col, x, y));
+        ui.filter_input = Some(ed);
+        ui.filter_regex = regex;
+        ui.filter_cs = cs;
+        ui.delim_menu = None;
+        ui.cols_menu = None;
+        cx.notify();
+    }
+
+    /// 应用过滤弹层当前条件(立即重算可见行)
+    fn csv_apply_filter(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some(col) = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.filter.map(|(c, _, _)| c))
+        else {
+            return;
+        };
+        let text = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.filter_input.clone())
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        let regex = self
+            .csv_ui
+            .get(&tab)
+            .map(|u| u.filter_regex)
+            .unwrap_or(false);
+        let cs = self.csv_ui.get(&tab).map(|u| u.filter_cs).unwrap_or(false);
+        let f = csv::ColumnFilter {
+            text,
+            regex,
+            case_sensitive: cs,
+        };
+        let filter = if f.is_empty() { None } else { Some(f) };
+        if let Some(d) = self.csv_doc_of_mut(tab) {
+            d.set_filter(col, filter);
+        }
+        self.csv_touch(tab, cx);
+    }
+
+    /// 按内容重新探测分隔符(「自动」)
+    fn csv_auto_delimiter(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some((text, prefer_tab)) = self.csv_doc_of(tab).map(|d| {
+            let path = d.path.display().to_string();
+            (
+                d.original_text.clone().unwrap_or_else(|| d.to_text()),
+                csv::Delimiter::for_path(&path) == Some(csv::Delimiter::Tab),
+            )
+        }) else {
+            return;
+        };
+        let d = csv::detect_delimiter(&text, prefer_tab);
+        self.csv_set_delimiter(d, cx);
+    }
+
+    /// 切换换行显示(设置项,重算行高)
+    fn csv_toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.settings.csv.wrap = !self.settings.csv.wrap;
+        if let Some(tab) = self.active_csv().map(|(_, t)| t) {
+            if let Some(u) = self.csv_ui.get_mut(&tab) {
+                u.sizes = None;
+                u.sig = 0;
+            }
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 切换行号列显示
+    fn csv_toggle_row_numbers(&mut self, cx: &mut Context<Self>) {
+        self.settings.csv.show_row_numbers = !self.settings.csv.show_row_numbers;
+        if let Some(tab) = self.active_csv().map(|(_, t)| t) {
+            if let Some(u) = self.csv_ui.get_mut(&tab) {
+                u.sizes = None;
+                u.sig = 0;
+                u.layout = None;
+            }
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// 检索结果跳转:在 matched 中循环,把命中行滚到视口中间,并解除跟随(egui 版同)
     fn jump_match(&mut self, next: bool, cx: &mut Context<Self>) {
         let ti = self.active.min(self.tabs.len().saturating_sub(1));
@@ -18190,6 +21800,17 @@ impl AppView {
     /// ⌘, 设置、⌘C 复制选中行、Esc 关弹层
     fn handle_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &e.keystroke;
+        // CSV/TSV 文档视图有自己的按键语义(单元格导航 / 撤销 / 保存 / 复制粘贴)
+        if matches!(self.dialog, Dialog::None)
+            && self
+                .settings_panel
+                .as_ref()
+                .and_then(|d| d.capture.clone())
+                .is_none()
+            && self.csv_handle_key(e, window, cx)
+        {
+            return;
+        }
         if ks.key == "escape" {
             // 录制中优先取消录制
             if let Some(d) = self.settings_panel.as_mut() {
@@ -18305,6 +21926,7 @@ impl AppView {
         let is_code = code_doc.is_some();
         // Markdown:只读态渲染预览,编辑态显示源码(不设单独切换按钮)
         let is_md = code_doc.is_some_and(|d| d.lang == Some(crate::code::Lang::Markdown));
+        let is_csv = cur.is_some_and(|t| t.is_csv());
         let code_bar: Option<AnyElement> = code_doc.map(|d| {
             let editing = d.editing;
             let lang = d
@@ -18479,11 +22101,14 @@ impl AppView {
                     .into_any_element(),
             )
         });
+        // —— CSV/TSV 文档视图:独立工具栏(内容区与状态栏在下方分派) ——
         let wrap_on = cur.is_some_and(|t| t.wrap);
         // 与渲染同一判定:代码/JSON 文本标签不显示表格切换
         let table_on = self.is_table_view();
         let cfg_on = cur.map_or(0, |t| t.enabled_count());
         let cfg_total = self.settings.configs.len();
+        // 工具栏本体要 &mut self,放在 cur 借用结束之后构建
+        let csv_bar: Option<AnyElement> = is_csv.then(|| self.render_csv_toolbar(window, cx));
 
         // —— 标签条 ——
         let ent_tab = cx.entity();
@@ -19416,7 +23041,20 @@ impl AppView {
             .children(if is_md { None } else { Some(search_group) });
 
         // 代码标签页:仅保留「搜索 + 语言信息 + 编辑/只读 + 保存」(编码切换在状态栏)
-        let toolbar = if is_code {
+        let toolbar = if is_csv {
+            // CSV/TSV 标签页:整条工具栏由 CSV 视图自己渲染(不用日志检索组)
+            div()
+                .w_full()
+                .h(px(42.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .px(px(10.0))
+                .bg(theme::hex(pal.bg_bar))
+                .border_b_1()
+                .border_color(theme::hex(pal.split))
+                .children(csv_bar)
+        } else if is_code {
             base.children(code_bar)
         } else {
             base
@@ -19600,7 +23238,7 @@ impl AppView {
             } else {
                 t.encoding.clone()
             };
-            if t.code.is_some() || (t.params.is_some() && t.timeline.is_none()) {
+            if t.is_code() || (t.params.is_some() && t.timeline.is_none()) {
                 let label = enc_display.unwrap_or_else(|| i18n::t("encoding.auto").to_string());
                 enc_el = Some(
                     div()
@@ -19797,6 +23435,12 @@ impl AppView {
             }))
             .children(enc_el)
             .children(loc_el);
+        // CSV/TSV 标签页:状态栏换成行 / 列计数、选区、分隔符、编码与告警
+        let status_bar: AnyElement = if is_csv {
+            self.render_csv_status(pal, cx)
+        } else {
+            status_bar.into_any_element()
+        };
 
         // —— 日志区(虚拟列表;跟随/解除跟随由 poll 中的贴底判定统一处理) ——
         let entity = cx.entity();
@@ -19845,12 +23489,18 @@ impl AppView {
             log_area
         };
         // 编辑态用多行编辑器替掉只读列表
-        let content_area: AnyElement = match md_preview {
-            Some(e) => e,
-            None => match code_editor {
+        // CSV/TSV 标签页:内容区是表格网格或代码面板(不经日志虚拟列表)
+        let content_area: AnyElement = if is_csv {
+            self.render_csv_pane(window, cx)
+                .unwrap_or_else(|| div().into_any_element())
+        } else {
+            match md_preview {
                 Some(e) => e,
-                None => log_area.into_any_element(),
-            },
+                None => match code_editor {
+                    Some(e) => e,
+                    None => log_area.into_any_element(),
+                },
+            }
         };
 
         // 时间线来源条:放在日志区上方,先于 body 构建(渲染需要 &mut cx)
@@ -19988,6 +23638,9 @@ impl AppView {
             .children(self.render_col_menu(pal, cx))
             .children(self.render_col_vis_menu(pal, cx))
             .children(self.render_col_resize_overlay(pal, cx))
+            // CSV:分隔符 / 表头 / 列显隐下拉与列宽拖拽浮层
+            .children(self.render_csv_menus(window, cx))
+            .children(self.render_csv_resize_overlay(cx))
             // 复制等操作的短提示:贴着鼠标位置上方出现
             .children(toast_el)
             // 选区层放在内容之后,才能在行底色之上画出选中高亮
@@ -21742,6 +25395,47 @@ fn toolbar_icon_btn(
         })
 }
 
+/// CSV 浮层里的一行菜单项:左侧勾选位 + 文案(与编码菜单同款)
+fn csv_menu_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    pal: &'static Palette,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme::scaled(11.0)))
+                .text_color(theme::hex(pal.primary))
+                .child(if checked { "✓" } else { "" }),
+        )
+        .child(
+            div()
+                .text_size(px(theme::scaled(12.0)))
+                .text_color(if checked {
+                    theme::hex(pal.text1)
+                } else {
+                    theme::hex(pal.text2)
+                })
+                .child(label),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -21913,7 +25607,7 @@ mod tests {
         assert!(shows_table(&t), "日志标签初始应为表格");
 
         // 模拟点击:表格 → 经典(守卫只看 params/code,不看当前标志)
-        let togglable = |t: &Tab| t.params.is_some() && t.code.is_none();
+        let togglable = |t: &Tab| t.params.is_some() && t.is_log();
         assert!(togglable(&t));
         t.table = !t.table;
         assert!(!shows_table(&t), "已切到经典");

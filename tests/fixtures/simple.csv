@@ -1,0 +1,5 @@
+time,level,source,message
+2026-12-08T10:00:00Z,INFO,app,started
+2026-12-08T10:00:01Z,WARN,app,slow response
+2026-12-08T10:00:02Z,ERROR,db,connection failed
+2026-12-08T10:00:03Z,DEBUG,net,retry

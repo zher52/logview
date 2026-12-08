@@ -1,0 +1,9 @@
+id,name,note,price
+1,Widget,"Small, blue widget",9.99
+2,Gadget,"He said ""hi""",19.5
+3,Doohickey,"Line one
+Line two",5
+4,Thing,,12.25
+5,Sprocket,Plain note,7.5
+6,Cog,"Comma, quote ""and"" newline
+here",3.5

@@ -12,6 +12,7 @@ mod code;
 mod code_input;
 mod columns;
 mod command;
+mod csv;
 mod encoding;
 mod i18n;
 mod level;
