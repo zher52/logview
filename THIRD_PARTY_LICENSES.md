@@ -26,7 +26,7 @@ https://github.com/ionic-team/ionicons
 
 | 依赖 | 版本 | 许可 |
 |---|---|---|
-| gpui-kit | 0.11 | Apache-2.0 |
+| gpui-kit | 0.12 | Apache-2.0 |
 | serde / serde_json | 1 | MIT OR Apache-2.0 |
 | regex | 1 | MIT OR Apache-2.0 |
 | dirs | 5 | MIT OR Apache-2.0 |

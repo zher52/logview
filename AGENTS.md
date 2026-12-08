@@ -19,7 +19,7 @@
 
 | 层 | 选择 |
 |---|---|
-| UI | `gpui-kit 0.11`（GPUI / gpui-component），组件与主题令牌，locale 跟随界面语言（`zh-CN` / `en` / `ru`） |
+| UI | `gpui-kit 0.12`（GPUI / gpui-component），组件与主题令牌，locale 跟随界面语言（`zh-CN` / `en` / `ru`） |
 | 并发 | 每标签一个 worker 线程；`crossbeam-channel` 传递命令与消息 |
 | 网络 | `reqwest` blocking + rustls；`ssh2`（libssh2）blocking |
 | 凭据 | `keyring`（macOS / Windows / Linux 原生后端） |
@@ -167,7 +167,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 错误：面向用户的消息用可读 `String`（中文为源文案，带插值时用 `i18n::tf`），可操作；worker 通过 `Msg::Error` 上报。
 - 注释：模块顶部 `//!` 一句话职责；非直观逻辑写中文行内注释。
 - 命名：类型/文件与职责对应；UI 以中文为源文案，经 `i18n` 词典切换英文，协议字段英文。
-- 依赖：新增依赖需说明理由；UI 层锁定 `gpui-kit 0.11`，升级需同步适配 API。
+- 依赖：新增依赖需说明理由；UI 层锁定 `gpui-kit 0.12`，升级需同步适配 API（0.12 相对 0.11 有 feature 拆分与 `PopupMenuItem` 字段变更，本仓库代码无需改动即可通过编译与单测）。
 - 许可：新增源文件头部加
   ```rust
   // SPDX-License-Identifier: AGPL-3.0-only
