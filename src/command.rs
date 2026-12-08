@@ -109,6 +109,13 @@ pub struct CommandPreset {
     /// 打开后自动启用的扩展列配置 id
     #[serde(default)]
     pub column_config_ids: Vec<String>,
+    /// 用户是否手工调整过 `column_config_ids`
+    ///
+    /// 内置预设升级时靠 `backfill_builtin_preset_fields` 补默认列引用,判据曾是
+    /// 「列表为空」。但用户主动取消勾选全部列后列表同样为空,升级补默认会把用户
+    /// 的选择灌回来。此标记在用户改动过列引用时置位,backfill 见到它即不再干预。
+    #[serde(default)]
+    pub columns_customized: bool,
     /// 按列覆盖显示参数(宽度/省略方式);未列出的列用全局列配置里的值
     #[serde(default)]
     pub column_overrides: Vec<ColumnOverride>,
@@ -180,6 +187,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
             "builtin-logcat-pkg".into(),
             "builtin-logcat-tag".into(),
         ],
+        columns_customized: false,
         // 包名(如 com.google.android.gms.persistent)明显比默认列宽长,给宽一点;
         // PID/TID 是固定几位数字,窄一些省空间。
         column_overrides: vec![
@@ -279,6 +287,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         }],
         level_config_id: Some("builtin-android-logcat".into()),
         column_config_ids: Vec::new(),
+        columns_customized: false,
         column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
@@ -322,6 +331,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: Some("builtin-android-logcat".into()),
         column_config_ids: Vec::new(),
+        columns_customized: false,
         column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
@@ -348,6 +358,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        columns_customized: false,
         column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
@@ -381,6 +392,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        columns_customized: false,
         column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
@@ -412,6 +424,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        columns_customized: false,
         column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
@@ -443,6 +456,7 @@ pub fn builtin_presets() -> Vec<CommandPreset> {
         resolve: Vec::new(),
         level_config_id: None,
         column_config_ids: Vec::new(),
+        columns_customized: false,
         column_overrides: Vec::new(),
         map_specs: Vec::new(),
         builtin: true,
@@ -472,6 +486,22 @@ pub fn picker_presets(presets: &[CommandPreset], local: bool) -> Vec<&CommandPre
 
 pub fn find<'a>(presets: &'a [CommandPreset], id: &str) -> Option<&'a CommandPreset> {
     presets.iter().find(|p| p.id == id)
+}
+
+/// 从所有预设的列引用里剔除某个扩展列 id(用于删除扩展列时清理悬空引用)。
+///
+/// 命中的预设会把 `columns_customized` 置位:即使用户只是删了列(而非手工调整引用),
+/// 该预设的列集也已偏离内置默认,升级 backfill 不应再回灌。返回被改动的预设数。
+pub fn strip_column_ref(presets: &mut [CommandPreset], col_id: &str) -> usize {
+    let mut n = 0;
+    for p in presets.iter_mut() {
+        if let Some(pos) = p.column_config_ids.iter().position(|x| x == col_id) {
+            p.column_config_ids.remove(pos);
+            p.columns_customized = true;
+            n += 1;
+        }
+    }
+    n
 }
 
 /// 按 id 取可用于目标的预设(不做禁用检查:禁用只是不在选择器出现,
@@ -815,6 +845,40 @@ mod tests {
     }
 
     #[test]
+    fn strip_column_ref_removes_refs_and_marks_customized() {
+        // 删除扩展列时应从各预设剔除引用:命中项置 columns_customized(防升级回灌),
+        // 未引用该项的预设保持不动(连标记也不置位)。
+        let mut presets = builtin_presets();
+        // 让「logcat 全部」引用一个待删列,并清掉自定义标记
+        let some = presets
+            .iter_mut()
+            .find(|p| p.id == "adb-logcat-all")
+            .unwrap();
+        some.column_config_ids = vec!["builtin-logcat-pid".into(), "col-x".into()];
+        some.columns_customized = false;
+
+        let n = strip_column_ref(&mut presets, "col-x");
+        assert_eq!(n, 1, "只有一个预设引用了 col-x");
+
+        let all = find(&presets, "adb-logcat-all").unwrap();
+        assert_eq!(
+            all.column_config_ids,
+            vec!["builtin-logcat-pid".to_string()]
+        );
+        assert!(all.columns_customized, "引用被改动后应置位");
+        // 其它预设未被触碰
+        let pkg = find(&presets, "adb-logcat-package").unwrap();
+        assert!(pkg.column_config_ids.is_empty());
+        assert!(!pkg.columns_customized, "无关预设不该被置位");
+    }
+
+    #[test]
+    fn strip_column_ref_noop_when_unreferenced() {
+        let mut presets = builtin_presets();
+        assert_eq!(strip_column_ref(&mut presets, "no-such-col"), 0);
+    }
+
+    #[test]
     fn adb_all_omits_device_flag_when_empty() {
         let presets = builtin_presets();
         let p = find(&presets, "adb-logcat-all").unwrap();
@@ -901,6 +965,7 @@ mod tests {
             resolve: Vec::new(),
             level_config_id: None,
             column_config_ids: Vec::new(),
+            columns_customized: false,
             column_overrides: Vec::new(),
             map_specs: Vec::new(),
             builtin: false,
@@ -932,6 +997,7 @@ mod tests {
                 resolve: Vec::new(),
                 level_config_id: None,
                 column_config_ids: Vec::new(),
+                columns_customized: false,
                 column_overrides: Vec::new(),
                 map_specs: Vec::new(),
                 builtin: false,
@@ -949,6 +1015,7 @@ mod tests {
                 resolve: Vec::new(),
                 level_config_id: None,
                 column_config_ids: Vec::new(),
+                columns_customized: false,
                 column_overrides: Vec::new(),
                 map_specs: Vec::new(),
                 builtin: false,
@@ -1095,6 +1162,7 @@ mod tests {
             resolve: Vec::new(),
             level_config_id: None,
             column_config_ids: Vec::new(),
+            columns_customized: false,
             column_overrides: Vec::new(),
             map_specs: Vec::new(),
             builtin: false,

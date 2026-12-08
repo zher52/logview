@@ -96,9 +96,10 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 跟随语义：贴底才跟进；上滚自动暂停并累计 `pending_new`；回到底部恢复。“跳至末尾”先 `SeekEnd` 再等 `Replace`，banner 由 `pending_tail_banner` 控制。
 - 表格视图（`Tab.table`，默认取设置 `table_view`）：`table_cols()` 是列清单唯一来源（表头/行渲染/`row_sizes` gutter 共用），列宽持久化在 `table_col_widths`；表格模式下消息列按 `Line.ts_end` 剥离行首时间戳原文，ANSI/检索/链接区间经 `project_ranges`/`project_links` 平移进显示坐标系，复制整行仍给原文（选区字节与原文一致，无需映射）；代码/JSON 标签强制经典视图。
 - 列过滤全部收口在 `Tab::passes`（单一可见性谓词）：级别= `Tab.hidden`、时间= `time_from/to`、来源= `member_on`、消息= `Tab.msg_filter`、扩展列= `Tab.col_filters`（值清单在弹层打开时对可见行聚合）；状态均为每标签内存态，不落盘。
+- 列显隐（`Tab.hidden_cols`，每标签内存态不落盘）：工具栏「列」下拉（`render_col_vis_menu`）逐列切换，`table_cols()` 内的 `push` 经自由函数 `col_hidden(key, hidden)` 过滤；消息列 key 为 `"message"` 恒不隐藏。折叠列是行内功能图标（`key: None`），不进可选列清单。表头 / 行渲染 / 列宽 gutter 共用同一 `table_cols()`，显隐自动一致。
 - 扩展列：`annotate` 在逐行标注时用 `columns::Engine` 提取，结果存 `LineStore.field_spans`（与 `lines` 平行的 span 表，drain/retain_src/clear 全操作同步）；配置变更走 `reconcile_cols` → `relevel` 分帧重提取（`relevel_range` 同帧重算级别+提取）；字典列渲染时查 `Tab.dictionary`（键 `(行来源, 列 id)`，worker 经 `Msg::Map` 上报）。
 - 消息列剥离时间戳需**同时**满足「表格视图 + 时间列在显示 + 该行有行内时间戳」（`AppView::message_offset`）：只剥离不显示会让时间从界面彻底消失。改这里的判定务必连带更新该函数与 `message_offset_requires_table_and_visible_time_column`。
-- 内置扩展列（`columns::builtin_configs`，`columns.rs`）随设置载入按 id 补齐，默认 `enabled: false`，由命令预设的 `column_config_ids` 选中后才随标签启用；内置预设升级新增的字段由 `store::backfill_builtin_preset_fields` 补进老配置（仅在用户没自定义过、即字段为空时填），否则新能力对老用户不生效。
+- 内置扩展列（`columns::builtin_configs`，`columns.rs`）随设置载入按 `columns::restore_builtin` 补回（按 id 判重，不覆盖用户改动），默认 `enabled: false`，由命令预设的 `column_config_ids` 选中后才随标签启用；设置页扩展列区的「恢复内置列」按钮（`reset_builtin_columns`）复用同一函数，误删后无需重启即可补回。内置预设升级新增的字段由 `store::backfill_builtin_preset_fields` 补进老配置（仅在用户没自定义过、即 `column_config_ids` 为空**且 `columns_customized` 未置位**时填），否则新能力对老用户不生效。内置预设的 argv/字段仍只读（`preset_begin_edit` 对 builtin 直接返回），但其列引用可在行内直接编辑（`preset_builtin_toggle_column`，即时写回并置 `columns_customized`）；自定义预设保存时（`preset_save`）同样置位，防止用户主动清空的选择在升级时被回灌。删除扩展列（`remove_column`）经 `command::strip_column_ref` 从所有预设剔除该 id 引用并置位；有引用时先经 `del_column` 进入行内二次确认（`SettingsPanel::col_del_confirm`）。
 
 ### 3. 命令源（0.3.0）
 
