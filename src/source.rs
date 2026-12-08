@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use crate::command::CommandPlan;
+use crate::command::{CommandPlan, MapSpec};
 use crate::i18n;
 use crate::session::{self, ConnAsk, SshSession, SshTarget};
 use crate::ssrf::{validate_url, Validated};
@@ -1014,6 +1014,31 @@ pub(crate) fn capture_local(argv: &[String]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// 执行一组字典映射命令,返回成功的 `(列 id, 键值对)`。
+///
+/// 单条失败或输出为空时跳过该项:调用方保留旧字典,渲染侧回退原始提取值。
+/// 命令源打开时与流运行期间刷新时共用这一入口。
+pub fn run_maps(
+    target: &ExecTarget,
+    maps: &[MapSpec],
+    mut ask: ConnAsk<'_>,
+) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out = Vec::new();
+    for m in maps {
+        let got = match target {
+            ExecTarget::Local => capture_local(&m.argv),
+            t => capture_ssh(t, &m.argv, ask.reborrow()),
+        };
+        if let Ok(text) = got {
+            let pairs = crate::command::parse_map_output(&text);
+            if !pairs.is_empty() {
+                out.push((m.key.clone(), pairs));
+            }
+        }
+    }
+    out
+}
+
 /// 打开命令源:先求值(如 PID),再 spawn 子进程 / 建立 SSH exec 通道
 pub fn open_command(
     p: &SourceParams,
@@ -1047,18 +1072,9 @@ pub fn open_command(
             &[("a", a.to_string())],
         ));
     }
-    // 字典映射命令:主命令已就绪后逐条执行(每次打开/重连重新求值);
-    // 单条失败只跳过该项,不影响日志流本身(单元格退回显示原始提取值)
-    let mut maps = Vec::new();
-    for m in &plan.maps {
-        let out = match target {
-            ExecTarget::Local => capture_local(&m.argv),
-            t => capture_ssh(t, &m.argv, ask.reborrow()),
-        };
-        if let Ok(out) = out {
-            maps.push((m.key.clone(), crate::command::parse_map_output(&out)));
-        }
-    }
+    // 字典映射命令:逐条执行;单条失败只跳过该项,不影响日志流本身
+    // (单元格退回显示原始提取值)。worker 在流启动后还会按需刷新。
+    let maps = run_maps(target, &plan.maps, ask.reborrow());
     match target {
         ExecTarget::Local => spawn_local(argv, maps),
         ExecTarget::Ssh {
@@ -1452,5 +1468,48 @@ mod tests {
         assert!(!p.needs_secret());
         assert!(!p.has_secret());
         assert!(crate::secrets::Secret::from_params(&p).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_maps_is_generic_and_skips_failed_or_empty_outputs() {
+        // 映射机制只认「键 值」输出,不依赖 adb / logcat / PID 等具体语义。
+        let maps = vec![
+            MapSpec {
+                key: "unit-id".into(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '1 alpha\\n2 beta\\n'".into(),
+                ],
+            },
+            MapSpec {
+                key: "empty".into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            },
+            MapSpec {
+                key: "failed".into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "exit 3".into()],
+            },
+        ];
+        let mut host = |_: &HostKeyInfo| HostKeyDecision::Reject;
+        let mut auth = |_: &AuthPromptInfo| None;
+        let got = run_maps(
+            &ExecTarget::Local,
+            &maps,
+            ConnAsk {
+                host: &mut host,
+                auth: &mut auth,
+            },
+        );
+        assert_eq!(got.len(), 1, "失败与空输出不应进入字典");
+        assert_eq!(got[0].0, "unit-id");
+        assert_eq!(
+            got[0].1,
+            vec![
+                ("1".to_string(), "alpha".to_string()),
+                ("2".to_string(), "beta".to_string())
+            ]
+        );
     }
 }

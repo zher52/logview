@@ -950,6 +950,7 @@
 "table.filter_all" = "Показать все"
 "table.filter_none" = "Скрыть все"
 "table.filter_values_ph" = "Поиск в списке…"
+"table.refresh_map" = "Обновить значения сопоставления"
 
 # ---- column value list: invert / only-matches ----
 "table.filter_invert" = "Инвертировать"
