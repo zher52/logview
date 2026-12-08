@@ -480,7 +480,7 @@ pub enum DocKind {
 ///
 /// 所有打开入口(CLI argv、拖入窗口、macOS「打开方式」、链接、最近打开、对话框)
 /// 都必须走这里,避免某条入口漏掉某类文档而按日志打开。
-pub fn document_tab_for_path(
+fn document_tab_for_path(
     settings: &Settings,
     path: &str,
     settings_rev: u64,
@@ -1145,11 +1145,23 @@ impl Tab {
         let decoded = dec.push(&bytes, true);
         let encoding = dec.encoding_name().unwrap_or("UTF-8");
         let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let text = String::from_utf8(decoded).ok()?;
+        // 解码/二进制守卫失败也**不能**掉回日志视图(用户报过的 bug):
+        // 按 UTF-8 lossy 打开,并把原因作为打开告警显示在 CSV 视图里。
+        // 只有文件根本读不出来(metadata/read 失败)才返回 None,由日志路径报打开错误。
+        let (text, mut note) = match String::from_utf8(decoded) {
+            Ok(t) => (t, None),
+            Err(e) => (
+                String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                Some(i18n::tf(
+                    "csv.open.decode_failed",
+                    &[("enc", encoding.to_string())],
+                )),
+            ),
+        };
         if Self::looks_binary(&text) {
-            return None;
+            note = Some(i18n::t("csv.open.binary_like").to_string());
         }
-        Some(Tab::csv_file(
+        let mut t = Tab::csv_file(
             settings,
             path,
             text,
@@ -1159,7 +1171,16 @@ impl Tab {
             truncated,
             rev,
             shared,
-        ))
+        );
+        if let Some(msg) = note {
+            if let Some(d) = t.csv_doc_mut() {
+                d.issues.push(crate::csv::CsvIssue {
+                    line: 0,
+                    kind: crate::csv::CsvIssueKind::Open(msg),
+                });
+            }
+        }
+        Some(t)
     }
 
     fn compile_search(&mut self) {
@@ -1750,6 +1771,8 @@ struct CsvUi {
     rename: Option<(usize, Entity<InputState>)>,
     /// 操作反馈(如新增行被当前筛选隐藏),显示在状态栏
     hint: Option<String>,
+    /// 已关闭打开告警条(编码/二进制)
+    note_dismissed: bool,
 }
 
 /// CSV 表格里需要二次确认的操作
@@ -1782,6 +1805,7 @@ impl Default for CsvUi {
             confirm: None,
             rename: None,
             hint: None,
+            note_dismissed: false,
         }
     }
 }
@@ -3716,6 +3740,8 @@ impl AppView {
                 t.id = id;
                 self.tabs[ti] = t;
                 self.active = ti;
+                // 复用同一标签承载新文档:旧文档的 CSV 渲染态(选区/滚动/列宽缓存)作废
+                self.csv_ui.remove(&id);
                 self.rows_cache.invalidate();
                 self.dialog = Dialog::None;
                 self.record_recent_opt(params, remember);
@@ -4512,6 +4538,8 @@ impl AppView {
         if let Some(id) = closed_id {
             // 关闭标签页时丢弃它的待确认主机,并关闭对应弹窗
             self.host_key_queue.retain(|(t, _)| *t != id);
+            // CSV 渲染态按标签 id 挂在 AppView 上,标签关闭后一并释放
+            self.csv_ui.remove(&id);
             self.tab_pick.retain(|t| *t != id);
             if let Dialog::HostKey(f) = &self.dialog {
                 if f.tab == id {
@@ -20303,6 +20331,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (_, tab) = self.active_csv()?;
+        // CSV 的 UI 状态是惰性建立的:不在这里建,首帧 csv_ui 缺失会让网格
+        // 直接渲染成空白(连表头都没有),渲染是唯一必经入口,故在此收口。
+        self.csv_ui_mut(tab);
         let notice = self.render_csv_notice(tab, cx);
         let body: AnyElement = match self.csv_doc_of(tab).map(|d| d.pane)? {
             crate::csv::CsvPane::Table => self.render_csv_grid(tab, cx),
@@ -20356,6 +20387,16 @@ impl AppView {
             .get(&tab)
             .and_then(|u| u.rename.as_ref().map(|(_, ed)| ed.clone()));
         let overwrite = self.confirm_overwrite;
+        // 打开阶段的告警(编码回退/疑似二进制):只在 CSV 视图里提示,可关闭
+        let open_note = self
+            .csv_doc_of(tab)
+            .and_then(|d| {
+                d.issues.iter().find_map(|i| match &i.kind {
+                    crate::csv::CsvIssueKind::Open(m) => Some(m.clone()),
+                    _ => None,
+                })
+            })
+            .filter(|_| !self.csv_ui.get(&tab).is_some_and(|u| u.note_dismissed));
         // 关闭确认只对「当前活动的那个 CSV 标签」生效;切走即失效
         let mut close_id = self.csv_close_ask;
         if let Some(id) = close_id {
@@ -20365,7 +20406,12 @@ impl AppView {
                 close_id = None;
             }
         }
-        if pending.is_none() && rename.is_none() && !overwrite && close_id.is_none() {
+        if pending.is_none()
+            && rename.is_none()
+            && !overwrite
+            && close_id.is_none()
+            && open_note.is_none()
+        {
             return None;
         }
         let mut bar = div()
@@ -20499,6 +20545,24 @@ impl AppView {
                 .child(
                     Self::csv_text_btn("csv-rename-no", i18n::t("common.cancel"), false, true, pal)
                         .on_click(cx.listener(|v, _e, w, cx| v.csv_cancel_rename(w, cx))),
+                );
+        } else if let Some(note) = open_note {
+            // 打开告警(编码回退 / 疑似二进制):内容可能不完整,给出原因而不是静默降级
+            bar = bar
+                .child(SharedString::from(note))
+                .child(div().flex_1())
+                .child(
+                    Self::csv_text_btn(
+                        "csv-note-ok",
+                        i18n::t("csv.open.dismiss"),
+                        false,
+                        true,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |v, _e, _w, cx| {
+                        v.csv_ui_mut(tab).note_dismissed = true;
+                        cx.notify();
+                    })),
                 );
         }
         Some(bar.into_any_element())
@@ -25499,6 +25563,88 @@ mod tests {
         assert_eq!(super::kind_for_path("/tmp/a.CSV"), super::DocKind::Csv);
         assert_eq!(super::kind_for_path("/tmp/a.TSV"), super::DocKind::Csv);
         assert_eq!(super::kind_for_path("/tmp/a.log"), super::DocKind::Log);
+    }
+
+    #[test]
+    fn every_csv_fixture_routes_to_csv_view() {
+        // tests/fixtures 下的每个 .csv/.tsv 都必须进 CSV 文档视图:
+        // 曾经 read/解码/二进制守卫任一失败都会静默回退成日志视图(用户报的「拖入还是日志视图」)
+        let settings = crate::store::Settings::default();
+        let mut engines = SharedEngines::new(&settings);
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"));
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("fixtures 目录应存在")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| crate::csv::is_csv_path(n))
+            .collect();
+        names.sort();
+        assert!(names.len() >= 15, "样本数量异常: {names:?}");
+        for n in &names {
+            let path = dir.join(n);
+            let path = path.to_str().expect("样本路径应为 UTF-8");
+            let t = super::document_tab_for_path(&settings, path, 0, &mut engines);
+            let t = t.unwrap_or_else(|| panic!("{n} 没有构造出文档标签(会掉回日志视图)"));
+            assert!(t.is_csv(), "{n} 没有进 CSV 视图");
+            assert!(t.csv_doc().is_some_and(|d| d.path.exists()), "{n} 路径不对");
+        }
+    }
+
+    #[test]
+    fn csv_layout_has_header_geometry() {
+        // 空白网格事故的护栏:网格渲染完全依赖 csv_layout 给出列与总宽,
+        // 正常样本必须至少两列、总宽大于行号列,且不应带打开告警
+        let settings = crate::store::Settings::default();
+        let mut engines = SharedEngines::new(&settings);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/quoted.csv");
+        let t = super::document_tab_for_path(&settings, path, 0, &mut engines).expect("CSV 标签");
+        let d = t.csv_doc().expect("CSV 文档");
+        assert!(
+            !d.issues
+                .iter()
+                .any(|i| matches!(i.kind, crate::csv::CsvIssueKind::Open(_))),
+            "正常样本不应有打开告警"
+        );
+        let l = super::AppView::csv_layout(d, true, 12.0, 24.0);
+        assert!(l.cols.len() >= 2, "列数不足: {}", l.cols.len());
+        assert!(l.total_w > l.row_num_w, "总宽必须大于行号列");
+        assert!(l.row_h > 0.0 && l.header_h >= 28.0);
+        let l2 = super::AppView::csv_layout(d, false, 12.0, 24.0);
+        assert_eq!(l2.row_num_w, 0.0);
+        assert!(l2.total_w > 0.0, "关掉行号列也不能是 0 宽网格");
+    }
+
+    #[test]
+    fn degraded_csv_still_opens_in_csv_view() {
+        // .csv 读得到字节就绝不允许掉回日志视图:疑似二进制也要开 CSV 视图并带打开告警
+        let settings = crate::store::Settings::default();
+        let mut engines = SharedEngines::new(&settings);
+        let dir = std::env::temp_dir();
+        let p = dir.join("logview_degraded_probe.csv");
+        std::fs::write(&p, b"a,b\n\x00\x01\x02\n").expect("写临时样本");
+        let path = p.to_str().expect("临时路径应为 UTF-8");
+        let t = super::document_tab_for_path(&settings, path, 0, &mut engines)
+            .expect("可读的 .csv 必须构造 CSV 标签");
+        assert!(t.is_csv(), "疑似二进制也不能掉回日志视图");
+        assert!(
+            t.csv_doc().is_some_and(|d| d
+                .issues
+                .iter()
+                .any(|i| matches!(i.kind, crate::csv::CsvIssueKind::Open(_)))),
+            "降级打开应带打开告警"
+        );
+        // 读不到的文件仍交给日志路径(那里会显示打开错误)
+        assert!(
+            super::document_tab_for_path(
+                &settings,
+                "/tmp/logview-no-such-file-26120801.csv",
+                0,
+                &mut engines
+            )
+            .is_none(),
+            "读不到的文件不该构造 CSV 标签"
+        );
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

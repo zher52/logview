@@ -190,6 +190,8 @@ pub enum CsvIssueKind {
     Ragged { expected: usize, got: usize },
     /// csv 解析器报错(未闭合引号等)
     Parse(String),
+    /// 打开阶段的问题(编码/二进制等):按 CSV 视图打开但内容可能不完整
+    Open(String),
 }
 
 impl CsvIssue {
@@ -554,6 +556,7 @@ impl CsvDoc {
         {
             let msg = match &issue.kind {
                 CsvIssueKind::Parse(m) => m.clone(),
+                CsvIssueKind::Open(m) => m.clone(),
                 CsvIssueKind::Ragged { .. } => String::new(),
             };
             return Err(format!("{}|{}", issue.line, msg));

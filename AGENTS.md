@@ -33,7 +33,7 @@
 ```bash
 cargo build                      # 调试构建(依赖按 opt-level=2 编译)
 cargo run -- sample/app.log      # 打开示例日志
-cargo test --locked              # 265 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
+cargo test --locked              # 268 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
 cargo fmt --all                  # CI 会检查
 cargo clippy --all-targets --locked
 
@@ -168,6 +168,8 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - CSV 视图有独立工具栏（类型徽标 `CSV`/`TSV`、只读 / 编辑开关、表格 / 代码分段切换、分隔符下拉、表头开关、列显隐清单、撤销、重做、保存、清除过滤）、独立状态栏（总 / 可见行数、列数、选区、分隔符、编码、解析告警数、截断提示）与独立表格网格（吸顶表头、行号列、可拖拽列宽、横向滚动、`v_virtual_list` 纵向虚拟滚动、默认只读）；超出行数 / 字节上限时截断并转只读。状态栏编码菜单新增 CSV 分支：重读文件并按所选编码重建模型。
 - 代码页在表格未修改时显示原文、修改后显示重新序列化的文本；从代码切回表格会解析编辑缓冲并替换模型（解析失败则留在代码页），面板切换按表头名恢复列顺序 / 隐藏列 / 过滤。新快捷键：`⌘/Ctrl+E` 切换编辑模式、`⌘/Ctrl+S` 保存、`⌘/Ctrl+Z` / `Shift+⌘/Ctrl+Z` 撤销 / 重做表格编辑、`⌘/Ctrl+F` 聚焦当前列过滤、`Tab` / `Shift+Tab` 在单元格间移动、`Enter` 进入编辑或提交、`Esc` 取消。
 - - 只读表格的交互:方向键在可见行列间移动(Shift 扩展选区)、`⌘/Ctrl+A` 全选、直接键入即以该字符进入编辑、双击或 Enter 进入编辑,Enter 提交后下移到下一个可见单元格、Tab 提交并右移、Esc 取消;字段内含换行的单元格行内只显示首行并加 `⏎` 标记,悬停提示显示完整内容。右键菜单提供复制单元格 / 本行 / 本列、行列增删、重命名、左移 / 右移该列。列重排走右键「左移 / 右移该列」(未实现拖拽表头换序);单元格内换行编辑请到代码面板完成。
+- `.csv` / `.tsv` 的扩展名即是视图承诺:`Tab::try_csv_tab` 只在文件读不出来(`metadata` / `read` 失败)时返回 `None` 交给日志路径报打开错误;读到字节但解码不完整或疑似二进制时按 UTF-8 lossy 打开,并往 `CsvDoc.issues` 塞一条 `CsvIssueKind::Open(原因)`,由 `render_csv_notice` 的告警条显示(可关闭)。绝不允许 `.csv`/`.tsv` 静默降级成日志视图——`every_csv_fixture_routes_to_csv_view` / `degraded_csv_still_opens_in_csv_view` 钉住这条。
+- CSV 的渲染态在 `AppView.csv_ui`(`HashMap<tab id, CsvUi>`)里惰性建立,唯一必经入口是 `render_csv_pane` 顶部的 `csv_ui_mut(tab)`;漏掉它首帧就会渲染成空白网格(连表头都没有),新增 CSV 渲染入口时必须保证该状态已建立。
 - 关闭有未保存修改的 CSV 标签会先弹「保存并关闭 / 放弃修改 / 取消」;`mtime` / 长度变化时保存会弹「覆盖 / 重新加载 / 取消」。CSV 文件在打开时一次性读取解析(未做分批加载线程),超过行数 / 字节上限即截断为只读并在状态栏提示。
 `store.rs` 新增 `CsvSettings`（`Settings.csv`，字段均 `#[serde(default)]`）：`delimiter`（`"auto"` / `comma` / `tab` / `semicolon` / `pipe`）、`header`（`"auto"` / `"always"` / `"never"`）、`font_size`、`wrap`（默认关）、`show_row_numbers`（默认开）、`max_rows`（默认 `csv::DEFAULT_MAX_ROWS` = 200000）、`max_mb`（默认 64）；设置页新增「CSV/TSV」分组与「恢复默认」，三语同步。`main.rs` 声明 `mod csv;`。
 
