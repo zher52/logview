@@ -16,6 +16,7 @@
 - 设置页命令预设列表改为三列表格(预设命令 | 默认显示列 | 操作),列头只出现一次;内置预设的「默认显示列」由逐行小标题改为表头下的胶囊标签(选中=主色实心,未选=浅灰),标签由文本自适应、最多两排,超出则区内滚动。
 - 依赖升级:`gpui-kit` 0.11 → 0.12(传递依赖 `gpui-pre` 0.3.15)。0.12 有 feature 拆分与 `PopupMenuItem` 字段变更,本仓库代码无需适配即可编译;升级前已在 macOS 实测 `cargo fmt --all -- --check` 与 `cargo test --locked`(190 项单测 + 2 项打包校验)全绿。
 - 依赖升级:`chardetng` 0.1.17 → 1.0.0(字符编码自动识别)。1.0 把 `EncodingDetector::new` 与 `guess` 的开关改为显式枚举(`Iso2022JpDetection` / `Utf8Detection`),`src/encoding.rs` 同步适配,行为与 0.1.x 一致(ISO-2022-JP 仍参与猜测、UTF-8 猜测仍开启)。
+- 依赖升级(安全):`serde_json` 1.0.154 → 1.0.157,修复 RUSTSEC-2026-0649(RawValue 反序列化绕过校验)与 RUSTSEC-2026-0650(嵌套输入导致栈溢出);此两条使 `audit` 检查在每次 CI 上失败。
 
 ### Fixed
 
