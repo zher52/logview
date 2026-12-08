@@ -130,6 +130,20 @@ pub fn builtin_configs() -> Vec<ColumnConfig> {
     ]
 }
 
+/// 补齐缺失的内置列(按 id 判重,已存在的不覆盖用户改动),返回补回的条数。
+///
+/// 载入设置与「恢复内置列」共用:内置列是开箱即用的基础设施,误删后应能一键补回。
+pub fn restore_builtin(configs: &mut Vec<ColumnConfig>) -> usize {
+    let mut added = 0;
+    for b in builtin_configs() {
+        if !configs.iter().any(|c| c.id == b.id) {
+            configs.push(b);
+            added += 1;
+        }
+    }
+    added
+}
+
 /// 编译后的扩展列集(按标签启用列表顺序)
 pub struct Engine {
     /// (列序号 = 启用列表下标, 编译后的正则)
@@ -388,5 +402,31 @@ mod builtin_tests {
         assert!(builtin_configs()
             .iter()
             .any(|c| c.id == "builtin-logcat-pkg"));
+    }
+
+    #[test]
+    fn restore_builtin_adds_missing_and_keeps_edits() {
+        // 误删内置列后应能补回;已存在的内置列(用户可能改过正则)不被覆盖
+        let mut configs = builtin_configs();
+        let n_all = configs.len();
+        // 删掉包名列,并改掉 Tag 列的正则
+        configs.retain(|c| c.id != "builtin-logcat-pkg");
+        if let Some(c) = configs.iter_mut().find(|c| c.id == "builtin-logcat-tag") {
+            c.regex = "user-edited".into();
+        }
+
+        let added = restore_builtin(&mut configs);
+        assert_eq!(added, 1, "只补回缺失的那一个");
+        assert_eq!(configs.len(), n_all);
+        assert!(configs.iter().any(|c| c.id == "builtin-logcat-pkg"));
+        // 用户改过的内置列保持原样
+        let tag = configs
+            .iter()
+            .find(|c| c.id == "builtin-logcat-tag")
+            .unwrap();
+        assert_eq!(tag.regex, "user-edited");
+
+        // 再调一次:齐全时补 0 个
+        assert_eq!(restore_builtin(&mut configs), 0);
     }
 }

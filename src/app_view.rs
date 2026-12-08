@@ -444,6 +444,9 @@ pub struct Tab {
     msg_filter: Option<MsgFilter>,
     /// 扩展列值过滤:列 id → 条件;过滤激活时无提取值的行默认隐藏
     col_filters: BTreeMap<String, ColFilter>,
+    /// 本标签页手动隐藏的列 id(含基础列 "src"/"time"/"line"/"follow";消息列不可隐藏)。
+    /// 仅内存态、不落盘:表格视图的列显隐是随用随调的临时偏好,与持久化的列宽不同。
+    hidden_cols: Vec<String>,
     /// 字典映射(pid→包名 等):(来源号, 列 id)→ 键值表;
     /// worker 每次打开/重连命令时执行映射命令并上报
     dictionary: BTreeMap<(u8, String), BTreeMap<String, String>>,
@@ -761,6 +764,7 @@ impl Tab {
             col_engine,
             msg_filter: None,
             col_filters: BTreeMap::new(),
+            hidden_cols: Vec::new(),
             dictionary: BTreeMap::new(),
         }
     }
@@ -851,6 +855,7 @@ impl Tab {
             ),
             msg_filter: None,
             col_filters: BTreeMap::new(),
+            hidden_cols: Vec::new(),
             dictionary: BTreeMap::new(),
         }
     }
@@ -2062,6 +2067,9 @@ struct SettingsDialog {
     // —— 扩展列配置编辑 ——
     /// 选中的扩展列下标
     col_sel: usize,
+    /// 是否处于列编辑态:仅在用户点选某列或点「新建」后为真。为假时右侧编辑
+    /// 表单与列表高亮都不显示(默认不留选中,避免凭空展示上一列的表单)。
+    col_editing: bool,
     /// 选中列的名称与提取正则输入框
     col_name: Entity<InputState>,
     col_regex: Entity<TextareaState>,
@@ -2071,6 +2079,10 @@ struct SettingsDialog {
     col_ellipsis: crate::columns::Ellipsis,
     /// 正则校验失败说明
     col_err: Option<String>,
+    /// 待确认删除的扩展列 id(有预设引用时先二次确认;None = 无确认在途)
+    col_del_confirm: Option<String>,
+    /// 扩展列操作提示(如恢复内置列后的反馈)
+    col_notice: Option<String>,
     /// 保存/恢复等操作的提示
     ts_notice: Option<String>,
     /// 正则着色装饰基于哪个主题生成(None = 尚未生成,主题切换后据此重算)
@@ -2324,6 +2336,11 @@ const LINE_W: f32 = 52.0;
 const LEVEL_W: f32 = 46.0;
 /// 表格视图:扩展列默认宽
 const EXT_W: f32 = 120.0;
+
+/// 设置页命令预设表:第一列(预设命令)宽度(px),各行左对齐成列
+const PRESET_COL1_W: f32 = 260.0;
+/// 设置页命令预设表:第三列(操作)宽度(px),容纳收藏/禁用/复制或编辑/删除
+const PRESET_ACT_W: f32 = 120.0;
 /// 表格视图:表头高度(随日志字号缩放,字号调大时表头要跟着高)
 fn header_h() -> f32 {
     theme::log_scaled(26.0).max(22.0)
@@ -2366,7 +2383,12 @@ impl AppView {
         let mut cols = Vec::new();
         // 左右内边距 + 已累计的列宽(消息列 flex 不计)
         let mut gutter = 24.0f32;
+        let hidden = &t.hidden_cols;
         let mut push = |spec: ColumnSpec, w: f32, gutter: &mut f32| {
+            // 标签页手动隐藏的列直接略过(消息列不可隐藏,见 col_hidden)
+            if col_hidden(spec.key.as_deref(), hidden) {
+                return;
+            }
             if spec.width > 0.0 {
                 *gutter += w;
             }
@@ -2377,6 +2399,7 @@ impl AppView {
             push(
                 ColumnSpec {
                     width: FOLD_W,
+                    // 折叠列是行内功能图标,不可隐藏,故无 key(不参与列显隐过滤)
                     key: None,
                     title: None,
                     filter: false,
@@ -2658,6 +2681,17 @@ fn shows_time_column(t: &Tab, setting_on: bool) -> bool {
 /// 只靠标志会让代码视图套上日志表头(且工具栏切换对它隐藏,用户无法自救)。
 fn shows_table(t: &Tab) -> bool {
     t.table && t.params.is_some() && t.code.is_none()
+}
+
+/// 某列 key 是否被本标签页手动隐藏。
+///
+/// 消息列(`"message"`)不可隐藏:它是每行的正文,隐藏后整表只剩时间与级别,
+/// 表格失去意义。`key` 为 `None`(无 key 的列)按不隐藏处理。
+fn col_hidden(key: Option<&str>, hidden: &[String]) -> bool {
+    match key {
+        Some(k) if k != "message" => hidden.iter().any(|h| h == k),
+        _ => false,
+    }
 }
 
 fn is_hex_color(s: &str) -> bool {
@@ -3097,6 +3131,8 @@ pub struct AppView {
     encoding_menu: Option<(f32, f32)>,
     /// 表格视图列过滤弹层:(标签 id, 列 key, 弹出位置)
     col_menu: Option<ColMenu>,
+    /// 列显隐下拉(工具栏「列」按钮):当前标签页 id + 锚点坐标
+    col_vis_menu: Option<(u64, f32, f32)>,
     /// 表格视图列宽拖拽中的状态(拖拽期间渲染全窗覆盖层接鼠标移动)
     col_resize: Option<ColResize>,
     /// 列过滤弹层里消息列的输入框状态(弹层关闭即丢弃)
@@ -3192,6 +3228,7 @@ impl AppView {
             config_menu: None,
             encoding_menu: None,
             col_menu: None,
+            col_vis_menu: None,
             col_resize: None,
             col_menu_input: None,
             col_menu_values: None,
@@ -4332,6 +4369,7 @@ impl AppView {
             ts_unlock: false,
             ts_err: None,
             col_sel: 0,
+            col_editing: false,
             col_name: mk(String::new(), window, cx),
             col_regex: cx.new(|cx| {
                 let mut st = TextareaState::new(window, cx)
@@ -4344,6 +4382,8 @@ impl AppView {
             col_width: mk(String::new(), window, cx),
             col_ellipsis: crate::columns::Ellipsis::default(),
             col_err: None,
+            col_del_confirm: None,
+            col_notice: None,
             ts_notice: None,
             deco_light: None,
             poll_ms: mkn(s.poll_ms.to_string(), 100.0, Some(200.0), None, window, cx),
@@ -6774,6 +6814,34 @@ impl AppView {
         cx.notify();
     }
 
+    /// 内置预设行内直接勾选/取消某个扩展列(即时写回并标记已自定义)
+    ///
+    /// 不同于编辑卡里的 `p_cols` 暂存态:这里改的是已落盘的实际预设,因此顺手把
+    /// `columns_customized` 置位,避免下次启动 backfill 又把默认列灌回来。
+    fn preset_builtin_toggle_column(
+        &mut self,
+        preset_id: &str,
+        col_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = self
+            .settings
+            .command_presets
+            .iter_mut()
+            .find(|p| p.id == preset_id)
+        else {
+            return;
+        };
+        if let Some(pos) = p.column_config_ids.iter().position(|x| x == col_id) {
+            p.column_config_ids.remove(pos);
+        } else {
+            p.column_config_ids.push(col_id.to_string());
+        }
+        p.columns_customized = true;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     fn preset_edit_cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(d) = self.settings_panel.as_mut() {
             d.preset_edit = None;
@@ -6868,6 +6936,7 @@ impl AppView {
             fields: Vec::new(),
             resolve: Vec::new(),
             column_config_ids: Vec::new(),
+            columns_customized: false,
             column_overrides: Vec::new(),
             map_specs: Vec::new(),
             level_config_id: None,
@@ -6894,6 +6963,7 @@ impl AppView {
             .into_iter()
             .filter(|id| valid_cols.contains(id))
             .collect();
+        preset.columns_customized = true;
         let valid_ids: Vec<String> = preset.column_config_ids.clone();
         preset.map_specs = maps
             .into_iter()
@@ -11004,6 +11074,44 @@ impl AppView {
         self.col_menu_values_input = None;
     }
 
+    /// 打开「列显隐」下拉(工具栏按钮),锚定到按钮下方
+    fn open_col_vis_menu(&mut self, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.active_tab() else {
+            return;
+        };
+        let tab_id = t.id;
+        // 贴右缘时往回收,保证弹层完整可见(弹层宽固定 236)
+        let max_x = f32::from(window.viewport_size().width).max(280.0) - 280.0;
+        self.col_vis_menu = Some((tab_id, x.min(max_x), y));
+        cx.notify();
+    }
+
+    fn close_col_vis_menu(&mut self, cx: &mut Context<Self>) {
+        if self.col_vis_menu.is_some() {
+            self.col_vis_menu = None;
+            cx.notify();
+        }
+    }
+
+    /// 切换当前标签页某列的显示/隐藏(消息列不可隐藏,由调用方保证)
+    fn toggle_col_visible(&mut self, key: &str, cx: &mut Context<Self>) {
+        if key == "message" {
+            return;
+        }
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        if let Some(pos) = t.hidden_cols.iter().position(|h| h == key) {
+            t.hidden_cols.remove(pos);
+        } else {
+            t.hidden_cols.push(key.to_string());
+        }
+        // 列宽缓存与滚动位置依赖列集合,变更后重建派生视图
+        t.rebuild_view();
+        self.rows_cache.invalidate();
+        cx.notify();
+    }
+
     fn menu_title(&self, pal: &'static Palette, text: &str) -> AnyElement {
         let text = text.to_string();
         div()
@@ -11489,6 +11597,146 @@ impl AppView {
         .map(|d| d.into_any_element())
     }
 
+    /// 列显隐下拉:列出当前标签页所有列(基础列 + 扩展列),勾选切换显示。
+    /// 消息列固定显示(不可隐藏),因此不出现勾选框。
+    fn render_col_vis_menu(
+        &mut self,
+        pal: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (tab_id, x, y) = self.col_vis_menu?;
+        let ti = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let t = &self.tabs[ti];
+        let is_timeline = t.timeline.as_ref().is_some_and(|m| !m.is_empty());
+        let hidden = t.hidden_cols.clone();
+
+        // 当前列清单(与表头一致):key + 名称;按 shows_table 判定是否在表格视图
+        // 折叠列不出现在这里:它是行内的展开/收起图标(功能按钮),不是数据列,
+        // 是否显示由「跟随上一条级别」等设置驱动,不该被当成可隐藏的列。
+        let mut items: Vec<(String, String)> = Vec::new();
+        if is_timeline {
+            items.push(("src".into(), i18n::t("table.col.src").into()));
+        }
+        if shows_time_column(t, self.settings.show_timestamps) {
+            items.push(("time".into(), i18n::t("table.col.time").into()));
+        }
+        if self.settings.show_line_numbers {
+            items.push(("line".into(), i18n::t("table.col.line").into()));
+        }
+        items.push(("level".into(), i18n::t("configs.level").into()));
+        for id in t.enabled_cols.iter() {
+            let name = self
+                .settings
+                .column_configs
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| i18n::td(&c.name))
+                .unwrap_or_else(|| id.clone());
+            items.push((id.clone(), name));
+        }
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (key, name) in items {
+            let on = !hidden.iter().any(|h| h == &key);
+            let key2 = key.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("colvis-{key}")))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(if on {
+                                theme::hex(pal.primary)
+                            } else {
+                                theme::hex(pal.border)
+                            })
+                            .bg(if on {
+                                theme::hex(pal.primary)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .text_size(px(10.0))
+                            .text_color(theme::hex(pal.on_primary))
+                            .child(if on { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(theme::scaled(12.0)))
+                            .text_color(if on {
+                                theme::hex(pal.text1)
+                            } else {
+                                theme::hex(pal.text3)
+                            })
+                            .child(name),
+                    )
+                    .on_click(cx.listener(move |v, _e, _w, cx| v.toggle_col_visible(&key2, cx)))
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            div()
+                .id("col-vis-overlay")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _e: &MouseDownEvent, _w, cx| v.close_col_vis_menu(cx)),
+                )
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("col-vis-menu")
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(236.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme::hex(pal.border))
+                        .bg(theme::hex(pal.bg_elevated))
+                        .shadow_lg()
+                        .p(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_e: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation()
+                        })
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .text_size(px(theme::scaled(11.0)))
+                                .text_color(theme::hex(pal.text3))
+                                .child(i18n::t("table.colvis.title")),
+                        )
+                        .children(rows),
+                ),
+        )
+        .map(|d| d.into_any_element())
+    }
+
     /// 消息过滤弹层:切换正则/大小写(重开时生效于「应用」)
     fn flip_col_menu_msg_kind(&mut self) {
         if let Some(m) = &mut self.col_menu {
@@ -11842,6 +12090,7 @@ impl AppView {
             .update(cx, |st, cx| st.set_value(width, window, cx));
         d.col_ellipsis = cur.ellipsis;
         d.col_err = None;
+        d.col_notice = None;
     }
 
     fn select_column(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -11849,6 +12098,7 @@ impl AppView {
             return;
         };
         d.col_sel = i;
+        d.col_editing = true;
         self.col_editor_reload(window, cx);
     }
 
@@ -11876,21 +12126,91 @@ impl AppView {
             return;
         };
         d.col_sel = i;
+        d.col_editing = true;
         self.col_editor_reload(window, cx);
         cx.notify();
     }
 
-    fn del_column(&mut self, cx: &mut Context<Self>) {
-        let sel = self.settings_panel.as_ref().map(|d| d.col_sel).unwrap_or(0);
-        if sel < self.settings.column_configs.len() {
-            self.settings.column_configs.remove(sel);
-            let n = self.settings.column_configs.len();
+    /// 请求删除某扩展列(按 id,不依赖当前选中项):无预设引用直接删,有引用进入
+    /// 行内二次确认。此前按 `col_sel` 取列,与用户实际点击的行可能不一致,确认框
+    /// 会出现在上次选中行上。
+    fn del_column(&mut self, id: &str, cx: &mut Context<Self>) {
+        let used = self
+            .settings
+            .command_presets
+            .iter()
+            .filter(|p| p.column_config_ids.iter().any(|x| x == id))
+            .count();
+        if used > 0 {
             if let Some(d) = self.settings_panel.as_mut() {
-                d.col_sel = sel.min(n.saturating_sub(1));
+                d.col_del_confirm = Some(id.to_string());
             }
-            self.settings_apply(true, cx);
-            cx.notify();
+        } else if let Some(sel) = self.settings.column_configs.iter().position(|c| c.id == id) {
+            self.remove_column(sel, cx);
         }
+        cx.notify();
+    }
+
+    /// 取消删除确认
+    fn cancel_del_column(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.col_del_confirm = None;
+        }
+        cx.notify();
+    }
+
+    /// 确认删除:按确认态里记下的列 id 删除(与点击行一致)
+    fn confirm_del_column(&mut self, cx: &mut Context<Self>) {
+        let id = self
+            .settings_panel
+            .as_ref()
+            .and_then(|d| d.col_del_confirm.clone());
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.col_del_confirm = None;
+        }
+        if let Some(id) = id {
+            if let Some(sel) = self.settings.column_configs.iter().position(|c| c.id == id) {
+                self.remove_column(sel, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 恢复内置扩展列:按 id 补回缺失的内置列(PID / TID / Tag / 包名)。
+    ///
+    /// 与 `store::load` 的补齐逻辑一致,但作用于当前会话(不必重启);
+    /// 已存在的内置列保留用户改动,不覆盖。返回补回的列数。
+    fn reset_builtin_columns(&mut self, cx: &mut Context<Self>) {
+        let added = crate::columns::restore_builtin(&mut self.settings.column_configs);
+        self.settings_apply(true, cx);
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.col_notice = Some(if added > 0 {
+                i18n::tf("columns.builtin_restored", &[("n", added.to_string())])
+            } else {
+                i18n::t("columns.builtin_all_present").to_string()
+            });
+        }
+        cx.notify();
+    }
+
+    /// 真正移除某下标列:同时清理各预设对它的引用并标记已自定义(防内置预设回灌)
+    fn remove_column(&mut self, sel: usize, cx: &mut Context<Self>) {
+        let Some(c) = self.settings.column_configs.get(sel) else {
+            return;
+        };
+        let id = c.id.clone();
+        self.settings.column_configs.remove(sel);
+        crate::command::strip_column_ref(&mut self.settings.command_presets, &id);
+        let n = self.settings.column_configs.len();
+        if let Some(d) = self.settings_panel.as_mut() {
+            d.col_sel = sel.min(n.saturating_sub(1));
+            // 删空后退出编辑态,编辑表单随之隐藏
+            if n == 0 {
+                d.col_editing = false;
+            }
+        }
+        self.settings_apply(true, cx);
+        cx.notify();
     }
 
     /// 保存选中列的名称与正则(正则非法时红字提示,不落盘)
@@ -11940,6 +12260,10 @@ impl AppView {
     ) -> AnyElement {
         let mono = self.log_font(cx);
         let sel = self.settings_panel.as_ref().map(|d| d.col_sel).unwrap_or(0);
+        let confirm_id = self
+            .settings_panel
+            .as_ref()
+            .and_then(|d| d.col_del_confirm.clone());
         let cols: Vec<(String, bool, String)> = self
             .settings
             .column_configs
@@ -11947,9 +12271,20 @@ impl AppView {
             .map(|c| (i18n::td(&c.name), c.enabled, c.id.clone()))
             .collect();
         let mut rows = Vec::new();
+        let editing = self.settings_panel.as_ref().is_some_and(|d| d.col_editing);
         for (i, (name, enabled, id)) in cols.iter().enumerate() {
-            let on = i == sel;
+            // 仅编辑态下高亮选中行;未进入编辑态时列表不高亮任何行
+            let on = editing && i == sel;
             let sw = switch_el(SharedString::from(format!("col-on-{id}")), *enabled, pal)
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                        div()
+                            .max_w(px(280.0))
+                            .text_size(px(theme::scaled(11.0)))
+                            .child(i18n::t("columns.enabled.tip"))
+                    })
+                    .build(window, cx)
+                })
                 .on_click(cx.listener(move |v, _e, _w, cx| v.toggle_column_enabled(i, cx)));
             let used = self
                 .settings
@@ -11994,15 +12329,99 @@ impl AppView {
                         .child(i18n::tf("columns.used_by", &[("n", used.to_string())]))
                 }))
                 .child(div().w(px(36.0)).child(sw))
-                .child(
+                .child(if confirm_id.as_deref() == Some(id.as_str()) {
+                    // 有预设引用:行内二次确认,直接列出受影响的预设名,确认后连带清引用
+                    let ref_names: Vec<String> = self
+                        .settings
+                        .command_presets
+                        .iter()
+                        .filter(|p| p.column_config_ids.iter().any(|x| x == id))
+                        .map(|p| i18n::td(&p.name))
+                        .collect();
+                    let ref_n = ref_names.len();
+                    let names = ref_names.join("、");
+                    let cancel = div()
+                        .id(SharedString::from(format!("col-del-cancel-{id}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.text3))
+                        .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+                        .child(i18n::t("common.cancel"))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|v, _e, _w, cx| v.cancel_del_column(cx)));
+                    let confirm = div()
+                        .id(SharedString::from(format!("col-del-confirm-{id}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(theme::hex(pal.error))
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.on_primary))
+                        .hover(|s| s.opacity(0.9))
+                        .child(i18n::t("common.delete"))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|v, _e, _w, cx| v.confirm_del_column(cx)));
+                    // 显著的后果提示:红字列出会被一并移除引用的预设名(超长省略,悬浮看全)
+                    let warn = div()
+                        .id(SharedString::from(format!("col-del-warn-{id}")))
+                        .text_size(px(theme::scaled(10.5)))
+                        .text_color(theme::hex(pal.error))
+                        .max_w(px(240.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(i18n::tf(
+                            "columns.del_confirm.warn",
+                            &[("n", ref_n.to_string()), ("names", names.clone())],
+                        ))
+                        .tooltip(move |window, cx| {
+                            let names = names.clone();
+                            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                                div()
+                                    .max_w(px(360.0))
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .child(names.clone())
+                            })
+                            .build(window, cx)
+                        });
+                    div()
+                        .id(SharedString::from(format!("col-del-btns-{id}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(warn)
+                        .child(cancel)
+                        .child(confirm)
+                        .into_any_element()
+                } else {
+                    let del_id = id.clone();
                     panel_icon_btn(
                         SharedString::from(format!("col-del-{id}")),
                         "icons/delete.svg",
                         SharedString::from(i18n::t("columns.del.tip")),
                         pal,
                     )
-                    .on_click(cx.listener(move |v, _e, _w, cx| v.del_column(cx))),
-                )
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |v, _e, _w, cx| {
+                        // 先选中该列,再按 id 请求删除(不依赖旧的 col_sel)
+                        if let Some(sel) = v
+                            .settings
+                            .column_configs
+                            .iter()
+                            .position(|c| c.id == del_id)
+                        {
+                            if let Some(d) = v.settings_panel.as_mut() {
+                                d.col_sel = sel;
+                            }
+                        }
+                        v.del_column(&del_id, cx);
+                    }))
+                    .into_any_element()
+                })
                 .on_click(cx.listener(move |v, _e, w, cx| v.select_column(i, w, cx)));
             let _ = &mut row;
             rows.push(row.into_any_element());
@@ -12014,8 +12433,25 @@ impl AppView {
             pal,
         )
         .on_click(cx.listener(|v, _e, w, cx| v.add_column(w, cx)));
+        // 恢复内置列:误删内置列后一键补回(当前会话即时生效,无需重启)
+        let restore_btn = panel_icon_btn(
+            "col-restore",
+            "icons/config-restore.svg",
+            SharedString::from(i18n::t("columns.restore_builtin.tip")),
+            pal,
+        )
+        .on_click(cx.listener(|v, _e, _w, cx| v.reset_builtin_columns(cx)));
+        let col_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(restore_btn)
+            .child(add_btn)
+            .into_any_element();
 
-        let has = self.settings.column_configs.get(sel).is_some();
+        // 编辑表单仅在编辑态(点选某列或新建)且目标列存在时显示;
+        // 未进入编辑态时不渲染表单,避免默认展示上一列的内容。
+        let has = editing && self.settings.column_configs.get(sel).is_some();
         let mut editor = div().flex().flex_col().gap(px(8.0));
         if has {
             let d = self.settings_panel.as_ref().unwrap();
@@ -12153,7 +12589,16 @@ impl AppView {
                         .child(e.clone()),
                 );
             }
-        } else {
+            if let Some(n) = &self.settings_panel.as_ref().unwrap().col_notice {
+                editor = editor.child(
+                    div()
+                        .text_size(px(theme::scaled(11.5)))
+                        .text_color(theme::hex(pal.text2))
+                        .child(n.clone()),
+                );
+            }
+        } else if self.settings.column_configs.is_empty() {
+            // 列表为空:提示新建(留一个可作为引导的空态)
             editor = editor.child(
                 div()
                     .text_size(px(theme::scaled(11.5)))
@@ -12162,18 +12607,17 @@ impl AppView {
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(settings_group(
-                "columns-editor",
-                i18n::t("columns.title"),
-                Some(add_btn.into_any_element()),
-                rows,
-                pal,
-            ))
-            .child(
+        let mut block = div().flex().flex_col().gap(px(14.0)).child(settings_group(
+            "columns-editor",
+            i18n::t("columns.title"),
+            Some(col_actions),
+            rows,
+            pal,
+        ));
+        // 编辑区仅在「有编辑目标」(点选某列 / 新建)或「列表为空需引导」时出现;
+        // 其余情况(浏览列表但未选中)不占位,看似列表直接结束。
+        if has || self.settings.column_configs.is_empty() {
+            block = block.child(
                 div()
                     .px(px(16.0))
                     .pb(px(14.0))
@@ -12182,8 +12626,9 @@ impl AppView {
                     .border_color(theme::hex(pal.split))
                     .rounded(px(8.0))
                     .child(editor),
-            )
-            .into_any_element()
+            );
+        }
+        block.into_any_element()
     }
 
     /// 空白标签页:VS Code 式欢迎页(内嵌「打开日志源」表单 + 最近打开)
@@ -14612,7 +15057,8 @@ impl AppView {
             };
             let mut row = div()
                 .flex()
-                .items_center()
+                // 顶部对齐:内置预设的标签区可能有两排,居中对齐会让左侧信息浮到中间
+                .items_start()
                 .gap(px(10.0))
                 .px(px(16.0))
                 .py(px(9.0))
@@ -14620,13 +15066,17 @@ impl AppView {
                 .border_color(theme::hex(pal.split))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.0))
+                        // 表格第一列(预设命令):固定宽度,各行左对齐成列
+                        .w(px(PRESET_COL1_W))
+                        .flex_shrink(0.0)
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
                         .child(
                             div()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(theme::scaled(12.5)))
                                 .text_color(if p.disabled {
                                     theme::hex(pal.text3)
@@ -14637,13 +15087,99 @@ impl AppView {
                         )
                         .child(
                             div()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(theme::scaled(11.0)))
                                 .text_color(theme::hex(pal.text3))
                                 .child(format!("{} · {}", scope, crate::command::display(&p.argv))),
                         ),
                 );
+            // 内置预设的「默认显示列」:属用户偏好(argv/字段仍只读),放在收藏/禁用之前。
+            // 以胶囊标签呈现——选中=主色实心底 + 白字,未选=浅灰底 + 次要字色(不用勾,
+            // 靠底色深浅区分);文字水平居中,宽度按内容自适应。
+            if p.builtin {
+                let preset_id = p.id.clone();
+                let mut col_tags = div().flex().flex_wrap().gap(px(6.0));
+                for c in self.settings.column_configs.iter() {
+                    let cid = c.id.clone();
+                    let name = i18n::td(&c.name);
+                    let on = p.column_config_ids.iter().any(|x| x == &cid);
+                    col_tags = col_tags.child(
+                        div()
+                            .id(SharedString::from(format!("pbcol-{i}-{cid}")))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            // 单个 tag 就是一行文字:高度由内容 + 竖向内边距决定,不额外加高
+                            .py(px(4.0))
+                            .px(px(12.0))
+                            .rounded_full()
+                            .bg(if on {
+                                theme::hex(pal.primary)
+                            } else {
+                                theme::hex(pal.fill)
+                            })
+                            .text_size(px(theme::scaled(11.5)))
+                            .text_color(theme::hex(if on { pal.on_primary } else { pal.text2 }))
+                            .child(name)
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                                    div()
+                                        .max_w(px(300.0))
+                                        .text_size(px(theme::scaled(11.0)))
+                                        .child(i18n::t("presets.builtin.cols.tip"))
+                                })
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener({
+                                let preset_id = preset_id.clone();
+                                let cid = cid.clone();
+                                move |v, _e, _w, cx| {
+                                    v.preset_builtin_toggle_column(&preset_id, &cid, cx)
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                row = row.child(
+                    div()
+                        // 表格第二列(默认显示列):占满剩余宽度,标签整除排布;
+                        // 列多时按可用宽度换行,最多两排,超出则区内滚动。
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("pbcols-{i}")))
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .max_h(px(theme::scaled(56.0)))
+                                .overflow_y_scroll()
+                                .child(col_tags),
+                        ),
+                );
+            }
+            // 自定义预设没有标签区:补一个弹性空档,与内置预设的第二列对齐
+            if !p.builtin {
+                row = row.child(div().flex_1().min_w(px(0.0)));
+            }
+            // 表格第三列(操作):固定宽度,按钮右对齐成列
+            let mut actions = div()
+                .w(px(PRESET_ACT_W))
+                .flex_shrink(0.0)
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(2.0));
             // 收藏/禁用开关(选择器排序与可见性由此驱动),含义由 tooltip 说明
-            row = row
+            actions = actions
                 .child(
                     panel_icon_btn(
                         SharedString::from(format!("preset-fav-{i}")),
@@ -14684,7 +15220,7 @@ impl AppView {
                 );
             // 行内动作统一用 Ionicons 图标按钮(与其它设置页一致),含义由 tooltip 说明
             if p.builtin {
-                row = row.child(
+                actions = actions.child(
                     panel_icon_btn(
                         SharedString::from(format!("preset-copy-{i}")),
                         "icons/copy.svg",
@@ -14694,7 +15230,7 @@ impl AppView {
                     .on_click(cx.listener(move |v, _e, w, cx| v.preset_duplicate(i, w, cx))),
                 );
             } else {
-                row = row
+                actions = actions
                     .child(
                         panel_icon_btn(
                             SharedString::from(format!("preset-edit-{i}")),
@@ -14714,6 +15250,7 @@ impl AppView {
                         .on_click(cx.listener(move |v, _e, _w, cx| v.preset_delete(i, cx))),
                     );
             }
+            row = row.child(actions);
             preset_rows.push(row.into_any_element());
         }
         // —— 字段定义 / 取值命令 / 级别配置的编辑行 ——
@@ -14993,6 +15530,7 @@ impl AppView {
             let mut col_rows: Vec<AnyElement> = Vec::new();
             for (i, c) in self.settings.column_configs.iter().enumerate() {
                 let id = c.id.clone();
+                let col_name = i18n::td(&c.name);
                 let on = p_cols.iter().any(|x| x == &id);
                 col_rows.push(
                     div()
@@ -15022,7 +15560,20 @@ impl AppView {
                             theme::hex(pal.text2)
                         })
                         .child(if on { "✓ " } else { "" })
-                        .child(i18n::td(&c.name))
+                        .child(col_name.clone())
+                        .tooltip(move |window, cx| {
+                            let name = col_name.clone();
+                            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                                div()
+                                    .max_w(px(300.0))
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .child(i18n::tf(
+                                        "presets.columns.tip",
+                                        &[("name", name.clone())],
+                                    ))
+                            })
+                            .build(window, cx)
+                        })
                         .on_click(cx.listener({
                             let id = id.clone();
                             move |v, _e, _w, cx| v.preset_toggle_column(&id, cx)
@@ -15268,6 +15819,39 @@ impl AppView {
                     .border_color(theme::hex(pal.border))
                     .bg(theme::hex(pal.bg_bar))
                     .overflow_hidden()
+                    .child(
+                        // 表头:三列各出现一次(预设命令 | 默认显示列 | 操作),不再逐行重复
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .px(px(16.0))
+                            .py(px(7.0))
+                            .border_b_1()
+                            .border_color(theme::hex(pal.split))
+                            .bg(theme::hex(pal.fill))
+                            .text_size(px(theme::scaled(11.0)))
+                            .text_color(theme::hex(pal.text3))
+                            .child(
+                                div()
+                                    .w(px(PRESET_COL1_W))
+                                    .flex_shrink(0.0)
+                                    .child(i18n::t("presets.table.cmd")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(i18n::t("presets.table.cols")),
+                            )
+                            .child(
+                                div()
+                                    .w(px(PRESET_ACT_W))
+                                    .flex_shrink(0.0)
+                                    .text_right()
+                                    .child(i18n::t("presets.table.actions")),
+                            ),
+                    )
                     .child(div().flex().flex_col().children(preset_rows)),
             );
         if let Some(editor) = preset_editor {
@@ -18592,6 +19176,60 @@ impl AppView {
             })
             .on_click(cx.listener(|v, _e, _w, cx| v.toggle_table_view(cx)));
 
+        // 「列」按钮:仅表格视图显示,点开列显隐下拉(含基础列;消息列不可隐藏)
+        let colvis_open = self.col_vis_menu.is_some();
+        let colvis_btn = div()
+            .id("btn-colvis")
+            .cursor(CursorStyle::PointingHand)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .bg(if colvis_open {
+                theme::hexa(pal.primary, 0.12)
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .text_size(px(theme::scaled(11.0)))
+            .text_color(if colvis_open {
+                theme::hex(pal.primary)
+            } else {
+                theme::hex(pal.text2)
+            })
+            .hover(|s| s.bg(theme::hex(pal.fill_hover)))
+            .child(
+                svg()
+                    .path("icons/table.svg")
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .text_color(if colvis_open {
+                        theme::hex(pal.primary)
+                    } else {
+                        theme::hex(pal.text2)
+                    }),
+            )
+            .child(i18n::t("table.colvis"))
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::element(|_, _| {
+                    div()
+                        .max_w(px(300.0))
+                        .text_size(px(theme::scaled(11.0)))
+                        .child(i18n::t("table.colvis.hint"))
+                })
+                .build(window, cx)
+            })
+            .on_click(cx.listener(|v, e: &ClickEvent, w, cx| {
+                if v.col_vis_menu.is_some() {
+                    v.close_col_vis_menu(cx);
+                    return;
+                }
+                let pos = e.position();
+                let (x, y) = (f32::from(pos.x), f32::from(pos.y) + 4.0);
+                v.open_col_vis_menu(x, y, w, cx);
+            }));
+
         // 检索结果导航:仅高亮模式且存在命中时显示(过滤模式行已筛好,无需跳转)
         let match_nav: Option<AnyElement> = if !filter_mode && matched_n > 0 {
             let nav_btn = |id: &'static str, label: &'static str| {
@@ -18836,6 +19474,7 @@ impl AppView {
                 .child(cfg_btn)
                 .child(wrap_btn)
                 .children((!is_code).then_some(table_btn))
+                .children((!is_code && table_on).then_some(colvis_btn))
                 .children(code_bar)
                 .child(div().flex_1())
                 .child(
@@ -19347,6 +19986,7 @@ impl AppView {
             .children(self.render_config_menu(cx))
             .children(self.render_encoding_menu(window, cx))
             .children(self.render_col_menu(pal, cx))
+            .children(self.render_col_vis_menu(pal, cx))
             .children(self.render_col_resize_overlay(pal, cx))
             // 复制等操作的短提示:贴着鼠标位置上方出现
             .children(toast_el)
@@ -21106,10 +21746,10 @@ fn toolbar_icon_btn(
 mod tests {
     use super::{
         ansi_row_highlights, bar_update_deadline, bottom_distance, browse_start_dir, build_rows,
-        elide_path, http_auth_label, is_auth_error, looks_rate_limited, merge_row_highlights,
-        pick_chip_style, remote_join, remote_parent, retry_minutes, update_failure_text,
-        validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark, Release, Row,
-        UpdateState,
+        col_hidden, elide_path, http_auth_label, is_auth_error, looks_rate_limited,
+        merge_row_highlights, pick_chip_style, remote_join, remote_parent, retry_minutes,
+        update_failure_text, validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark,
+        Release, Row, UpdateState,
     };
     use super::{shows_table, shows_time_column, AppView, CodeDoc, SharedEngines, Tab};
     use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};
@@ -21244,6 +21884,24 @@ mod tests {
             editing: false,
         });
         assert!(!shows_time_column(&t, true), "代码标签无输出时间概念");
+    }
+
+    #[test]
+    fn col_hidden_skips_message_and_unknown_keys() {
+        // 列显隐过滤:被点掉的列隐藏;消息列不可隐藏;None/未在清单中的 key 不隐藏
+        let hidden = vec!["line".to_string(), "src".to_string(), "message".to_string()];
+        assert!(
+            col_hidden(Some("line"), &hidden),
+            "手动隐藏的基础列应被过滤"
+        );
+        assert!(col_hidden(Some("src"), &hidden));
+        assert!(
+            !col_hidden(Some("message"), &hidden),
+            "消息列不可隐藏(即使在清单里)"
+        );
+        assert!(!col_hidden(Some("time"), &hidden), "未隐藏的列照常显示");
+        assert!(!col_hidden(None, &hidden), "无 key 的列不参与隐藏");
+        assert!(!col_hidden(Some("level"), &[]), "空隐藏集一切照常");
     }
 
     #[test]

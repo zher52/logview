@@ -350,11 +350,7 @@ pub fn load() -> Settings {
         }
     }
     // 扩展列配置同样按 id 补齐(内置列随升级新增)
-    for b in crate::columns::builtin_configs() {
-        if !s.column_configs.iter().any(|c| c.id == b.id) {
-            s.column_configs.push(b);
-        }
-    }
+    crate::columns::restore_builtin(&mut s.column_configs);
     // 命令预设同样按 id 补齐:用户自定义的保留,内置的新增项追加
     for p in builtin_presets() {
         if !s.command_presets.iter().any(|c| c.id == p.id) {
@@ -380,7 +376,10 @@ fn backfill_builtin_preset_fields(s: &mut Settings) {
         let Some(def) = defaults.iter().find(|d| d.id == p.id) else {
             continue;
         };
-        if p.column_config_ids.is_empty() && !def.column_config_ids.is_empty() {
+        if !p.columns_customized
+            && p.column_config_ids.is_empty()
+            && !def.column_config_ids.is_empty()
+        {
             p.column_config_ids = def.column_config_ids.clone();
         }
         if p.map_specs.is_empty() && !def.map_specs.is_empty() {
@@ -594,17 +593,65 @@ mod tests {
     }
 
     #[test]
+    fn user_cleared_builtin_columns_are_not_backfilled() {
+        // 用户在内置预设行内取消勾选全部列后,列表同样为空;若只看「为空就补」,
+        // 升级补默认会把用户的选择灌回来。columns_customized 置位即不再干预。
+        let mut s = Settings::default();
+        let target = s
+            .command_presets
+            .iter_mut()
+            .find(|p| p.id == "adb-logcat-all")
+            .unwrap();
+        target.column_config_ids.clear();
+        target.columns_customized = true;
+
+        backfill_builtin_preset_fields(&mut s);
+
+        let all = s
+            .command_presets
+            .iter()
+            .find(|p| p.id == "adb-logcat-all")
+            .unwrap();
+        assert!(
+            all.column_config_ids.is_empty(),
+            "用户清空并标记后不该被回灌默认列"
+        );
+        assert!(all.columns_customized, "标记应保持置位");
+    }
+
+    #[test]
+    fn customized_builtin_preset_keeps_user_columns() {
+        // 用户在内置预设里只留了一个列:该选择应保留(不因列表非空而补,也不被清空)
+        let mut s = Settings::default();
+        let target = s
+            .command_presets
+            .iter_mut()
+            .find(|p| p.id == "adb-logcat-all")
+            .unwrap();
+        target.column_config_ids = vec!["builtin-logcat-pid".into()];
+        target.columns_customized = true;
+
+        backfill_builtin_preset_fields(&mut s);
+
+        let all = s
+            .command_presets
+            .iter()
+            .find(|p| p.id == "adb-logcat-all")
+            .unwrap();
+        assert_eq!(
+            all.column_config_ids,
+            vec!["builtin-logcat-pid".to_string()]
+        );
+    }
+
+    #[test]
     fn builtin_column_configs_are_migrated_in() {
         // 旧配置没有 column_configs:载入时补内置列(否则预设引用的列找不到定义)
         let mut v = serde_json::to_value(Settings::default()).unwrap();
         v.as_object_mut().unwrap().remove("column_configs");
         let mut s: Settings = serde_json::from_value(v).unwrap();
         assert!(s.column_configs.is_empty(), "移除后从空开始");
-        for b in crate::columns::builtin_configs() {
-            if !s.column_configs.iter().any(|c| c.id == b.id) {
-                s.column_configs.push(b);
-            }
-        }
+        crate::columns::restore_builtin(&mut s.column_configs);
         assert!(s
             .column_configs
             .iter()
