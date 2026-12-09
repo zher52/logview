@@ -342,6 +342,57 @@ fn copy_tsv_quotes_when_needed() {
     assert_eq!(out, "x,y\t\"p\tq\"\n");
 }
 
+#[test]
+fn numeric_columns_sample_ratio_decides_alignment() {
+    // id / price 全为数值;name 是文本;note 的非空样本 ["ok","3"] 里只有一半是数值
+    let doc = load(
+        "id,name,price,note\n1,w,9.99,ok\n2,g,19.5,\n3,d,5,3\n",
+        Delimiter::Comma,
+        HeaderMode::Always,
+    );
+    assert_eq!(doc.numeric_columns(), vec![true, false, true, false]);
+    // 无表头时所有行都是数据,两列都判数值
+    let doc = load("1,2\n3,4\n", Delimiter::Comma, HeaderMode::Never);
+    assert_eq!(doc.numeric_columns(), vec![true, true]);
+}
+
+#[test]
+fn numeric_columns_ratio_threshold_empty_and_ragged() {
+    // a 列 5/5 数值;b 列 4/5 = 80% 仍算数值;c 列非空样本 x / y 都不是数值
+    let doc = load(
+        "a,b,c\n1,1,x\n2,2,y\n3,3,\n4,4,\n5,oops,\n",
+        Delimiter::Comma,
+        HeaderMode::Always,
+    );
+    assert_eq!(doc.numeric_columns(), vec![true, true, false]);
+    // 恰好 80%(4/5)算数值列,75%(3/4)不算
+    let doc = load("a\n1\n2\n3\n4\nx\n", Delimiter::Comma, HeaderMode::Always);
+    assert_eq!(doc.numeric_columns(), vec![true]);
+    let doc = load("a\n1\n2\n3\nx\n", Delimiter::Comma, HeaderMode::Always);
+    assert_eq!(doc.numeric_columns(), vec![false]);
+    // 全空列不算数值列;两侧空白不影响判定
+    let doc = load("a,b\n 1 ,\n 2 ,\n", Delimiter::Comma, HeaderMode::Always);
+    assert_eq!(doc.numeric_columns(), vec![true, false]);
+    // 参差行不越界:缺列的行不会把后面的列错位
+    let doc = load("a,b\n1\n2,3,x\n", Delimiter::Comma, HeaderMode::Always);
+    assert_eq!(doc.numeric_columns(), vec![true, true, false]);
+}
+
+#[test]
+fn numeric_columns_stop_sampling_per_column() {
+    // 每列只看前 NUMERIC_SAMPLE 个非空单元格:前面全是数值、后面全是文本时仍判数值列
+    let mut text = String::from("a\n");
+    for i in 0..NUMERIC_SAMPLE {
+        text.push_str(&i.to_string());
+        text.push('\n');
+    }
+    for _ in 0..100 {
+        text.push_str("word\n");
+    }
+    let doc = load(&text, Delimiter::Comma, HeaderMode::Always);
+    assert_eq!(doc.numeric_columns(), vec![true]);
+}
+
 // ---- 5.3 保存 ----
 
 #[test]

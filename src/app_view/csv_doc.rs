@@ -155,10 +155,11 @@ impl AppView {
             t.err = msg;
         }
     }
-    /// 模型或列宽变化后让行尺寸缓存失效
+    /// 模型或列宽变化后让行尺寸与数值列缓存一起失效
     pub(super) fn csv_touch(&mut self, tab: u64, cx: &mut Context<Self>) {
         if let Some(u) = self.csv_ui.get_mut(&tab) {
             u.sizes = None;
+            u.numeric = None;
         }
         cx.notify();
     }
@@ -191,6 +192,8 @@ impl AppView {
         if !on {
             if let Some(u) = self.csv_ui.get_mut(&tab) {
                 u.editing = None;
+                // 退出编辑:行高缓存失效(编辑中的行曾被临时加高)
+                u.sizes = None;
             }
             if let Some(d) = self.csv_doc_of_mut(tab) {
                 d.end_cell_session();

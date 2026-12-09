@@ -449,3 +449,37 @@ fn col_filter_inactive_state_is_pruned() {
     f.hidden.clear();
     assert!(!f.active());
 }
+
+#[test]
+fn csv_edit_commit_value_ignores_single_line_normalization() {
+    // GPUI 单行输入会把 \n/\r/\t 直接删掉:只差这些字符的提交视为未修改,保留原值
+    assert_eq!(super::csv_edit::csv_edit_commit_value("a\nb", "ab"), None);
+    assert_eq!(super::csv_edit::csv_edit_commit_value("a\tb", "ab"), None);
+    assert_eq!(super::csv_edit::csv_edit_commit_value("a\r\nb", "ab"), None);
+    // 原值等于提交值时同样不改动
+    assert_eq!(super::csv_edit::csv_edit_commit_value("ab", "ab"), None);
+    // 真实改动仍要写回(含清空、改文本、以及换行内容被改成别的文本)
+    assert_eq!(
+        super::csv_edit::csv_edit_commit_value("ab", "abc"),
+        Some("abc".to_string())
+    );
+    assert_eq!(
+        super::csv_edit::csv_edit_commit_value("ab", ""),
+        Some(String::new())
+    );
+    assert_eq!(
+        super::csv_edit::csv_edit_commit_value("a\nb", "a\nc"),
+        Some("a\nc".to_string())
+    );
+}
+
+/// 含换行 / 制表符的单元格必须走多行输入框,否则单行输入会把它们删掉
+#[test]
+fn csv_cell_needs_textarea_only_for_line_breaks_and_tabs() {
+    assert!(super::csv_edit::csv_cell_needs_textarea("a\nb"));
+    assert!(super::csv_edit::csv_cell_needs_textarea("a\r\nb"));
+    assert!(super::csv_edit::csv_cell_needs_textarea("a\tb"));
+    assert!(!super::csv_edit::csv_cell_needs_textarea(""));
+    assert!(!super::csv_edit::csv_cell_needs_textarea("a b"));
+    assert!(!super::csv_edit::csv_cell_needs_textarea("Line one ⏎ Line two"));
+}

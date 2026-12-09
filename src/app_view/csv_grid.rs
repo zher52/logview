@@ -48,15 +48,27 @@ impl AppView {
             Some(s) => s,
             None => {
                 let s = Rc::new(self.csv_compute_sizes(tab, &layout, wrap));
+                // 数值列标记与行尺寸同批计算:两者都只随 rows/wrap/font/total_w 变化
+                let num_cols = Rc::new(
+                    self.csv_doc_of(tab)
+                        .map(|d| d.numeric_columns())
+                        .unwrap_or_default(),
+                );
                 let ui = self.csv_ui_mut(tab);
                 ui.sig = sig;
                 ui.sizes = Some(s.clone());
+                ui.numeric = Some(num_cols);
                 s
             }
         };
         self.csv_ui_mut(tab).layout = Some(layout.clone());
         // 表头数据(与 layout.cols 一一对应)
-        let header_info: Vec<(String, bool)> = match self.csv_doc_of(tab) {
+        let numeric = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.numeric.clone())
+            .unwrap_or_default();
+        let header_info: Vec<(String, bool, bool)> = match self.csv_doc_of(tab) {
             Some(d) => layout
                 .cols
                 .iter()
@@ -66,7 +78,11 @@ impl AppView {
                     } else {
                         format!("{}", ix + 1)
                     };
-                    (name, d.filters.contains_key(id))
+                    (
+                        name,
+                        d.filters.contains_key(id),
+                        numeric.get(*ix).copied().unwrap_or(false),
+                    )
                 })
                 .collect(),
             None => Vec::new(),
@@ -101,7 +117,9 @@ impl AppView {
                     .child("#"),
             );
         }
-        for ((id, ix, w, _), (name, filtered)) in layout.cols.clone().into_iter().zip(header_info) {
+        for ((id, ix, w, _), (name, filtered, num)) in
+            layout.cols.clone().into_iter().zip(header_info)
+        {
             let cell = div()
                 .id(SharedString::from(format!("csv-h-{id}")))
                 .relative()
@@ -157,6 +175,12 @@ impl AppView {
                             theme::hex(pal.primary)
                         } else {
                             theme::hex(pal.text2)
+                        })
+                        // 数值列表头与单元格内容同样右对齐
+                        .text_align(if num {
+                            TextAlign::Right
+                        } else {
+                            TextAlign::Left
                         })
                         .child(SharedString::from(name)),
                 )
@@ -236,6 +260,11 @@ impl AppView {
         let Some(d) = self.csv_doc_of(tab) else {
             return Vec::new();
         };
+        let numeric = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.numeric.clone())
+            .unwrap_or_default();
         let rect = self.csv_ui.get(&tab).and_then(|u| Self::csv_rect(d, u));
         let editing = self
             .csv_ui
@@ -247,7 +276,12 @@ impl AppView {
             let Some(src) = d.source_row(vix) else {
                 continue;
             };
-            let h = Self::csv_row_height(d, src, &layout, wrap);
+            let h = self.csv_edit_row_height(
+                tab,
+                src,
+                &layout,
+                Self::csv_row_height(d, src, &layout, wrap),
+            );
             let mut row = div()
                 .id(SharedString::from(format!("csv-row-{vix}")))
                 .flex()
@@ -363,7 +397,14 @@ impl AppView {
                     );
                 if is_editing {
                     if let Some((_, ed)) = editing.as_ref() {
-                        cell = cell.child(Input::new(ed).small().w(px((w - 4.0).max(40.0))));
+                        // 含换行 / 制表符的单元格用多行输入框:单行输入会把它们删掉
+                        let wpx = px((w - 4.0).max(40.0));
+                        cell = cell.child(match ed {
+                            CsvEditor::Line(e) => Input::new(e).small().w(wpx).into_any_element(),
+                            CsvEditor::Multi(e) => {
+                                Textarea::new(e).small().w(wpx).into_any_element()
+                            }
+                        });
                     }
                 } else {
                     let raw = d.cell(src, ix).to_string();
@@ -371,11 +412,18 @@ impl AppView {
                     // 换行:整段原文交给文本布局折行(含内嵌换行),行高按同一文本估算
                     let multiline = raw.contains('\n');
                     let text = csv_cell_display_text(&raw, wrap);
+                    // 数值列右对齐并用数字配色,与文本列区分
+                    let num = numeric.get(ix).copied().unwrap_or(false);
                     let mut txt = div()
                         .id(SharedString::from(format!("csv-t-{src}-{ix}")))
                         .w(px(csv_cell_text_width(w)))
                         .text_size(px(font))
-                        .text_color(theme::hex(pal.text1))
+                        .text_color(theme::hex(if num { pal.code_num } else { pal.text1 }))
+                        .text_align(if num {
+                            TextAlign::Right
+                        } else {
+                            TextAlign::Left
+                        })
                         .child(SharedString::from(text));
                     txt = if wrap {
                         // 与 csv_row_height 共用同一行高:N 行恰好占 N*row_h

@@ -93,8 +93,37 @@ impl AppView {
             .iter()
             .map(|src| Size {
                 width: w,
-                height: px(Self::csv_row_height(d, *src, layout, wrap)),
+                height: px(self.csv_edit_row_height(
+                    tab,
+                    *src,
+                    layout,
+                    Self::csv_row_height(d, *src, layout, wrap),
+                )),
             })
             .collect()
+    }
+    /// 就地编辑中的单元格所在行:行高临时放大到能放得下多行输入框。
+    ///
+    /// 「不换行」时多行单元格只占一行高,而编辑框要有单元格自身的行数那么高,
+    /// 否则编辑框会溢出到下一行;退出编辑后由 `CsvUi.sizes` 失效复原。
+    pub(super) fn csv_edit_row_height(
+        &self,
+        tab: u64,
+        row_ix: usize,
+        layout: &CsvLayout,
+        h: f32,
+    ) -> f32 {
+        let Some((cell, _)) = self.csv_ui.get(&tab).and_then(|u| u.editing.as_ref()) else {
+            return h;
+        };
+        if cell.row != row_ix {
+            return h;
+        }
+        let lines = self
+            .csv_doc_of(tab)
+            .map(|d| d.cell(row_ix, cell.col).split('\n').count())
+            .unwrap_or(1)
+            .max(1);
+        h.max(lines as f32 * layout.row_h)
     }
 }

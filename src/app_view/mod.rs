@@ -25,12 +25,12 @@ use gpui_kit::component::{
     VirtualListScrollHandle,
 };
 use gpui_kit::{
-    div, point, px, svg, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId,
-    Entity, ExternalPaths, FocusHandle, Focusable as _, HighlightStyle, Hsla, ImageSource,
-    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString,
-    SharedUri, Size, Stateful, StatefulInteractiveElement as _, Styled as _, TextRun,
-    UnderlineStyle, Window,
+    div, point, px, svg, App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Div,
+    ElementId, Entity, EntityId, ExternalPaths, FocusHandle, Focusable as _, HighlightStyle, Hsla,
+    ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollHandle,
+    ScrollStrategy, SharedString, SharedUri, Size, Stateful, StatefulInteractiveElement as _,
+    Styled as _, TextAlign, TextRun, UnderlineStyle, Window,
 };
 use gpui_kit::{AnyElement, ClipboardItem, PathPromptOptions};
 use std::cell::RefCell;

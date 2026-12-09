@@ -26,6 +26,8 @@ pub const UNDO_LIMIT: usize = 200;
 pub const DEFAULT_MAX_ROWS: usize = 200_000;
 /// 单元格宽度估算的采样行数(取前 N 行算平均字符数)
 const WIDTH_SAMPLE: usize = 200;
+/// 数值列判定的每列采样数(取前 N 个非空单元格)
+const NUMERIC_SAMPLE: usize = 200;
 // ---------- 分隔符 / 换行 / 表头 ----------
 
 /// 支持的分隔符

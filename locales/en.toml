@@ -1003,6 +1003,7 @@
 "csv.dirty" = "Unsaved"
 "csv.readonly" = "Read-only mode"
 "csv.hint.row_hidden" = "New row is hidden by the current filter"
+"csv.hint.code_pane_only" = "This content contains a line break or tab; edit it in the code pane"
 "csv.overwrite_reload" = "Reload"
 "csv.close_confirm" = "There are unsaved changes"
 "csv.close_save" = "Save and close"
