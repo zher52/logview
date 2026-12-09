@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 zher52
 
-//! code_encoding 相关
+//! 代码页编辑与编码切换
 
 use super::*;
 

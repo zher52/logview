@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 zher52
 
-//! menu_config 相关
+//! 配置与编码下拉菜单
 
 use super::*;
 

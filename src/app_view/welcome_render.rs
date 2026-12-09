@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 zher52
 
-//! welcome_render 相关
+//! 欢迎页渲染
 
 use super::*;
 

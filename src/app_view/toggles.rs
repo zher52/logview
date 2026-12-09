@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 zher52
 
-//! toggles 相关
+//! 工具栏开关
 
 use super::*;
 
