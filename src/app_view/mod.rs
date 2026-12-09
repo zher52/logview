@@ -84,6 +84,7 @@ mod poll_2;
 mod preset_1;
 mod preset_2;
 mod render_rows;
+mod row_widths;
 mod selection;
 mod settings_core_1;
 mod settings_core_2;
