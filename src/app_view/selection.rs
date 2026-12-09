@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 zher52
 
-//! selection 相关
+//! 检索命中与选区导航
 
 use super::*;
 

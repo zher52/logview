@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 zher52
 
-//! handle_key 相关
+//! 全局按键处理
 
 use super::*;
 
