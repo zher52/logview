@@ -5,6 +5,19 @@
 
 use super::*;
 
+/// 单元格展示文本。
+///
+/// 不换行时,字段内含换行(`\n`)只显示首行并追加 `⏎` 标记(完整内容走悬停提示);
+/// 换行时给回原文,由文本布局按列宽折行、逐行渲染——否则行高已按多行算高,
+/// 行内却仍只画首行,第二行就永远看不到(用户报的现象)。
+pub(super) fn csv_cell_display_text(raw: &str, wrap: bool) -> String {
+    if !wrap && raw.contains('\n') {
+        format!("{} ⏎", raw.split('\n').next().unwrap_or(""))
+    } else {
+        raw.to_string()
+    }
+}
+
 impl AppView {
     /// CSV 表格网格:吸顶表头 + 行号列 + 列宽拖拽 + 横向滚动 + 纵向虚拟列表
     pub(super) fn render_csv_grid(&mut self, tab: u64, cx: &mut Context<Self>) -> AnyElement {
@@ -354,21 +367,22 @@ impl AppView {
                     }
                 } else {
                     let raw = d.cell(src, ix).to_string();
-                    // 字段内含换行时行内只显示首行并加 ⏎ 标记,完整内容走悬停提示
+                    // 不换行:字段内含换行只显示首行并加 ⏎ 标记,完整内容走悬停提示;
+                    // 换行:整段原文交给文本布局折行(含内嵌换行),行高按同一文本估算
                     let multiline = raw.contains('\n');
-                    let text = if multiline {
-                        format!("{} ⏎", raw.split('\n').next().unwrap_or(""))
-                    } else {
-                        raw.clone()
-                    };
+                    let text = csv_cell_display_text(&raw, wrap);
                     let mut txt = div()
                         .id(SharedString::from(format!("csv-t-{src}-{ix}")))
-                        .w(px((w - 12.0).max(8.0)))
-                        .whitespace_nowrap()
-                        .text_ellipsis()
+                        .w(px(csv_cell_text_width(w)))
                         .text_size(px(font))
                         .text_color(theme::hex(pal.text1))
                         .child(SharedString::from(text));
+                    txt = if wrap {
+                        // 与 csv_row_height 共用同一行高:N 行恰好占 N*row_h
+                        txt.whitespace_normal().line_height(px(layout.row_h))
+                    } else {
+                        txt.whitespace_nowrap().text_ellipsis()
+                    };
                     if multiline || raw.chars().count() > 24 {
                         let tip = raw.clone();
                         txt = txt.tooltip(move |window, cx| {

@@ -5,6 +5,15 @@
 
 use super::*;
 
+/// 单元格可用文本宽度:列宽(BorderBox)减去左右各 6px 内边距与右侧 1px 分隔线。
+///
+/// 行高估算(`csv_row_height`)与文本渲染(`render_csv_rows`)必须用同一口径:
+/// 估算按这个宽度折行,渲染若更宽就会溢出到分隔线下被裁、更窄就会多折一行。
+pub(super) const CSV_CELL_PAD: f32 = 13.0;
+pub(super) fn csv_cell_text_width(w: f32) -> f32 {
+    (w - CSV_CELL_PAD).max(16.0)
+}
+
 impl AppView {
     /// 行尺寸缓存签名:可见行数 + 换行/字号/列宽总和(模型变更由 `sizes = None` 直接失效)
     pub(super) fn csv_sizes_sig(rows: usize, wrap: bool, font: f32, total_w: f32) -> u64 {
@@ -58,10 +67,11 @@ impl AppView {
         let char_w = (layout.font * 0.6).max(1.0);
         let mut h = layout.row_h;
         for (_, ix, w, _) in &layout.cols {
+            // 传原文(含字段内嵌换行):渲染换行时同样给原文,行高必须覆盖全部内容
             let text = d.cell(row_ix, *ix);
             h = h.max(estimate_row_height(
                 text,
-                (w - 12.0).max(16.0),
+                csv_cell_text_width(*w),
                 char_w,
                 layout.row_h,
             ));

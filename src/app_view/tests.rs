@@ -5,10 +5,10 @@
 
 use super::{
     ansi_row_highlights, bar_update_deadline, bottom_distance, browse_start_dir, build_rows,
-    col_hidden, elide_path, http_auth_label, is_auth_error, looks_rate_limited,
-    merge_row_highlights, pick_chip_style, remote_join, remote_parent, retry_minutes,
-    update_failure_text, validate_ssh, validate_url_addr, version_newer, ChipStyle, FoldMark,
-    Release, Row, UpdateState,
+    col_hidden, elide_path, estimate_row_height, http_auth_label, is_auth_error,
+    looks_rate_limited, merge_row_highlights, pick_chip_style, remote_join, remote_parent,
+    retry_minutes, update_failure_text, validate_ssh, validate_url_addr, version_newer, ChipStyle,
+    FoldMark, Release, Row, UpdateState,
 };
 use super::{shows_table, shows_time_column, AppView, CodeDoc, SharedEngines, Tab};
 use crate::ansi::{AnsiColor, AnsiSpan, AnsiStyle};

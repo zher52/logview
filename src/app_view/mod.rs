@@ -147,6 +147,7 @@ mod view;
 mod welcome_render;
 use command_helpers::*;
 use consts::*;
+use csv_layout::*;
 use csv_types::*;
 use dialog_types::*;
 use dlg_widgets::*;

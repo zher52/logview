@@ -132,6 +132,60 @@ fn degraded_csv_still_opens_in_csv_view() {
 }
 
 #[test]
+fn estimate_row_height_counts_hard_newlines() {
+    // CSV 引号字段里的 \n 是硬换行:一段文本出现 n 个 \n 就必须按 n+1 行算高。
+    // 修复前它不占宽度也不换行,行高按 1 行算,换行视图里第二行被裁掉。
+    let (w, cw, rh) = (1000.0, 6.0, 24.0);
+    assert_eq!(estimate_row_height("abc", w, cw, rh), 24.0);
+    assert_eq!(estimate_row_height("abc\ndef", w, cw, rh), 48.0);
+    assert_eq!(estimate_row_height("a\nb\nc\nd", w, cw, rh), 96.0);
+    // 硬换行与软折行叠加:窄列宽下第 2 行自身还要再折一行
+    assert_eq!(estimate_row_height("abcdefgh\ni", 30.0, 6.0, rh), 72.0);
+    // 无效宽度保护不变(宽/字宽不足时按单行返回)
+    assert_eq!(estimate_row_height("abc\ndef", 0.0, cw, rh), 24.0);
+    assert_eq!(estimate_row_height("abc\ndef", w, 0.0, rh), 24.0);
+}
+
+#[test]
+fn csv_wrapped_row_height_covers_multiline_cells() {
+    // 护栏:换行打开时含内嵌换行字段的行高必须按行数增长,且行内渲染给的是
+    // 同一段原文——只加高不给文本,第二行永远看不到(用户报的现象)。
+    let settings = crate::store::Settings::default();
+    let mut engines = SharedEngines::new(&settings);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/quoted.csv");
+    let t = super::document_tab_for_path(&settings, path, 0, &mut engines).expect("CSV 标签");
+    let d = t.csv_doc().expect("CSV 文档");
+    let (row, col) = (0..d.row_count())
+        .flat_map(|r| (0..d.column_count()).map(move |c| (r, c)))
+        .find(|(r, c)| d.cell(*r, *c).contains('\n'))
+        .expect("样本 quoted.csv 应含内嵌换行字段");
+    let raw = d.cell(row, col);
+    let l = super::AppView::csv_layout(d, true, 12.0, 24.0);
+    assert_eq!(
+        super::AppView::csv_row_height(d, row, &l, false),
+        l.row_h,
+        "不换行时行高固定"
+    );
+    assert!(
+        super::AppView::csv_row_height(d, row, &l, true) >= l.row_h * 2.0,
+        "含内嵌换行的字段换行后至少要两行高"
+    );
+    // 换行:渲染原文(含 \n,交给文本布局折行);不换行:只渲染首行 + ⏎ 标记
+    assert_eq!(super::csv_grid::csv_cell_display_text(raw, true), raw);
+    assert_eq!(
+        super::csv_grid::csv_cell_display_text(raw, false),
+        format!("{} ⏎", raw.split('\n').next().unwrap_or(""))
+    );
+    // 行高估算与文本渲染必须共用同一可用宽度,否则渲染比估算多折一行、末行被裁
+    assert_eq!(
+        super::csv_layout::csv_cell_text_width(100.0),
+        87.0,
+        "单元格文本宽度 = 列宽减去左右各 6px 内边距与右侧 1px 分隔线"
+    );
+    assert!(super::csv_layout::csv_cell_text_width(4.0) >= 16.0);
+}
+
+#[test]
 fn bar_update_hint_hides_only_when_latest() {
     // 「已是最新」3 秒后自动隐藏;有更新/失败/检查中保持显示
     let now = Instant::now();
