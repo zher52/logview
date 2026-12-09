@@ -312,6 +312,24 @@ pub fn encode_bytes(name: &str, text: &str, bom: bool) -> Vec<u8> {
     out
 }
 
+/// 目标编码里第一个无法表示的字符在 `text` 中的**字符下标**(UTF-8 字符计数)。
+///
+/// 供 CSV 文档保存前校验:无法表示时中止保存并定位到具体单元格,
+/// 而不是像 [`encode_bytes`] 那样静默替换成数值引用。
+pub fn first_unencodable(name: &str, text: &str) -> Option<usize> {
+    // UTF-8(或缺省/未知名)不在 Encoding 清单里,parse 返回 None 即「都能表示」
+    let enc = Encoding::parse(name)?;
+    for (i, ch) in text.chars().enumerate() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let (_, _, had_errors) = enc.rs().encode(s);
+        if had_errors {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// 逐段搬运解码:decode_to_utf8 的输出缓冲固定,InputEmpty/OutputFull 循环消费;
 /// 无效序列已在内部替换为 U+FFFD(返回值末位标记有过替换)
 fn decode_chunk(dec: &mut Decoder, raw: &[u8], last: bool) -> Vec<u8> {

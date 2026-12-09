@@ -106,9 +106,69 @@ pub struct Settings {
     /// 全局扩展列配置库(标签页/命令预设按 id 引用)
     #[serde(default)]
     pub column_configs: Vec<crate::columns::ColumnConfig>,
+    /// CSV/TSV 文档视图设置(分隔符/表头判定/字号/上限)
+    #[serde(default)]
+    pub csv: CsvSettings,
     /// 启动期凭据迁移提示(仅内存,不写入设置文件)
     #[serde(skip)]
     pub cred_notice: Option<String>,
+}
+
+/// CSV/TSV 文档视图设置
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct CsvSettings {
+    /// 默认分隔符:`"auto"` 或 `comma`/`tab`/`semicolon`/`pipe`
+    #[serde(default = "default_csv_delimiter")]
+    pub delimiter: String,
+    /// 表头策略:`"auto"` / `"always"` / `"never"`
+    #[serde(default = "default_csv_header")]
+    pub header: String,
+    /// 表格字号(pt)
+    #[serde(default = "default_log_font_size")]
+    pub font_size: f32,
+    /// 单元格自动换行(默认关闭:一行一记录,便于对照行号)
+    #[serde(default)]
+    pub wrap: bool,
+    /// 显示行号列(默认开启)
+    #[serde(default = "default_true")]
+    pub show_row_numbers: bool,
+    /// 自动加载的行数上限(超出后截断并转为只读)
+    #[serde(default = "default_csv_max_rows")]
+    pub max_rows: usize,
+    /// 自动加载的字节上限(MB;超出后截断并转为只读)
+    #[serde(default = "default_csv_max_mb")]
+    pub max_mb: u64,
+}
+
+impl Default for CsvSettings {
+    fn default() -> Self {
+        CsvSettings {
+            delimiter: default_csv_delimiter(),
+            header: default_csv_header(),
+            font_size: default_log_font_size(),
+            wrap: false,
+            show_row_numbers: true,
+            max_rows: default_csv_max_rows(),
+            max_mb: default_csv_max_mb(),
+        }
+    }
+}
+
+fn default_csv_delimiter() -> String {
+    "auto".into()
+}
+
+fn default_csv_header() -> String {
+    // 默认把首行当表头(与 Excel 打开 CSV 的直觉一致),可在设置里改为自动判断或不使用表头
+    "always".into()
+}
+
+fn default_csv_max_rows() -> usize {
+    crate::csv::DEFAULT_MAX_ROWS
+}
+
+fn default_csv_max_mb() -> u64 {
+    64
 }
 
 fn default_recents_limit() -> usize {
@@ -309,6 +369,7 @@ impl Default for Settings {
             shortcuts: Default::default(),
             table_col_widths: Default::default(),
             column_configs: crate::columns::builtin_configs(),
+            csv: CsvSettings::default(),
             cred_notice: None,
         }
     }
@@ -522,6 +583,22 @@ mod tests {
         let s: Settings = serde_json::from_value(v).unwrap();
         assert!(!s.show_timestamps);
         assert!(!Settings::default().show_timestamps);
+    }
+
+    #[test]
+    fn csv_header_defaults_to_always() {
+        // CSV 表头策略默认「总是有表头」,即首行作为表头;旧设置缺字段时同样回退到该默认
+        assert_eq!(CsvSettings::default().header, "always");
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .get_mut("csv")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("header");
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(s.csv.header, "always");
     }
 
     #[test]
