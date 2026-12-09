@@ -6,6 +6,7 @@
 use super::*;
 
 /// 按各级真实字号实测宽度,窗口装不下就降档:完整 → 首字母+计数 → 仅首字母
+#[allow(clippy::too_many_arguments)] // 参数为逐项测量所需的标量,拆结构体反而更绕
 pub(super) fn pick_toolbar_chip_style(
     window: &Window,
     ui_font: SharedString,

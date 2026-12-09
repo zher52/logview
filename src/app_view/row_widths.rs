@@ -5,19 +5,18 @@
 
 use super::*;
 
+/// 表格行各列宽度结果:时间 / 行号 / 级别列宽 + 扩展列清单 + 字典映射
+pub(super) type RowWidths = (
+    f32,
+    f32,
+    f32,
+    Vec<(u8, String, f32, crate::columns::Ellipsis)>,
+    BTreeMap<(u8, String), BTreeMap<String, String>>,
+);
+
 impl AppView {
     /// 计算日志行各列宽度与扩展列清单(与表头共用 `table_cols()`,保证行列对齐)
-    pub(super) fn row_widths(
-        &self,
-        t: &Tab,
-        table_on: bool,
-    ) -> (
-        f32,
-        f32,
-        f32,
-        Vec<(u8, String, f32, crate::columns::Ellipsis)>,
-        BTreeMap<(u8, String), BTreeMap<String, String>>,
-    ) {
+    pub(super) fn row_widths(&self, t: &Tab, table_on: bool) -> RowWidths {
         // 表格视图:所有列宽统一从 table_cols() 取(表头/行严格同源)。
         // 曾分开取默认值,导致动态宽度(时间列按精度、级别列按字号、扩展列按配置)
         // 只在表头生效、行内容按固定值 → 表头与内容错位。
