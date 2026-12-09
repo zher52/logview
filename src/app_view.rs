@@ -18783,6 +18783,11 @@ impl AppView {
     /// 关闭确认:放弃修改并关闭标签
     fn csv_close_discard(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.csv_close_ask = None;
+        // 先清掉脏标记:否则 close_tab 的「有未保存修改」判定会立刻再次弹出确认条,
+        // 「放弃修改」看起来像没生效(改动随标签关闭一起丢弃,无需保留撤销栈)
+        if let Some(d) = self.csv_doc_of_mut(id) {
+            d.dirty = false;
+        }
         match self.tabs.iter().position(|t| t.id == id) {
             Some(i) => self.close_tab(i, window, cx),
             None => cx.notify(),
