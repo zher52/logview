@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-**日志查看器（Log Viewer / Просмотр журналов）0.10.0**：Rust + GPUI 自绘 UI 的原生桌面日志查看器（**无 WebView**），交互参考 Chrome DevTools 控制台。
+**日志查看器（Log Viewer / Просмотр журналов）0.11.0**：Rust + GPUI 自绘 UI 的原生桌面日志查看器（**无 WebView**），交互参考 Chrome DevTools 控制台。
 
 - **四种日志源**
   - 本地文件：stat 轮询 + `seek` 增量读
@@ -33,7 +33,7 @@
 ```bash
 cargo build                      # 调试构建(依赖按 opt-level=2 编译)
 cargo run -- sample/app.log      # 打开示例日志
-cargo test --locked              # 268 项单元测试 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
+cargo test --locked              # 270 项单元测试 + 1 项源文件行数校验 + 2 项 Linux 打包校验(另有 1 项真实 SSH 联调用例默认忽略)
 cargo fmt --all                  # CI 会检查
 cargo clippy --all-targets --locked
 
@@ -192,6 +192,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
   // SPDX-License-Identifier: AGPL-3.0-only
   // Copyright (C) 2026 zher52
   ```
+- 文件体积：`src/` 下单个 `.rs` 文件理想 ≤300 行、硬上限 600 行；超过硬上限视为不合规，按职责拆分为子模块目录。`tests/file_size.rs` 会在 `cargo test` 中扫描 `src/` 并列出超限文件。
 - 提交前：`cargo fmt --all`、`cargo build`、`cargo test --locked`。
 - i18n：文案用语义 ID（如 `i18n::t("common.cancel")`），译文只改 `locales/{zh,en,ru}.toml`，`build.rs` 校验三语键一致后才生成查表；带插值用 `i18n::tf("id", args)`，计数用 `i18n::tn(n, "status.rows")`（英文 one、俄语 one/few），运行时消息与历史数据（预设名、配置名）用 `i18n::td(&text)` 按中文原文反查。新增文案必须同时补三份 TOML，`cargo test` 会校验源码里的 ID 是否存在。
 
