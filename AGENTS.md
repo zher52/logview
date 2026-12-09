@@ -192,6 +192,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
   // SPDX-License-Identifier: AGPL-3.0-only
   // Copyright (C) 2026 zher52
   ```
+- 文件体积：`src/` 下单个 `.rs` 文件理想 ≤300 行、硬上限 600 行；超过硬上限视为不合规，按职责拆分为子模块目录。`tests/file_size.rs` 会在 `cargo test` 中扫描 `src/` 并列出超限文件。
 - 提交前：`cargo fmt --all`、`cargo build`、`cargo test --locked`。
 - i18n：文案用语义 ID（如 `i18n::t("common.cancel")`），译文只改 `locales/{zh,en,ru}.toml`，`build.rs` 校验三语键一致后才生成查表；带插值用 `i18n::tf("id", args)`，计数用 `i18n::tn(n, "status.rows")`（英文 one、俄语 one/few），运行时消息与历史数据（预设名、配置名）用 `i18n::td(&text)` 按中文原文反查。新增文案必须同时补三份 TOML，`cargo test` 会校验源码里的 ID 是否存在。
 
