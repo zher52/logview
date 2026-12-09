@@ -5,6 +5,15 @@
 
 use super::*;
 
+/// 单元格可用文本宽度:列宽(BorderBox)减去左右各 6px 内边距与右侧 1px 分隔线。
+///
+/// 行高估算(`csv_row_height`)与文本渲染(`render_csv_rows`)必须用同一口径:
+/// 估算按这个宽度折行,渲染若更宽就会溢出到分隔线下被裁、更窄就会多折一行。
+pub(super) const CSV_CELL_PAD: f32 = 13.0;
+pub(super) fn csv_cell_text_width(w: f32) -> f32 {
+    (w - CSV_CELL_PAD).max(16.0)
+}
+
 impl AppView {
     /// 行尺寸缓存签名:可见行数 + 换行/字号/列宽总和(模型变更由 `sizes = None` 直接失效)
     pub(super) fn csv_sizes_sig(rows: usize, wrap: bool, font: f32, total_w: f32) -> u64 {
@@ -58,10 +67,11 @@ impl AppView {
         let char_w = (layout.font * 0.6).max(1.0);
         let mut h = layout.row_h;
         for (_, ix, w, _) in &layout.cols {
+            // 传原文(含字段内嵌换行):渲染换行时同样给原文,行高必须覆盖全部内容
             let text = d.cell(row_ix, *ix);
             h = h.max(estimate_row_height(
                 text,
-                (w - 12.0).max(16.0),
+                csv_cell_text_width(*w),
                 char_w,
                 layout.row_h,
             ));
@@ -83,8 +93,37 @@ impl AppView {
             .iter()
             .map(|src| Size {
                 width: w,
-                height: px(Self::csv_row_height(d, *src, layout, wrap)),
+                height: px(self.csv_edit_row_height(
+                    tab,
+                    *src,
+                    layout,
+                    Self::csv_row_height(d, *src, layout, wrap),
+                )),
             })
             .collect()
+    }
+    /// 就地编辑中的单元格所在行:行高临时放大到能放得下多行输入框。
+    ///
+    /// 「不换行」时多行单元格只占一行高,而编辑框要有单元格自身的行数那么高,
+    /// 否则编辑框会溢出到下一行;退出编辑后由 `CsvUi.sizes` 失效复原。
+    pub(super) fn csv_edit_row_height(
+        &self,
+        tab: u64,
+        row_ix: usize,
+        layout: &CsvLayout,
+        h: f32,
+    ) -> f32 {
+        let Some((cell, _)) = self.csv_ui.get(&tab).and_then(|u| u.editing.as_ref()) else {
+            return h;
+        };
+        if cell.row != row_ix {
+            return h;
+        }
+        let lines = self
+            .csv_doc_of(tab)
+            .map(|d| d.cell(row_ix, cell.col).split('\n').count())
+            .unwrap_or(1)
+            .max(1);
+        h.max(lines as f32 * layout.row_h)
     }
 }

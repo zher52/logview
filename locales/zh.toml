@@ -1003,6 +1003,7 @@
 "csv.dirty" = "未保存"
 "csv.readonly" = "只读模式"
 "csv.hint.row_hidden" = "新增行被当前筛选隐藏"
+"csv.hint.code_pane_only" = "该内容内含换行或制表符，请在代码面板中编辑"
 "csv.overwrite_reload" = "重新加载"
 "csv.close_confirm" = "有未保存的修改"
 "csv.close_save" = "保存并关闭"

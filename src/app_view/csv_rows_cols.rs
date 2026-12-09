@@ -28,7 +28,7 @@ impl AppView {
             .and_then(|id| self.csv_doc_of(tab).and_then(|d| d.row_index(*id)))
             .is_some_and(|rix| self.csv_doc_of(tab).is_some_and(|d| !d.row_visible(rix)));
         self.csv_ui_mut(tab).hint = if hidden_by_filter {
-            Some(i18n::t("csv.hint.row_hidden").to_string())
+            Some(CsvHint::RowHidden)
         } else {
             None
         };
@@ -225,6 +225,17 @@ impl AppView {
         };
         // 先把正在编辑的单元格静默提交,避免旧输入框失焦时把焦点抢回根节点
         self.csv_commit_edit_quiet(cx);
+        // 列名同样走单行输入框:表头含 \n/\r/\t 时就地重命名会被静默删掉,提示到代码面板改
+        if self
+            .csv_doc_of(tab)
+            .is_some_and(|d| d.column_name(cur.col).contains(['\n', '\r', '\t']))
+        {
+            let ui = self.csv_ui_mut(tab);
+            ui.rename = None;
+            ui.hint = Some(CsvHint::CodePaneOnly);
+            cx.notify();
+            return;
+        }
         let init = self
             .csv_doc_of(tab)
             .map(|d| d.column_name(cur.col).to_string())

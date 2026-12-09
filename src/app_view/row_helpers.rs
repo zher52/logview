@@ -87,6 +87,11 @@ pub(super) fn col_hidden(key: Option<&str>, hidden: &[String]) -> bool {
     }
 }
 /// 估算自动换行后的行高(按字符宽度比例折行)
+///
+/// `\n` 是硬换行(只出现在 CSV 引号字段里,日志行已按 `\n` 切分):
+/// 它本身不占宽度,但必须另起一行,否则行高按 1 行算而实际要画 2 行,
+/// 第二行内容会被裁掉(用户报的「行变高但第二行不显示」)。
+/// 口径与 `gpui` 的 `shape_text` 一致:先按 `\n` 切段,每段各自折行。
 pub(super) fn estimate_row_height(text: &str, wrap_w: f32, char_w: f32, row_h: f32) -> f32 {
     if wrap_w <= 1.0 || char_w <= 0.0 {
         return row_h;
@@ -95,6 +100,11 @@ pub(super) fn estimate_row_height(text: &str, wrap_w: f32, char_w: f32, row_h: f
     let mut lines = 1usize;
     let mut cur = 0usize;
     for ch in text.chars() {
+        if ch == '\n' {
+            lines += 1;
+            cur = 0;
+            continue;
+        }
         let w = if (ch as u32) >= 0x2E80 { 2 } else { 1 };
         if cur + w > cols {
             lines += 1;

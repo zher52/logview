@@ -5,6 +5,33 @@
 
 use super::*;
 
+/// 就地编辑的提交值:`None` 表示不应改动单元格。
+///
+/// 单元格输入框是单行输入,GPUI 会先把 `\n`/`\r`/`\t` 从文本里删掉(gpui-base
+/// `input/base/state.rs` 的单行归一化),含这些字符的单元格即使「打开就提交」
+/// 也会被吃掉换行;与原值只差这几个字符时按未修改处理,保留原值。
+pub(super) fn csv_edit_commit_value(cur: &str, value: &str) -> Option<String> {
+    if cur == value {
+        return None;
+    }
+    let stripped: String = cur
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r' | '\t'))
+        .collect();
+    if stripped == value {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// 该单元格是否必须用多行输入框就地编辑。
+///
+/// GPUI 的单行输入会把 `\n`/`\r`/`\t` 直接删掉(gpui-base `input/base/state.rs` 的
+/// 单行归一化),含这些字符的单元格只能用 `TextareaState` 编辑,否则一提交就丢换行。
+pub(super) fn csv_cell_needs_textarea(text: &str) -> bool {
+    text.contains(['\n', '\r', '\t'])
+}
+
 impl AppView {
     /// 点击单元格:选中并（可选）扩展选区;编辑模式下单击即进入编辑并聚焦输入框
     pub(super) fn csv_click_cell(
@@ -65,8 +92,12 @@ impl AppView {
         let Some((cell, ed)) = self.csv_ui.get_mut(&tab).and_then(|u| u.editing.take()) else {
             return;
         };
+        // 退出编辑:行高缓存失效(编辑中的行会被临时加高到放得下多行输入框)
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.sizes = None;
+        }
         // 直接键入进入的编辑会预选中原文(整格替换语义):没敲键就离开时不要把原文刷掉
-        if ed.read(cx).text().len_chars() == 0 {
+        if ed.text_len(cx) == 0 {
             let keep = self
                 .csv_doc_of(tab)
                 .map(|d| !d.cell(cell.row, cell.col).is_empty())
@@ -76,9 +107,15 @@ impl AppView {
                 return;
             }
         }
-        let value = ed.read(cx).value().to_string();
+        let value = ed.value(cx);
         let changed = match self.csv_doc_of_mut(tab) {
-            Some(d) => d.set_cell(cell.row, cell.col, &value, true),
+            Some(d) => {
+                let cur = d.cell(cell.row, cell.col).to_string();
+                match csv_edit_commit_value(&cur, &value) {
+                    Some(v) => d.set_cell(cell.row, cell.col, &v, true),
+                    None => false,
+                }
+            }
             None => return,
         };
         if changed {
@@ -107,6 +144,8 @@ impl AppView {
         {
             return;
         }
+        // 真正进入编辑:清掉此前「请在代码面板编辑」/「新增行被筛选隐藏」之类的反馈
+        self.csv_ui_mut(tab).hint = None;
         let init = self
             .csv_doc_of(tab)
             .map(|d| d.cell(cell.row, cell.col).to_string())
@@ -117,39 +156,32 @@ impl AppView {
             .get(&tab)
             .and_then(|u| u.prev_cell)
             .is_some_and(|c| c.col < cell.col);
-        let ed = cx.new(|cx| InputState::new(window, cx));
-        ed.update(cx, |s, cx| {
-            s.set_value(init, window, cx);
-            if caret_end {
-                let n = s.text().len();
-                s.set_selected_range(n..n, cx);
-            }
-        });
-        let h = ed.read(cx).focus_handle(cx);
+        // 含换行 / 制表符的单元格用多行输入框,其余用单行输入框(见 csv_cell_needs_textarea)
+        let editor = if csv_cell_needs_textarea(&init) {
+            let lines = init.split('\n').count().max(1);
+            let e = cx.new(|cx| {
+                let mut st = TextareaState::new(window, cx).soft_wrap(true);
+                // 至少一行、最多长到单元格自身的行数:再多就在框内滚动,不撑破行高
+                st.set_auto_grow(1, lines, cx);
+                // 回车提交(Shift+Enter 由输入框自己插入换行)
+                st.set_submit_on_enter(true, cx);
+                st
+            });
+            CsvEditor::Multi(e)
+        } else {
+            CsvEditor::Line(cx.new(|cx| InputState::new(window, cx)))
+        };
+        editor.set_value(init, window, cx);
+        if caret_end {
+            editor.caret_to_end(cx);
+        }
+        let h = editor.focus_handle(cx);
         window.focus(&h, cx);
-        // 回车提交、失焦提交(取消走 Esc,在 handle_key 里处理)
-        cx.subscribe_in(&ed, window, |v, src, ev: &InputEvent, w, cx| match ev {
-            // Enter:提交并把输入框移到上/下一行的同列单元格(Shift 反向)
-            InputEvent::PressEnter { shift, .. } => {
-                let drow = if *shift { -1 } else { 1 };
-                v.csv_advance_edit(drow, 0, w, cx);
-            }
-            InputEvent::Blur => {
-                // 仅当失焦的仍是当前编辑的输入框时才提交;Tab/Enter 会复用输入框,
-                // 若旧框的 Blur 跑到新框上提交,会把新框内容刷掉并抢走焦点
-                let current = v
-                    .active_csv()
-                    .and_then(|(_, tab)| v.csv_ui.get(&tab))
-                    .and_then(|u| u.editing.as_ref())
-                    .map(|(_, cur)| cur.entity_id());
-                if current == Some(src.entity_id()) {
-                    v.csv_commit_edit(w, cx);
-                }
-            }
-            _ => {}
-        })
-        .detach();
-        self.csv_ui_mut(tab).editing = Some((cell, ed));
+        self.csv_subscribe_editor(&editor, window, cx);
+        let ui = self.csv_ui_mut(tab);
+        ui.editing = Some((cell, editor));
+        // 编辑中的行要高到放得下输入框(多行单元格在「不换行」时只占一行高)
+        ui.sizes = None;
         cx.notify();
     }
     /// 直接键入进入编辑:以敲入的首个字符作为初值
@@ -173,10 +205,8 @@ impl AppView {
         if let Some(ed) = ed {
             // 参考 Excel:直接键入即替换原内容 —— 写入首字符并全选,
             // 继续输入的字符会顶掉它,光标停在内容末尾
-            ed.update(cx, |st, cx| {
-                st.set_value(ch, window, cx);
-                st.select_all(window, cx);
-            });
+            ed.set_value(ch.to_string(), window, cx);
+            ed.select_all(window, cx);
         }
     }
     /// 在 action 分发之前接管 CSV 编辑态的 Tab/Shift+Tab(见构造处的 keystroke 拦截器)。
@@ -229,9 +259,15 @@ impl AppView {
         let Some((cur_cell, ed)) = self.csv_ui.get(&tab).and_then(|u| u.editing.clone()) else {
             return;
         };
-        let value = ed.read(cx).value().to_string();
+        let value = ed.value(cx);
         let changed = match self.csv_doc_of_mut(tab) {
-            Some(d) => d.set_cell(cur_cell.row, cur_cell.col, &value, true),
+            Some(d) => {
+                let cur = d.cell(cur_cell.row, cur_cell.col).to_string();
+                match csv_edit_commit_value(&cur, &value) {
+                    Some(v) => d.set_cell(cur_cell.row, cur_cell.col, &v, true),
+                    None => false,
+                }
+            }
             None => return,
         };
         if changed {
@@ -247,16 +283,82 @@ impl AppView {
         if !self.csv_editable(tab) {
             return;
         }
-        // 把同一个输入框挪到新格:刷新内容后仍持有焦点,可继续直接键入
+        // 目标格需要的输入框类型与当前不同(单行 ↔ 多行):重建一个;旧框的 Blur 因
+        // 编辑框已换不会重复提交,新建时也顺带把焦点交给新框
         let init = self
             .csv_doc_of(tab)
             .map(|d| d.cell(cell.row, cell.col).to_string())
             .unwrap_or_default();
-        ed.update(cx, |s, cx| s.set_value(init, window, cx));
-        let h = ed.read(cx).focus_handle(cx);
+        if csv_cell_needs_textarea(&init) != ed.is_multi() {
+            self.csv_begin_edit(cell, window, cx);
+            return;
+        }
+        // 把同一个输入框挪到新格:刷新内容后仍持有焦点,可继续直接键入
+        ed.set_value(init, window, cx);
+        let h = ed.focus_handle(cx);
         window.focus(&h, cx);
-        self.csv_ui_mut(tab).editing = Some((cell, ed));
+        let ui = self.csv_ui_mut(tab);
+        ui.editing = Some((cell, ed));
+        // 编辑行变了 → 行高缓存失效(新的一行可能要临时加高)
+        ui.sizes = None;
         cx.notify();
+    }
+    /// 订阅就地编辑框的输入事件(单行 / 多行共用一套处理)
+    fn csv_subscribe_editor(
+        &mut self,
+        editor: &CsvEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = editor.entity_id();
+        let multi = editor.is_multi();
+        match editor {
+            CsvEditor::Line(e) => {
+                cx.subscribe_in(e, window, move |v, _src, ev: &InputEvent, w, cx| {
+                    v.csv_editor_event(&id, multi, ev, w, cx)
+                })
+                .detach();
+            }
+            CsvEditor::Multi(e) => {
+                cx.subscribe_in(e, window, move |v, _src, ev: &InputEvent, w, cx| {
+                    v.csv_editor_event(&id, multi, ev, w, cx)
+                })
+                .detach();
+            }
+        }
+    }
+    /// 就地编辑框事件:回车提交并移动、失焦提交(取消走 Esc,在 handle_key 里处理)
+    fn csv_editor_event(
+        &mut self,
+        editor_id: &EntityId,
+        multi: bool,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            // Enter:提交并把输入框移到上/下一行的同列单元格(Shift 反向)
+            InputEvent::PressEnter { secondary, shift } => {
+                // 多行框里 Shift+Enter 已经由输入框插入了换行,这次事件只表示内容变化,不提交
+                if multi && *shift && !*secondary {
+                    return;
+                }
+                let drow = if *shift { -1 } else { 1 };
+                self.csv_advance_edit(drow, 0, window, cx);
+            }
+            InputEvent::Blur => {
+                // 仅当失焦的仍是当前编辑的输入框时才提交;Tab/Enter 会复用输入框,
+                // 若旧框的 Blur 跑到新框上提交,会把新框内容刷掉并抢走焦点
+                let current = self
+                    .active_csv()
+                    .and_then(|(_, tab)| self.csv_ui.get(&tab))
+                    .and_then(|u| u.editing.as_ref().map(|(_, cur)| cur.entity_id()));
+                if current.as_ref() == Some(editor_id) {
+                    self.csv_commit_edit(window, cx);
+                }
+            }
+            _ => {}
+        }
     }
     /// Excel 式顺序移动:Tab 到右侧相邻格,行尾折到下一行行首;
     /// Enter 到下方相邻格,末行自动补一行。`drow` / `dcol` 只会传其中一个。
@@ -372,9 +474,19 @@ impl AppView {
         let Some((cell, ed)) = self.csv_ui.get_mut(&tab).and_then(|u| u.editing.take()) else {
             return;
         };
-        let value = ed.read(cx).value().to_string();
+        // 退出编辑:行高缓存失效(编辑中的行会被临时加高)
+        if let Some(u) = self.csv_ui.get_mut(&tab) {
+            u.sizes = None;
+        }
+        let value = ed.value(cx);
         let changed = match self.csv_doc_of_mut(tab) {
-            Some(d) => d.set_cell(cell.row, cell.col, &value, true),
+            Some(d) => {
+                let cur = d.cell(cell.row, cell.col).to_string();
+                match csv_edit_commit_value(&cur, &value) {
+                    Some(v) => d.set_cell(cell.row, cell.col, &v, true),
+                    None => false,
+                }
+            }
             None => return,
         };
         let h = self.focus_handle.clone();
@@ -392,6 +504,8 @@ impl AppView {
         };
         if let Some(u) = self.csv_ui.get_mut(&tab) {
             u.editing = None;
+            // 退出编辑:行高缓存失效(编辑中的行曾被临时加高)
+            u.sizes = None;
         }
         let h = self.focus_handle.clone();
         window.focus(&h, cx);

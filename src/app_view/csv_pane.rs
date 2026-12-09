@@ -309,10 +309,11 @@ impl AppView {
                 theme::hex(pal.warning),
             ));
         }
-        // 操作反馈只在筛选仍生效时展示:清除筛选后不应残留「新增行被筛掉」的误导
-        if d.filters_active() {
-            if let Some(h) = self.csv_ui.get(&tab).and_then(|u| u.hint.clone()) {
-                segs.push((i18n::td(&h), theme::hex(pal.warning)));
+        // 操作反馈:筛选类提示只在筛选仍生效时展示(清除筛选后不应残留「新增行被筛掉」的误导);
+        // 「请在代码面板编辑」与筛选无关,始终展示,否则用户点了含换行的单元格会毫无反馈。
+        if let Some(h) = self.csv_ui.get(&tab).and_then(|u| u.hint) {
+            if h != CsvHint::RowHidden || d.filters_active() {
+                segs.push((i18n::td(h.text()), theme::hex(pal.warning)));
             }
         }
         if d.dirty {

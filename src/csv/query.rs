@@ -71,6 +71,39 @@ impl CsvDoc {
         }
         (longest as f32 * 7.4 + 24.0).clamp(56.0, 420.0)
     }
+    /// 数值列判定:逐列采样最多 `NUMERIC_SAMPLE` 个非空单元格,数值占比 ≥ 80% 即算数值列
+    /// (界面据此右对齐文本并用数字配色)。全空列不算数值列;结果按列下标给出(含隐藏列)。
+    pub fn numeric_columns(&self) -> Vec<bool> {
+        let cols = self.columns.len();
+        let mut tested = vec![0usize; cols];
+        let mut nums = vec![0usize; cols];
+        for row in &self.rows {
+            let mut done = true;
+            for ci in 0..cols {
+                if tested[ci] >= NUMERIC_SAMPLE {
+                    continue;
+                }
+                done = false;
+                let Some(cell) = row.cells.get(ci) else {
+                    continue;
+                };
+                let t = cell.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                tested[ci] += 1;
+                if is_numeric(t) {
+                    nums[ci] += 1;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        (0..cols)
+            .map(|ci| tested[ci] > 0 && nums[ci] * 5 >= tested[ci] * 4)
+            .collect()
+    }
     pub fn set_column_width(&mut self, id: ColumnId, w: f32) {
         self.widths.insert(id, w.clamp(40.0, 900.0));
     }
