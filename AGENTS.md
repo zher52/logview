@@ -49,29 +49,30 @@ cargo clippy --all-targets --locked
 ```
 src/
 ├── main.rs        入口:解析 CLI argv、创建主窗口与 gpui-kit 主题
-├── app_view.rs    主视图:标签、工具栏、虚拟列表、检索、设置页、打开源对话框、命令对话框、消息轮询
+├── app_view/      主视图(目录):标签、工具栏、虚拟列表、检索、设置页、打开源对话框、命令对话框、消息轮询
+│                  `mod.rs` + 语义化子模块:类型(state/dialog_types/form_types/csv_types 等)、方法与渲染(open_sources/tabs/timeline/settings_*/csv_*/ssh_*/render_*/dlg_* 等,均 ≤600 行)
 ├── theme.rs       antd v5 令牌(暗/亮)、主题色、字号/行高、系统字体回退
 ├── assets.rs      内置图标 SVG 表(ionicons 子集),其余回退 gpui-kit
 ├── ansi.rs        行内 ANSI SGR 解析(剥离控制序列,产出纯文本 + 样式区间)
 ├── level.rs       Level 常量/别名、LevelConfig/Rule、Engine(正则编译 + 逐行判定)
-├── lines.rs       LineStore:字节流→行(UTF-8 安全)、级别/时间标注、有序并入、行数上限环形丢弃
-├── timestamps.rs  行内时间戳解析:内置+自定义格式配置、缺日期/时区按锚点补齐、无时间戳行继承
+├── lines/         行模型(目录):`mod.rs` + store(LineStore:字节流→行、级别/时间标注、有序并入、环形丢弃)/time_fmt
+├── timestamps/    行内时间戳解析(目录):`mod.rs` + stamper(继承链)/time_util(锚点补齐)
 ├── search.rs      SearchState + Matcher(文本/正则、大小写、高亮区间)
 ├── links.rs       URL/POSIX/Windows/相对路径识别、重叠消解、JSON 行探测
 ├── ssrf.rs        URL 校验与网段表(纯函数,已被单测覆盖)
-├── source.rs      四种源的 open/meta/read_at、SSH 连接与命令执行、HTTP 固定 IP client、凭据结构
+├── source/        四种日志源(目录):`mod.rs` + open/impls(open/meta/read_at)、http(固定 IP client)、command(SSH 命令执行)、util
 ├── program.rs     本机命令解析:设置目录 → 启动环境 PATH → 登录 shell PATH(按需采样、超时、进程内缓存)
-├── command.rs     命令预设数据模型:argv 模板、字段、取值命令(resolve)、shell 引用、内置预设
-├── tail.rs        worker 协议与两种循环:文件轮询(worker_file) / 命令流式(worker_stream)
-├── store.rs       settings.json 读写(含 configs、ssh_hosts、command_presets、command_path_dirs)、旧数据迁移
+├── command/       命令预设(目录):`mod.rs` + presets(argv 模板、字段、取值命令)、builtin(内置预设)、suggest、argtext(shell 引用)
+├── tail/          worker 协议与两种循环(目录):`mod.rs` + file_worker(文件轮询)、stream(命令流式)、spool(命令源缓存)
+├── store/         settings.json 读写(目录):`mod.rs` + persistence/settings_impl(含 configs、ssh_hosts、command_presets、command_path_dirs、旧数据迁移)
 ├── secrets.rs     系统钥匙串存取(不可用时退回仅内存)
 ├── ssh_config.rs  解析系统 ssh 配置,导入已保存主机(跳过通配与 Match)
-├── session.rs     SSH 会话层:连接复用、空闲关闭、按需重连与主机密钥校验
+├── session/       SSH 会话层(目录):`mod.rs` + connect/handle/proxy/state(连接复用、空闲关闭、按需重连)、hostkey(主机密钥校验)、util
 ├── i18n.rs       语义 ID 取词：t/tf/td/tn；译文在 locales/*.toml，由 build.rs 编译期生成查表
 ├── columns.rs     扩展列：ColumnConfig 持久化模型、内置列定义（logcat PID/TID/Tag/包名）与提取引擎
-├── code_input.rs  正则输入框的词法着色
-├── code.rs        代码/配置语法高亮(syntect 引擎,16 种语言;PS1 正则兜底)、Markdown 渲染辅助、大小限制常量
-├── csv.rs         CSV/TSV 独立文档视图:分隔符/表头/行尾探测、解析与行列模型、编辑与撤销、保存回写
+├── code_input/    正则输入框词法着色(目录):`mod.rs` + tokenize/decorations/shell
+├── code/          代码/配置语法高亮(目录):`mod.rs` + syntax(syntect 引擎,16 种语言,PS1 正则兜底)、editor(增量重解析)、markdown/doc_spans/code_block
+├── csv/           CSV/TSV 独立文档视图(目录):`mod.rs` + detect(分隔符/表头/行尾探测)、model(行列模型)、edit/undo、io/disk(回写)、filter/query/clipboard
 └── encoding.rs    字符编码清单与流式解码(encoding_rs + chardetng;BOM/UTF-8 直通/自动猜测)
 ```
 
@@ -84,7 +85,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - UI→worker：`Cmd { Stop, Pause(bool), SeekStart, SeekEnd, Clear }`
 - worker→UI：`Msg { Append{data,offset,size,at}, Replace{…}, Partial{loaded,total}, Complete, Truncated{size}, NoFollow, Error{msg,fatal}, Exited{code,retry_in}, EncodingDetected{name}, HostKeyPrompt(info) }`
 
-文件源走 `worker_file`（轮询 + 增量读，1MB/块、每周期 ≤8MB）；命令源走 `worker_stream`（阻塞读 stdout+stderr 合并流，退出后按 `restart` 退避重连，最多 6 次，`backoff()` 在 `tail.rs`）。worker 内持有 `StreamDecoder`（`encoding.rs`），Append/Replace 的 `data` 已解码为 UTF-8；`offset/size` 仍按来源原始字节计。
+文件源走 `worker_file`（轮询 + 增量读，1MB/块、每周期 ≤8MB）；命令源走 `worker_stream`（阻塞读 stdout+stderr 合并流，退出后按 `restart` 退避重连，最多 6 次，`backoff()` 在 `tail/`）。worker 内持有 `StreamDecoder`（`encoding.rs`），Append/Replace 的 `data` 已解码为 UTF-8；`offset/size` 仍按来源原始字节计。
 
 `Cmd` 必须在 ~100ms 内响应（`recv_timeout` + 200ms 读超时），不要把控制循环改成长阻塞。命令源把读线程的字节先追加到 spool，再由控制循环按 4MB/轮的预算补发给 UI；暂停只是停止补发，不丢数据。
 
@@ -105,7 +106,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ### 3. 命令源（0.3.0）
 
-- 设置页「命令预设」是图形化编辑器:名称、argv、执行方式、字段(`PresetField`)、取值命令(`ResolveSpec`)、`level_config_id` 都可维护;保存时校验字段 key 唯一。`command.rs` 是**纯数据 + 展开**：`CommandPreset { id, name, local, ssh, argv, fields, resolve, level_config_id, builtin }`；`plan()` 校验必填字段、展开 `${key}`，`resolve` 用于打开前取值（输出第一个词，如 adb PID），每次打开/重连都重新求值。
+- 设置页「命令预设」是图形化编辑器:名称、argv、执行方式、字段(`PresetField`)、取值命令(`ResolveSpec`)、`level_config_id` 都可维护;保存时校验字段 key 唯一。`command/` 是**纯数据 + 展开**：`CommandPreset { id, name, local, ssh, argv, fields, resolve, level_config_id, builtin }`；`plan()` 校验必填字段、展开 `${key}`，`resolve` 用于打开前取值（输出第一个词，如 adb PID），每次打开/重连都重新求值。
 - 持久化只存 `preset id + values + restart + raw`（`SourceParams::Command`），不存当次 PID。
 - `MapSpec { key, argv }` 是字典映射命令：预设声明目标扩展列 id 与本机/SSH 短命令，`source::open_command` 在主命令就绪后逐条执行（capture_local/capture_ssh，失败跳过该条），结果经 `Msg::Map` 上报、UI 合并进 `Tab.dictionary`；argv 来自用户预设、不经 shell，凭据约束与命令源一致。内置 `logcat 全部` 预设已配 `ps -A -o PID,NAME` 的 pid→进程名映射（包名列）；映射输出按「每行前两个 token」解析（`parse_map_output`），故 `ps` 必须用 `-o PID,NAME` 之类的两列格式。
 - `source::open_command`：本地先经 `program::resolve` 按「设置 `command_path_dirs` → 进程 PATH → 登录 shell PATH」解析为绝对路径，再 `Command::new(argv[0]).args(…)`（**不经过 shell**）；登录 shell 仅在前两层未命中时采样一次（`$SHELL -lic env`，2 秒超时，进程内缓存，失败按空处理）。SSH 走登录 shell，非 `raw` 时逐项单引号转义，`raw` 允许管道/重定向。新增本机执行入口必须复用该解析，不要直接 `Command::new(裸名)`。
@@ -142,7 +143,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ### 8. 代码视图
 
-`code.rs` 用 syntect 引擎（two-face 文法包，纯 Rust fancy-regex 后端）做语法高亮：支持 16 种语言（JSON/Rust/Python/JS/TS/Go/C/C++/Java/Shell/TOML/YAML/Markdown/SQL/Batch/PowerShell）；`ParseState` 跨行推进保证块注释/多行字符串正确延续，着色按 scope 归入五类映射主题令牌；JSON/YAML/TOML 键名以轻量前瞻识别补齐（syntect 文法不区分键值），PowerShell 文法被 fancy-regex 后端排除、用正则做行级兜底。只读视图走整份预计算（`DocSpans`，与 store 行一一对应），编辑器走 `CodeHighlighter`（编辑后增量重解析，状态收敛复用旧缓存）。`MAX_CODE_BYTES = 2 MiB`（超出按日志打开）、`MAX_PREVIEW_BYTES = 512 KiB`（Markdown 预览上限）；Markdown 的本地图片按文档目录解析，缺失时显示提示。打开代码文件先做编码检测（`encoding.rs`）与二进制守卫（控制字符占比过高不进代码视图），保存按原编码回写。
+`code/` 用 syntect 引擎（two-face 文法包，纯 Rust fancy-regex 后端）做语法高亮：支持 16 种语言（JSON/Rust/Python/JS/TS/Go/C/C++/Java/Shell/TOML/YAML/Markdown/SQL/Batch/PowerShell）；`ParseState` 跨行推进保证块注释/多行字符串正确延续，着色按 scope 归入五类映射主题令牌；JSON/YAML/TOML 键名以轻量前瞻识别补齐（syntect 文法不区分键值），PowerShell 文法被 fancy-regex 后端排除、用正则做行级兜底。只读视图走整份预计算（`DocSpans`，与 store 行一一对应），编辑器走 `CodeHighlighter`（编辑后增量重解析，状态收敛复用旧缓存）。`MAX_CODE_BYTES = 2 MiB`（超出按日志打开）、`MAX_PREVIEW_BYTES = 512 KiB`（Markdown 预览上限）；Markdown 的本地图片按文档目录解析，缺失时显示提示。打开代码文件先做编码检测（`encoding.rs`）与二进制守卫（控制字符占比过高不进代码视图），保存按原编码回写。
 
 ### 8.1 字符编码
 
@@ -158,12 +159,12 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ### 10. CSV/TSV 文档视图
 
-- `csv.rs`（SPDX AGPL-3.0-only）是 CSV/TSV 独立文档视图的解析与编辑模型，与日志视图完全独立：数据是自己的行列模型（稳定 `RowId` / `ColumnId`），不经过 `LineStore`，保证 `rows[].cells.len() == columns.len()` 恒成立。
+- `csv/`（SPDX AGPL-3.0-only）是 CSV/TSV 独立文档视图的解析与编辑模型，与日志视图完全独立：数据是自己的行列模型（稳定 `RowId` / `ColumnId`），不经过 `LineStore`，保证 `rows[].cells.len() == columns.len()` 恒成立。
 - 探测：分隔符在逗号 / 制表符 / 分号 / 竖线间按前 ~50 行的字段数一致性打分（`.tsv` 偏好制表符），可手动覆盖；表头自动判定（首行非空、互不相同且与数据行存在类型差异），可「总是 / 从不」覆盖；识别 LF / CRLF / 裸 CR 行尾与 UTF-8 BOM。
 - 解析走 `csv` crate（`flexible(true)`、`has_headers(false)`、显式分隔符与引号），覆盖引号字段、`""` 转义、字段内换行 / 分隔符、空行、参差行、行尾空字段、单列 / 空文件 / 仅表头等形态；`visible_rows` 把显示行映射回源行，过滤 / 编辑 / 复制始终命中正确的源记录。
 - 编辑命令 `CsvEdit::{Cell, InsertRows, DeleteRows, InsertColumn, DeleteColumn, RenameColumn, MoveColumn}`，撤销 / 重做栈上限 200 步，同一单元格的连续击键合并为一步；每列过滤 `ColumnFilter { text, regex, case_sensitive }` 按 AND 组合（空 = 不筛），列可隐藏（仍保留在模型与写回文件中），列宽按列独立；矩形选区复制为 TSV，TSV 粘贴锚定当前单元格并把行列数自动扩展到超出当前边界的位置。
-- 保存：模型未修改时原样写回打开时的原始字节（字节级一致）；修改后按当前分隔符 / 引号 / 行尾与表头设置序列化，按文件探测或用户选定的编码回写（`encoding::first_unencodable` 用于定位无法表示的字符并中止），先写同目录临时文件、复制原文件权限，再原子替换（Unix `rename`，Windows 删除后重命名回退）；保存前比对 `mtime` 与长度以发现外部修改。单测在 `csv.rs` 的 `#[cfg(test)]` 内，样本在 `tests/fixtures/`（`gen_large_csv.sh` 供本机生成大文件，说明见 `tests/fixtures/README.md`）。
-- `app_view.rs`：`DocView { Log, Code, Csv }` 与 `Tab::is_log() / is_code() / is_csv()`，原先用 `code.is_none()` 推断「日志」的分支改走这些谓词；`DocKind { Log, Code(Lang), Csv }` + `kind_for_path(path)` 统一判定文档类型，`.csv` / `.tsv`（大小写不敏感）进 CSV 视图，其余回退既有代码语言识别，未识别仍按日志打开。标签页构造统一收口在自由函数 `document_tab_for_path`（先 `Tab::try_csv_tab` 再 `Tab::try_code_tab`，都返回 None 才按日志打开），`open_source`（CLI argv / 拖入窗口 / macOS「打开方式」/ 日志内链接 / 最近打开 / 各对话框都走它）与 `open_in_tab`（占用当前空白标签页）都必须经该函数——新增打开入口或文档类型时只改这里，不要再直接调 `try_csv_tab` / `try_code_tab`（漏调会让 CSV 掉回日志视图，`csv_paths_route_to_csv_document_tab` 钉住该路由原语）。
+- 保存：模型未修改时原样写回打开时的原始字节（字节级一致）；修改后按当前分隔符 / 引号 / 行尾与表头设置序列化，按文件探测或用户选定的编码回写（`encoding::first_unencodable` 用于定位无法表示的字符并中止），先写同目录临时文件、复制原文件权限，再原子替换（Unix `rename`，Windows 删除后重命名回退）；保存前比对 `mtime` 与长度以发现外部修改。单测在 `csv/tests.rs` 内，样本在 `tests/fixtures/`（`gen_large_csv.sh` 供本机生成大文件，说明见 `tests/fixtures/README.md`）。
+- `app_view/`：`DocView { Log, Code, Csv }` 与 `Tab::is_log() / is_code() / is_csv()`，原先用 `code.is_none()` 推断「日志」的分支改走这些谓词；`DocKind { Log, Code(Lang), Csv }` + `kind_for_path(path)` 统一判定文档类型，`.csv` / `.tsv`（大小写不敏感）进 CSV 视图，其余回退既有代码语言识别，未识别仍按日志打开。标签页构造统一收口在自由函数 `document_tab_for_path`（先 `Tab::try_csv_tab` 再 `Tab::try_code_tab`，都返回 None 才按日志打开），`open_source`（CLI argv / 拖入窗口 / macOS「打开方式」/ 日志内链接 / 最近打开 / 各对话框都走它）与 `open_in_tab`（占用当前空白标签页）都必须经该函数——新增打开入口或文档类型时只改这里，不要再直接调 `try_csv_tab` / `try_code_tab`（漏调会让 CSV 掉回日志视图，`csv_paths_route_to_csv_document_tab` 钉住该路由原语）。
 - 时间线标签里打开或拖入 CSV 会新建独立 CSV 标签（不加入时间线），聚合标签列表只列日志标签；`Tab::try_csv_tab()` 读文件（经 `StreamDecoder` 解码原始字节，带二进制内容守卫），`Tab::csv_file()` 构造文档标签，CSV 标签不启动 tail worker。
 - CSV 视图有独立工具栏（类型徽标 `CSV`/`TSV`、只读 / 编辑开关、表格 / 代码分段切换、分隔符下拉、表头开关、列显隐清单、撤销、重做、保存、清除过滤）、独立状态栏（总 / 可见行数、列数、选区、分隔符、编码、解析告警数、截断提示）与独立表格网格（吸顶表头、行号列、可拖拽列宽、横向滚动、`v_virtual_list` 纵向虚拟滚动、默认只读）；超出行数 / 字节上限时截断并转只读。状态栏编码菜单新增 CSV 分支：重读文件并按所选编码重建模型。
 - 代码页在表格未修改时显示原文、修改后显示重新序列化的文本；从代码切回表格会解析编辑缓冲并替换模型（解析失败则留在代码页），面板切换按表头名恢复列顺序 / 隐藏列 / 过滤。新快捷键：`⌘/Ctrl+E` 切换编辑模式、`⌘/Ctrl+S` 保存、`⌘/Ctrl+Z` / `Shift+⌘/Ctrl+Z` 撤销 / 重做表格编辑、`⌘/Ctrl+F` 聚焦当前列过滤、`Tab` / `Shift+Tab` 在单元格间移动、`Enter` 进入编辑或提交、`Esc` 取消。
@@ -171,7 +172,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - `.csv` / `.tsv` 的扩展名即是视图承诺:`Tab::try_csv_tab` 只在文件读不出来(`metadata` / `read` 失败)时返回 `None` 交给日志路径报打开错误;读到字节但解码不完整或疑似二进制时按 UTF-8 lossy 打开,并往 `CsvDoc.issues` 塞一条 `CsvIssueKind::Open(原因)`,由 `render_csv_notice` 的告警条显示(可关闭)。绝不允许 `.csv`/`.tsv` 静默降级成日志视图——`every_csv_fixture_routes_to_csv_view` / `degraded_csv_still_opens_in_csv_view` 钉住这条。
 - CSV 的渲染态在 `AppView.csv_ui`(`HashMap<tab id, CsvUi>`)里惰性建立,唯一必经入口是 `render_csv_pane` 顶部的 `csv_ui_mut(tab)`;漏掉它首帧就会渲染成空白网格(连表头都没有),新增 CSV 渲染入口时必须保证该状态已建立。
 - 关闭有未保存修改的 CSV 标签会先弹「保存并关闭 / 放弃修改 / 取消」;`mtime` / 长度变化时保存会弹「覆盖 / 重新加载 / 取消」。CSV 文件在打开时一次性读取解析(未做分批加载线程),超过行数 / 字节上限即截断为只读并在状态栏提示。
-`store.rs` 新增 `CsvSettings`（`Settings.csv`，字段均 `#[serde(default)]`）：`delimiter`（`"auto"` / `comma` / `tab` / `semicolon` / `pipe`）、`header`（`"auto"` / `"always"` / `"never"`）、`font_size`、`wrap`（默认关）、`show_row_numbers`（默认开）、`max_rows`（默认 `csv::DEFAULT_MAX_ROWS` = 200000）、`max_mb`（默认 64）；设置页新增「CSV/TSV」分组与「恢复默认」，三语同步。`main.rs` 声明 `mod csv;`。
+`store/` 新增 `CsvSettings`（`Settings.csv`，字段均 `#[serde(default)]`）：`delimiter`（`"auto"` / `comma` / `tab` / `semicolon` / `pipe`）、`header`（`"auto"` / `"always"` / `"never"`）、`font_size`、`wrap`（默认关）、`show_row_numbers`（默认开）、`max_rows`（默认 `csv::DEFAULT_MAX_ROWS` = 200000）、`max_mb`（默认 64）；设置页新增「CSV/TSV」分组与「恢复默认」，三语同步。`main.rs` 声明 `mod csv;`。
 
 ## 硬性安全约束（不得弱化）
 
@@ -179,7 +180,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 2. 凭据只进钥匙串或内存，任何情况下不得明文落盘；新增字段先过 `sanitized()`。
 3. 命令源不设命令白名单：预设由用户维护，UI 不得自动执行未展示给用户的命令；SSH 命令保持单引号转义（`raw` 模式除外，需明示风险）。
 4. SSH 主机密钥不一致必须拒绝连接。
-5. 修改 `ssrf.rs` / `source.rs` 的请求或执行路径时，在 PR 中说明安全影响。
+5. 修改 `ssrf.rs` / `source/` 的请求或执行路径时，在 PR 中说明安全影响。
 
 ## 代码约定
 
