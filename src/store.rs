@@ -159,7 +159,8 @@ fn default_csv_delimiter() -> String {
 }
 
 fn default_csv_header() -> String {
-    "auto".into()
+    // 默认把首行当表头(与 Excel 打开 CSV 的直觉一致),可在设置里改为自动判断或不使用表头
+    "always".into()
 }
 
 fn default_csv_max_rows() -> usize {
@@ -582,6 +583,22 @@ mod tests {
         let s: Settings = serde_json::from_value(v).unwrap();
         assert!(!s.show_timestamps);
         assert!(!Settings::default().show_timestamps);
+    }
+
+    #[test]
+    fn csv_header_defaults_to_always() {
+        // CSV 表头策略默认「总是有表头」,即首行作为表头;旧设置缺字段时同样回退到该默认
+        assert_eq!(CsvSettings::default().header, "always");
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .get_mut("csv")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("header");
+        let s: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(s.csv.header, "always");
     }
 
     #[test]

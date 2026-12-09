@@ -57,15 +57,12 @@ use crate::tail::{Cmd, Msg};
 use crate::theme::{self, Palette};
 use crate::timestamps::{Engine as TsEngine, Stamper, TimestampConfig};
 
-/// 设置页分类数(外观 / 日志 / 分析配置 / 连接 / 快捷键 / 关于 / CSV)
+/// 设置页分类数(外观 / 日志 / 分析配置 / 连接 / 快捷键 / 关于)
 /// 新增分类时:同步更新 page_titles、page_descs、侧栏导航与 groups_all 的页码
-const SETTINGS_PAGE_COUNT: usize = 9;
+const SETTINGS_PAGE_COUNT: usize = 8;
 
 /// 设置页「命令预设」页码(选择器底部的「管理预设」入口跳这里)
 const SETTINGS_PRESET_PAGE: usize = 4;
-
-/// 设置页「CSV/TSV」页码(CSV 文档视图的默认值)
-const SETTINGS_CSV_PAGE: usize = 8;
 
 /// 预设选择器列表高度上限:超出后在列表内滚动,对话框不被撑高
 const PRESET_PICKER_MAX_H: f32 = 300.0;
@@ -1765,6 +1762,8 @@ struct CsvUi {
     ctx: Option<(f32, f32)>,
     /// 最近一次单元格点击位置(⌘F 打开列过滤时用)
     last: Option<(f32, f32)>,
+    /// 移动前的单元格(判断新输入框光标该放行首还是行尾)
+    prev_cell: Option<CsvCell>,
     /// 待确认的破坏性操作(删除多行 / 删除有数据的列)
     confirm: Option<CsvConfirm>,
     /// 列重命名:目标列下标与输入框
@@ -1788,6 +1787,7 @@ impl Default for CsvUi {
         CsvUi {
             anchor: None,
             cursor: None,
+            prev_cell: None,
             editing: None,
             filter: None,
             cols_menu: None,
@@ -3504,6 +3504,9 @@ pub struct AppView {
     auth_dialog: Option<AuthDialog>,
     /// 根节点焦点:快捷键(⌘T/⌘K… )的接收者
     focus_handle: FocusHandle,
+    /// CSV 编辑期的 Tab 键拦截器:单元格输入框会在 action 分发阶段吞掉 Tab,
+    /// 只能在此(keystroke 拦截器,先于 action)提前接管。常驻订阅需持有以防被丢弃。
+    csv_tab_interceptor: Option<gpui_kit::Subscription>,
     /// 鼠标上方的短提示(如「已复制」),到期由 poll 清理
     toast: Option<Toast>,
     /// 「关于」页的更新检查状态
@@ -3587,6 +3590,7 @@ impl AppView {
             auth_queue: Vec::new(),
             auth_dialog: None,
             focus_handle: cx.focus_handle(),
+            csv_tab_interceptor: None,
             toast: None,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -3671,6 +3675,22 @@ impl AppView {
 
         // 根节点默认拿焦点,否则无输入框聚焦时快捷键收不到事件
         window.focus(&view.focus_handle, cx);
+
+        // CSV 编辑态的 Tab/Shift+Tab:单元格输入框自身的 IndentInline 绑定会在
+        // action 分发阶段吞掉 Tab(故 on_key_down 收不到),只能在窗口级 keystroke
+        // 拦截器里、于 action 分发之前接管:提交当前格并横向移动到相邻单元格。
+        view.csv_tab_interceptor = Some(cx.intercept_keystrokes(|ev, window, cx| {
+            if ev.keystroke.key != "tab" {
+                return;
+            }
+            let shift = ev.keystroke.modifiers.shift;
+            let Some(view) = VIEW.get().and_then(|w| w.upgrade()) else {
+                return;
+            };
+            if view.update(cx, |v, vcx| v.csv_intercept_tab(shift, window, vcx)) {
+                cx.stop_propagation();
+            }
+        }));
 
         view
     }
@@ -15500,6 +15520,8 @@ impl AppView {
             (0, i18n::t("settings.group.interface"), appearance, None),
             (0, i18n::t("settings.group.typography"), typography, None),
             (0, i18n::t("settings.group.colors"), color_rows, None),
+            // CSV/TSV 作为「外观与显示」的最后一个子项(独立卡片),不再单独占一页
+            (0, i18n::t("settings.group.csv"), csv_cfg, None),
             (1, i18n::t("settings.group.loading"), load, None),
             (1, i18n::t("settings.group.memory"), memory, None),
             (2, i18n::t("settings.group.analysis"), cfg_entries, None),
@@ -15526,12 +15548,6 @@ impl AppView {
             (7, i18n::t("about.group.app"), about_rows, None),
             (7, i18n::t("about.group.links"), link_rows, github_action),
             (7, i18n::t("about.group.oss"), oss_rows, None),
-            (
-                SETTINGS_CSV_PAGE,
-                i18n::t("settings.group.csv"),
-                csv_cfg,
-                None,
-            ),
         ];
         let page_titles = [
             i18n::t("settings.group.appearance"),
@@ -15542,7 +15558,6 @@ impl AppView {
             i18n::t("common.connect"),
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
-            i18n::t("settings.group.csv"),
         ];
         let page_descs = [
             i18n::t("settings.section.appearance.desc"),
@@ -15553,7 +15568,6 @@ impl AppView {
             i18n::t("settings.section.connections.desc"),
             i18n::t("settings.section.shortcuts.desc"),
             i18n::t("settings.section.about.desc"),
-            i18n::t("settings.section.csv.desc"),
         ];
 
         // —— 按分类聚合卡片:瀑布流里 9 个分类顺序堆叠,每个分类是一组连续卡片 ——
@@ -16755,7 +16769,6 @@ impl AppView {
             i18n::t("common.connect"),
             i18n::t("settings.group.shortcuts"),
             i18n::t("settings.group.about"),
-            i18n::t("settings.group.csv"),
         ]
         .iter()
         .enumerate()
@@ -19335,6 +19348,8 @@ impl AppView {
         let Some(cur) = self.csv_cursor_cell(tab) else {
             return;
         };
+        // 先把正在编辑的单元格静默提交,避免旧输入框失焦时把焦点抢回根节点
+        self.csv_commit_edit_quiet(cx);
         let init = self
             .csv_doc_of(tab)
             .map(|d| d.column_name(cur.col).to_string())
@@ -19423,7 +19438,8 @@ impl AppView {
         let ui_state = self.csv_ui.get(&tab);
         let editing = ui_state.is_some_and(|u| u.editing.is_some());
         let renaming = ui_state.is_some_and(|u| u.rename.is_some());
-        // 就地编辑/重命名中:按键交给输入框,只吞 Esc 取消与 Tab 提交并横向移动
+        // 就地编辑/重命名中:按键交给输入框,只吞 Esc 取消与 ⌘/Ctrl+S 保存;
+        // Tab 横向移动由窗口级拦截器处理,Enter 由输入框的 PressEnter 订阅处理
         if editing || renaming {
             if ks.key == "escape" {
                 if editing {
@@ -19433,12 +19449,16 @@ impl AppView {
                 }
                 return true;
             }
-            if editing && ks.key == "tab" {
-                let dir = if ks.modifiers.shift { -1 } else { 1 };
-                self.csv_commit_edit(false, window, cx);
-                self.csv_move_cursor(0, dir, false, cx);
+            if ks.key == "s" && ks.modifiers.secondary(cx) {
+                // 先提交进行中的编辑再落盘:否则刚敲入的内容不进文档,会被丢失
+                self.csv_commit_edit_quiet(cx);
+                let h = self.focus_handle.clone();
+                window.focus(&h, cx);
+                self.csv_save(window, cx);
                 return true;
             }
+            // Enter 由输入框自身的 PressEnter 事件驱动(见 csv_begin_edit 的订阅),
+            // 此处不再重复处理,避免同一次回车被连推两格
             return false;
         }
         if ks.key == "escape" {
@@ -19473,17 +19493,16 @@ impl AppView {
         let sec = ks.modifiers.secondary(cx);
         let shift = ks.modifiers.shift;
         match ks.key.as_str() {
-            // 表格内移动单元格
+            // 表格内移动单元格(Excel 顺序:行尾折行,末行补行)
             "tab" if !sec => {
-                self.csv_move_cursor(0, if shift { -1 } else { 1 }, false, cx);
+                let dir = if shift { -1 } else { 1 };
+                self.csv_move_cursor_linear(0, dir, cx);
                 true
             }
             "enter" => {
-                if let Some(cur) = self.csv_cursor_cell(tab) {
-                    if self.csv_editable(tab) {
-                        self.csv_begin_edit(cur, window, cx);
-                    }
-                }
+                // 参考 Excel:提交当前格并下移一行(末行补一行)
+                let drow = if shift { -1 } else { 1 };
+                self.csv_move_cursor_linear(drow, 0, cx);
                 true
             }
             "z" if sec => {
@@ -19803,8 +19822,15 @@ impl AppView {
         }
     }
 
-    /// 点击单元格:选中并（可选）扩展选区
-    fn csv_click_cell(&mut self, cell: CsvCell, extend: bool, cx: &mut Context<Self>) {
+    /// 点击单元格:选中并（可选）扩展选区;编辑模式下单击即进入编辑并聚焦输入框
+    fn csv_click_cell(
+        &mut self,
+        cell: CsvCell,
+        extend: bool,
+        start_edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, tab)) = self.active_csv() else {
             return;
         };
@@ -19814,17 +19840,67 @@ impl AppView {
             .get(&tab)
             .and_then(|u| u.cursor)
             .is_some_and(|c| c.row == cell.row && c.col == cell.col);
+        let editing_cell = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.editing.as_ref().map(|(c, _)| *c));
         if !same {
             if let Some(d) = self.csv_doc_of_mut(tab) {
                 d.end_cell_session();
             }
         }
-        let ui = self.csv_ui_mut(tab);
-        if !extend || ui.anchor.is_none() {
-            ui.anchor = Some(cell);
+        // 正在编辑别的单元格:先静默提交,避免随后聚焦新输入框时旧框失焦又把焦点抢回根节点
+        if editing_cell.is_some_and(|c| c != cell) {
+            self.csv_commit_edit_quiet(cx);
         }
-        ui.cursor = Some(cell);
-        cx.notify();
+        {
+            let ui = self.csv_ui_mut(tab);
+            if !extend || ui.anchor.is_none() {
+                ui.anchor = Some(cell);
+            }
+            ui.cursor = Some(cell);
+        }
+        // 单击即编辑(Shift 点击只扩选);已在该格编辑时不重建输入框
+        if start_edit && !extend && self.csv_editable(tab) && editing_cell != Some(cell) {
+            // 阻止根节点在 mouse down 阶段把焦点从新输入框抢回,
+            // 否则单击只会把单元格变成输入框,不聚焦(要再点一下)
+            window.prevent_default();
+            self.csv_begin_edit(cell, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 结束就地编辑并提交,但不改变输入焦点。
+    ///
+    /// 在点击其它单元格 / 打开浮层前调用:先把编辑值落盘,再聚焦新输入框,
+    /// 否则旧输入框失焦会走提交路径并把焦点抢回根节点,新输入框拿不到焦点。
+    fn csv_commit_edit_quiet(&mut self, cx: &mut Context<Self>) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        let Some((cell, ed)) = self.csv_ui.get_mut(&tab).and_then(|u| u.editing.take()) else {
+            return;
+        };
+        // 直接键入进入的编辑会预选中原文(整格替换语义):没敲键就离开时不要把原文刷掉
+        if ed.read(cx).text().len_chars() == 0 {
+            let keep = self
+                .csv_doc_of(tab)
+                .map(|d| !d.cell(cell.row, cell.col).is_empty())
+                .unwrap_or(false);
+            if keep {
+                cx.notify();
+                return;
+            }
+        }
+        let value = ed.read(cx).value().to_string();
+        let changed = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.set_cell(cell.row, cell.col, &value, true),
+            None => return,
+        };
+        if changed {
+            self.csv_touch(tab, cx);
+        }
     }
 
     /// 单元格就地编辑:进入编辑态
@@ -19835,18 +19911,54 @@ impl AppView {
         if !self.csv_editable(tab) {
             return;
         }
+        // 已在该格编辑时不重建输入框(否则双击或单击会被重复触发)
+        if self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.editing.as_ref().map(|(c, _)| *c))
+            == Some(cell)
+        {
+            return;
+        }
         let init = self
             .csv_doc_of(tab)
             .map(|d| d.cell(cell.row, cell.col).to_string())
             .unwrap_or_default();
+        // 从左侧进入(Shift+Tab / 向左)时把光标放到行尾,否则停在开头
+        let caret_end = self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.prev_cell)
+            .is_some_and(|c| c.col < cell.col);
         let ed = cx.new(|cx| InputState::new(window, cx));
-        ed.update(cx, |s, cx| s.set_value(init, window, cx));
+        ed.update(cx, |s, cx| {
+            s.set_value(init, window, cx);
+            if caret_end {
+                let n = s.text().len();
+                s.set_selected_range(n..n, cx);
+            }
+        });
         let h = ed.read(cx).focus_handle(cx);
         window.focus(&h, cx);
         // 回车提交、失焦提交(取消走 Esc,在 handle_key 里处理)
-        cx.subscribe_in(&ed, window, |v, _e, ev: &InputEvent, w, cx| match ev {
-            InputEvent::PressEnter { .. } => v.csv_commit_edit(true, w, cx),
-            InputEvent::Blur => v.csv_commit_edit(false, w, cx),
+        cx.subscribe_in(&ed, window, |v, src, ev: &InputEvent, w, cx| match ev {
+            // Enter:提交并把输入框移到上/下一行的同列单元格(Shift 反向)
+            InputEvent::PressEnter { shift, .. } => {
+                let drow = if *shift { -1 } else { 1 };
+                v.csv_advance_edit(drow, 0, w, cx);
+            }
+            InputEvent::Blur => {
+                // 仅当失焦的仍是当前编辑的输入框时才提交;Tab/Enter 会复用输入框,
+                // 若旧框的 Blur 跑到新框上提交,会把新框内容刷掉并抢走焦点
+                let current = v
+                    .active_csv()
+                    .and_then(|(_, tab)| v.csv_ui.get(&tab))
+                    .and_then(|u| u.editing.as_ref())
+                    .map(|(_, cur)| cur.entity_id());
+                if current == Some(src.entity_id()) {
+                    v.csv_commit_edit(w, cx);
+                }
+            }
             _ => {}
         })
         .detach();
@@ -19873,13 +19985,200 @@ impl AppView {
             .filter(|(c, _)| *c == cell)
             .map(|(_, ed)| ed.clone());
         if let Some(ed) = ed {
-            let ch = ch.to_string();
-            ed.update(cx, |st, cx| st.set_value(ch, window, cx));
+            // 参考 Excel:直接键入即替换原内容 —— 写入首字符并全选,
+            // 继续输入的字符会顶掉它,光标停在内容末尾
+            ed.update(cx, |st, cx| {
+                st.set_value(ch, window, cx);
+                st.select_all(window, cx);
+            });
         }
     }
 
+    /// 在 action 分发之前接管 CSV 编辑态的 Tab/Shift+Tab(见构造处的 keystroke 拦截器)。
+    /// 返回 true 表示已处理,调用方应阻止输入框自身的 Tab 行为。
+    fn csv_intercept_tab(
+        &mut self,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(self.dialog, Dialog::None)
+            || self
+                .settings_panel
+                .as_ref()
+                .and_then(|d| d.capture.clone())
+                .is_some()
+        {
+            return false;
+        }
+        let Some((_, tab)) = self.active_csv() else {
+            return false;
+        };
+        if self
+            .csv_ui
+            .get(&tab)
+            .and_then(|u| u.editing.as_ref())
+            .is_none()
+        {
+            return false;
+        }
+        let dir: i32 = if shift { -1 } else { 1 };
+        self.csv_advance_edit(0, dir, window, cx);
+        true
+    }
+
+    /// 提交当前就地编辑并把输入框移动到相邻单元格(Excel 式 Tab/Enter 连续编辑)。
+    ///
+    /// 复用同一个输入框实体:提交值后把输入框挪到新格并刷新内容,焦点始终留在它上面,
+    /// 避免提交时把焦点交回根节点、重建成新输入框却拿不到焦点。
+    fn csv_advance_edit(
+        &mut self,
+        drow: i32,
+        dcol: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tab)) = self.active_csv() else {
+            return;
+        };
+        // 复用同一个输入框:先提交当前值但不销毁它,焦点因此不会离开输入框
+        let Some((cur_cell, ed)) = self.csv_ui.get(&tab).and_then(|u| u.editing.clone()) else {
+            return;
+        };
+        let value = ed.read(cx).value().to_string();
+        let changed = match self.csv_doc_of_mut(tab) {
+            Some(d) => d.set_cell(cur_cell.row, cur_cell.col, &value, true),
+            None => return,
+        };
+        if changed {
+            self.csv_touch(tab, cx);
+        }
+        // 移动游标;无处可去(且未新建行)时保持当前编辑态
+        if !self.csv_move_cursor_linear(drow, dcol, cx) {
+            return;
+        }
+        let Some(cell) = self.csv_cursor_cell(tab) else {
+            return;
+        };
+        if !self.csv_editable(tab) {
+            return;
+        }
+        // 把同一个输入框挪到新格:刷新内容后仍持有焦点,可继续直接键入
+        let init = self
+            .csv_doc_of(tab)
+            .map(|d| d.cell(cell.row, cell.col).to_string())
+            .unwrap_or_default();
+        ed.update(cx, |s, cx| s.set_value(init, window, cx));
+        let h = ed.read(cx).focus_handle(cx);
+        window.focus(&h, cx);
+        self.csv_ui_mut(tab).editing = Some((cell, ed));
+        cx.notify();
+    }
+
+    /// Excel 式顺序移动:Tab 到右侧相邻格,行尾折到下一行行首;
+    /// Enter 到下方相邻格,末行自动补一行。`drow` / `dcol` 只会传其中一个。
+    /// 返回 false 表示无处可去且没有新建行。
+    fn csv_move_cursor_linear(&mut self, drow: i32, dcol: i32, cx: &mut Context<Self>) -> bool {
+        let Some((_, tab)) = self.active_csv() else {
+            return false;
+        };
+        let (rows, cols, cur) = {
+            let Some(d) = self.csv_doc_of(tab) else {
+                return false;
+            };
+            let rows: Vec<usize> = d.visible_rows().to_vec();
+            let cols = d.visible_columns();
+            let cur = self.csv_ui.get(&tab).and_then(|u| u.cursor);
+            (rows, cols, cur)
+        };
+        if cols.is_empty() {
+            return false;
+        }
+        let start = cur.unwrap_or(CsvCell {
+            row: rows.first().copied().unwrap_or(0),
+            col: cols[0],
+        });
+        let ci = cols.iter().position(|c| *c == start.col).unwrap_or(0);
+        let mut ri = rows.iter().position(|r| *r == start.row).unwrap_or(0);
+        let mut new_row = false;
+        let target_col = if dcol != 0 {
+            let next = ci as i32 + dcol;
+            if next >= 0 && (next as usize) < cols.len() {
+                next as usize
+            } else if dcol > 0 {
+                // 行尾向右:折到下一行行首;没有下一行就补一行
+                if ri + 1 < rows.len() {
+                    ri += 1;
+                } else {
+                    new_row = true;
+                }
+                0
+            } else {
+                // 行首向左:折到上一行末列
+                if ri == 0 {
+                    return false;
+                }
+                ri -= 1;
+                cols.len() - 1
+            }
+        } else if drow > 0 {
+            if (ri as i32 + drow) < rows.len() as i32 {
+                ri += drow as usize;
+            } else {
+                // 末行再向下:补一行落到新行
+                new_row = true;
+            }
+            ci
+        } else {
+            if ri == 0 {
+                return false;
+            }
+            ri -= 1;
+            ci
+        };
+        if new_row {
+            let ids = match self.csv_doc_of_mut(tab) {
+                Some(d) => d.insert_rows(d.row_count(), 1),
+                None => return false,
+            };
+            if ids.is_empty() {
+                return false;
+            }
+            self.csv_after_edit(tab, cx);
+            let visible: Vec<usize> = match self.csv_doc_of(tab) {
+                Some(d) => d.visible_rows().to_vec(),
+                None => return false,
+            };
+            // 新行可能被当前筛选隐藏:退回最后一个可见行,别把光标落在看不见的格子上
+            ri = visible.len().saturating_sub(1);
+        }
+        let visible: Vec<usize> = match self.csv_doc_of(tab) {
+            Some(d) => d.visible_rows().to_vec(),
+            None => return false,
+        };
+        let Some(&row) = visible.get(ri.min(visible.len().saturating_sub(1))) else {
+            return false;
+        };
+        let cell = CsvCell {
+            row,
+            col: cols[target_col.min(cols.len() - 1)],
+        };
+        let same = cur.is_some_and(|c| c.row == cell.row && c.col == cell.col);
+        if !same {
+            if let Some(d) = self.csv_doc_of_mut(tab) {
+                d.end_cell_session();
+            }
+        }
+        let ui = self.csv_ui_mut(tab);
+        ui.prev_cell = cur;
+        ui.anchor = Some(cell);
+        ui.cursor = Some(cell);
+        cx.notify();
+        true
+    }
+
     /// 提交就地编辑(保留会话:连续编辑同一单元格合并成一条撤销)
-    fn csv_commit_edit(&mut self, advance: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn csv_commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, tab)) = self.active_csv() else {
             return;
         };
@@ -19897,10 +20196,6 @@ impl AppView {
             self.csv_touch(tab, cx);
         } else {
             cx.notify();
-        }
-        // Enter 提交后按当前筛选下移到下一个可见单元格
-        if advance {
-            self.csv_move_cursor(1, 0, false, cx);
         }
     }
 
@@ -20807,13 +21102,15 @@ impl AppView {
                     .items_center()
                     .justify_end()
                     .pr(px(6.0))
+                    .border_r_1()
+                    .border_color(theme::hex(pal.border))
                     .text_size(px((font - 1.5).max(9.0)))
                     .text_color(theme::hex(pal.text3))
                     .child("#"),
             );
         }
         for ((id, ix, w, _), (name, filtered)) in layout.cols.clone().into_iter().zip(header_info) {
-            let mut cell = div()
+            let cell = div()
                 .id(SharedString::from(format!("csv-h-{id}")))
                 .relative()
                 .w(px(w))
@@ -20821,9 +21118,10 @@ impl AppView {
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .px(px(6.0))
+                .gap(px(2.0))
+                .px(px(4.0))
                 .border_r_1()
-                .border_color(theme::hexa(pal.split, 0.7))
+                .border_color(theme::hex(pal.border))
                 .bg(if filtered {
                     theme::hexa(pal.primary, 0.10)
                 } else {
@@ -20834,6 +21132,27 @@ impl AppView {
                     let p = e.position();
                     v.csv_open_filter_menu(ix, f32::from(p.x), f32::from(p.y), w, cx);
                 }))
+                // 漏斗图标:过滤入口与状态,对齐日志表头筛选
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .child(
+                            svg()
+                                .path("icons/funnel.svg")
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .text_color(if filtered {
+                                    theme::hex(pal.primary)
+                                } else {
+                                    theme::hex(pal.text3)
+                                }),
+                        ),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -20865,14 +21184,6 @@ impl AppView {
                             }),
                         ),
                 );
-            if filtered {
-                cell = cell.child(
-                    div()
-                        .text_size(px(theme::scaled(9.0)))
-                        .text_color(theme::hex(pal.primary))
-                        .child("▼"),
-                );
-            }
             header = header.child(cell);
         }
 
@@ -20939,7 +21250,6 @@ impl AppView {
             .csv_ui
             .get(&tab)
             .and_then(|u| u.editing.as_ref().map(|(c, e)| (*c, e.clone())));
-        let has_header = d.has_header;
         let font = layout.font;
         let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
         for vix in range {
@@ -20955,9 +21265,10 @@ impl AppView {
                 .w(px(layout.total_w))
                 .h(px(h))
                 .border_b_1()
-                .border_color(theme::hexa(pal.split, 0.5));
+                .border_color(theme::hex(pal.border));
             if layout.row_num_w > 0.0 {
-                let no = if has_header { src + 2 } else { src + 1 };
+                // 行号从数据行首行开始计;表头是独立吸顶行,不占数据行号
+                let no = src + 1;
                 row = row.child(
                     div()
                         .w(px(layout.row_num_w))
@@ -20967,6 +21278,8 @@ impl AppView {
                         .items_center()
                         .justify_end()
                         .pr(px(6.0))
+                        .border_r_1()
+                        .border_color(theme::hex(pal.border))
                         .text_size(px((font - 1.5).max(9.0)))
                         .text_color(theme::hex(pal.text3))
                         .child(SharedString::from(no.to_string())),
@@ -20989,7 +21302,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .border_r_1()
-                    .border_color(theme::hexa(pal.split, 0.4))
+                    .border_color(theme::hex(pal.border))
                     .bg(if selected {
                         theme::hex(pal.bg_selected)
                     } else {
@@ -20997,12 +21310,19 @@ impl AppView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
+                        cx.listener(move |v, e: &MouseDownEvent, w, cx| {
                             let p = e.position;
                             if let Some((_, tab)) = v.active_csv() {
                                 v.csv_ui_mut(tab).last = Some((f32::from(p.x), f32::from(p.y)));
                             }
-                            v.csv_click_cell(CsvCell { row: src, col: ix }, e.modifiers.shift, cx);
+                            // 编辑模式下单击即进入编辑并聚焦输入框(参考 Excel)
+                            v.csv_click_cell(
+                                CsvCell { row: src, col: ix },
+                                e.modifiers.shift,
+                                true,
+                                w,
+                                cx,
+                            );
                         }),
                     )
                     .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
@@ -21013,7 +21333,7 @@ impl AppView {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
+                        cx.listener(move |v, e: &MouseDownEvent, w, cx| {
                             let p = e.position;
                             let pos = (f32::from(p.x), f32::from(p.y));
                             // 右键命中选区外时先落选区,后续操作以该格为准;
@@ -21030,7 +21350,13 @@ impl AppView {
                                     src >= r0 && src <= r1 && ix >= c0 && ix <= c1
                                 });
                             if !inside {
-                                v.csv_click_cell(CsvCell { row: src, col: ix }, false, cx);
+                                v.csv_click_cell(
+                                    CsvCell { row: src, col: ix },
+                                    false,
+                                    false,
+                                    w,
+                                    cx,
+                                );
                             }
                             if let Some((_, tab)) = v.active_csv() {
                                 let ui = v.csv_ui_mut(tab);
@@ -21136,7 +21462,7 @@ impl AppView {
                 cx,
             ));
         }
-        // —— 列显隐 ——
+        // —— 列显隐(菜单标题「显示列」,逐项列列名)——
         if let Some((x, y)) = self.csv_ui.get(&tab).and_then(|u| u.cols_menu) {
             let cols: Vec<(csv::ColumnId, String, bool)> = self
                 .csv_doc_of(tab)
@@ -21147,7 +21473,12 @@ impl AppView {
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut list = div().flex().flex_col().gap(px(2.0));
+            let mut list = div().flex().flex_col().gap(px(2.0)).w_full().child(
+                div()
+                    .text_size(px(theme::scaled(11.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("csv.columns.hint")),
+            );
             for (i, (id, name, hidden)) in cols.into_iter().enumerate() {
                 let label = if name.is_empty() {
                     i18n::tf("csv.column_unnamed", &[("n", (i + 1).to_string())])
@@ -21157,7 +21488,7 @@ impl AppView {
                 list = list.child(
                     csv_menu_item(
                         SharedString::from(format!("csv-col-{id}")),
-                        i18n::tf("csv.hide_column", &[("name", label)]),
+                        label,
                         !hidden,
                         pal,
                     )
@@ -21208,7 +21539,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .w(px(236.0))
+                .w_full()
                 .child(
                     div()
                         .text_size(px(theme::scaled(11.0)))
@@ -21486,7 +21817,16 @@ impl AppView {
             .id(SharedString::from(format!("{id}-overlay")))
             .absolute()
             .inset_0()
-            .on_click(cx.listener(|v, _e, _w, _cx| v.csv_close_menus()))
+            // 关闭走「按下」而非单击:输入框拿焦点发生在按下阶段,
+            // 若等释放才判点击,拖选文本/按住不动都会误关弹层。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _e: &MouseDownEvent, _w, cx| {
+                    v.csv_close_menus();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-panel")))
@@ -21503,6 +21843,10 @@ impl AppView {
                     .border_color(theme::hex(pal.border))
                     .bg(theme::hex(pal.bg_elevated))
                     .shadow_lg()
+                    // 按下阶段就拦住,别让点击穿透到下面的单元格(会进入编辑/抢焦点)
+                    .on_mouse_down(MouseButton::Left, |_e: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation()
+                    })
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(content),
             )
@@ -21624,16 +21968,14 @@ impl AppView {
         let Some(col) = d.column_id_at(ix) else {
             return;
         };
-        let text = d
+        // 弹层回显该列已保存的条件(文本 / 正则 / 大小写敏感),而不是沿用上一次的全局开关
+        let (text, regex, cs) = d
             .filters
             .get(&col)
-            .map(|f| f.text.clone())
+            .map(|f| (f.text.clone(), f.regex, f.case_sensitive))
             .unwrap_or_default();
-        let (regex, cs) = self
-            .csv_ui
-            .get(&tab)
-            .map(|u| (u.filter_regex, u.filter_cs))
-            .unwrap_or((false, false));
+        // 先把正在编辑的单元格静默提交,避免旧输入框失焦时把焦点抢回根节点
+        self.csv_commit_edit_quiet(cx);
         let ed =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("csv.filter.placeholder")));
         if !text.is_empty() {
