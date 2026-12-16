@@ -118,14 +118,22 @@ fn main() {
                 ..gpui_kit::component::TitleBar::window_options()
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let open = gpui_kit::open_window(options, cx, |window, cx| {
                 // Windows 自绘标题栏下 gpui 只补了上边的缩放命中带，
                 // 左右/下边需要在这里补回（见 win_resize.rs）。
                 #[cfg(target_os = "windows")]
                 win_resize::install(window);
                 cx.new(|cx| AppView::new(window, cx, paths, settings))
+            });
+            // 0.13 起窗口异步打开：后台收口结果，失败时打印并退出，
+            // 单窗口应用不能留下无窗口的空进程。
+            cx.spawn(async move |cx| {
+                if let Err(err) = open.await {
+                    eprintln!("打开主窗口失败: {err}");
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .expect("打开主窗口失败");
+            .detach();
 
             // 亮/暗跟随系统
             gpui_kit::component::Theme::sync_system_appearance(None, cx);
