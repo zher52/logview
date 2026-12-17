@@ -238,7 +238,8 @@ pub(super) struct CmdFields {
     pub(super) inputs: Vec<(PresetField, Entity<InputState>)>,
     /// 自定义命令行
     pub(super) text: Entity<InputState>,
-    /// 退出后自动重试
+    /// 退出后自动重试(默认开:adb 类流式命令断线/设备重连是常态;
+    /// 快速失败的命令最多 6 次退避后停,不会无限循环)
     pub(super) restart: bool,
     /// 候选值面板(临时 UI)
     pub(super) suggest: Option<SuggestPanel>,
@@ -255,7 +256,7 @@ impl CmdFields {
             preset: None,
             inputs: Vec::new(),
             text: cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("command.example"))),
-            restart: false,
+            restart: true,
             suggest: None,
             picked: (String::new(), Vec::new()),
             filter: cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("presets.filter"))),

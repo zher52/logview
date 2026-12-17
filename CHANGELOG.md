@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 命令源「退出后重试」默认勾选:`adb logcat` 这类流式命令因设备断开 / adb 服务重启 / 设备冷启动竞态而退出是常态,默认关会导致命令一退出就停止跟新、重开一次才恢复(打开「logcat 包名」时目标应用未启动还会因 `pidof` 取不到 PID 直接报错),默认重连后这类断线在退避窗口内自愈。单次运行超过 30 秒则重试计数清零,长流断线近似无限重试;连续快速失败的命令最多 6 次(1s→30s 退避)后停止,一次性命令不会被无限重跑。仍可在命令弹窗取消勾选,选择随最近打开持久化。
+
 ### Changed
 
 - 依赖升级:`gpui-kit` 0.12 → 1.0(经 0.13;传递依赖从 `gpui-pre` 0.3.16 快照切到官方 `gpui` / `gpui_platform` 0.3.0,`=0.3.0` 精确锁定)。0.13 把 `App::open_window` 异步化(`gpui_kit::open_window` 返回 `Task<Result<…>>`,`src/main.rs` 改为后台任务收口结果,开窗失败打印原因并退出,单窗口应用不驻留空进程);1.0 默认后端切换到官方 GPUI,`gpui-devtools` 0.7 → 0.8 同步升级(0.7 仍依赖 `gpui-pre`,不升会与 gpui-kit 1.0 并存两套 gpui 运行时导致类型不兼容),`[profile.dev.package]` 的 opt-level=3 相应改指 `gpui`;1.0 其余破坏性变更(`IconName` 转 `#[non_exhaustive]`、`Colorize::mix` 权重语义修正、`Sheet::title` 要求 `'static`、gpui-kit-assets 拆出 `bundled` feature)本仓库均未触及,业务代码零改动。已在 macOS 实测 `cargo fmt --all -- --check`、`cargo build`、`cargo build --features devtools` 与 `cargo test --locked`(277 项单测 + 1 项源文件行数校验 + 2 项打包校验)全绿。
