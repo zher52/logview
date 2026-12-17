@@ -13,14 +13,16 @@ categories = ["gui", "command-line-utilities"]
 [features]
 # 可选调试集成:仅在 `cargo run --features devtools` 时编入 gpui-devtools 检查器。
 # 不加入 default,release 构建不含检查器。
-# `gpui/inspector` 依赖下面的 gpui → gpui-pre 别名,使 feature 路径可被 Cargo 解析。
+# `gpui/inspector` 依赖下面的 gpui 可选依赖,使 feature 路径可被 Cargo 解析。
 devtools = ["dep:gpui-devtools", "gpui/inspector"]
 
 [dependencies]
-gpui-kit = "0.13"
-# 仅为 `gpui/inspector` feature 路径提供 crate 名;与 gpui-kit 传递依赖的 gpui-pre 是同一个 crate。
-gpui = { package = "gpui-pre", version = "0.3", optional = true }
-gpui-devtools = { version = "0.7", optional = true }
+# 1.0 起默认后端为官方 gpui(=0.3.0 精确锁定),Kit 自身 API 遵循 semver;
+# GPUI 升级只发生在 minor 版本并记录在 release notes。
+gpui-kit = "1.0"
+# 仅为 `gpui/inspector` feature 路径提供 crate 名;gpui-kit 1.0 传递依赖的正是官方 gpui 0.3。
+gpui = { version = "0.3", optional = true }
+gpui-devtools = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
@@ -64,7 +66,7 @@ ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 [target.'cfg(windows)'.dependencies]
 ssh2 = { version = "0.9", features = ["openssl-on-win32", "vendored-openssl"] }
 # 主窗口左/右/下边框的缩放命中补丁（见 src/win_resize.rs）：子类化窗口过程需要
-# Win32 API 与原生 HWND；版本与 gpui-pre 使用的保持一致，避免重复编译。
+# Win32 API 与原生 HWND；版本与 gpui 0.3 使用的保持一致，避免重复编译。
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_UI_HiDpi",
@@ -85,7 +87,7 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
 # GPUI 运行时是调试构建里最热的依赖,单独拉高优化级别降低 UI 卡顿
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 3
 
 # 发布构建以体积优先(Windows 用户反馈 exe 偏大)。渲染走 GPU,CPU 侧压缩优化级别

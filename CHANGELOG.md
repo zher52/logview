@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 依赖升级:`gpui-kit` 0.12 → 1.0(经 0.13;传递依赖从 `gpui-pre` 0.3.16 快照切到官方 `gpui` / `gpui_platform` 0.3.0,`=0.3.0` 精确锁定)。0.13 把 `App::open_window` 异步化(`gpui_kit::open_window` 返回 `Task<Result<…>>`,`src/main.rs` 改为后台任务收口结果,开窗失败打印原因并退出,单窗口应用不驻留空进程);1.0 默认后端切换到官方 GPUI,`gpui-devtools` 0.7 → 0.8 同步升级(0.7 仍依赖 `gpui-pre`,不升会与 gpui-kit 1.0 并存两套 gpui 运行时导致类型不兼容),`[profile.dev.package]` 的 opt-level=3 相应改指 `gpui`;1.0 其余破坏性变更(`IconName` 转 `#[non_exhaustive]`、`Colorize::mix` 权重语义修正、`Sheet::title` 要求 `'static`、gpui-kit-assets 拆出 `bundled` feature)本仓库均未触及,业务代码零改动。已在 macOS 实测 `cargo fmt --all -- --check`、`cargo build`、`cargo build --features devtools` 与 `cargo test --locked`(277 项单测 + 1 项源文件行数校验 + 2 项打包校验)全绿。
+
 ## [0.11.1] - 2026-12-09
 
 ### Added

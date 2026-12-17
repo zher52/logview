@@ -20,7 +20,7 @@
 
 | 层 | 选择 |
 |---|---|
-| UI | `gpui-kit 0.12`（GPUI / gpui-component），组件与主题令牌，locale 跟随界面语言（`zh-CN` / `en` / `ru`） |
+| UI | `gpui-kit 1.0`（官方 GPUI 0.3 / gpui-component），组件与主题令牌，locale 跟随界面语言（`zh-CN` / `en` / `ru`） |
 | 并发 | 每标签一个 worker 线程；`crossbeam-channel` 传递命令与消息 |
 | 网络 | `reqwest` blocking + rustls；`ssh2`（libssh2）blocking |
 | 凭据 | `keyring`（macOS / Windows / Linux 原生后端） |
@@ -188,7 +188,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 - 错误：面向用户的消息用可读 `String`（中文为源文案，带插值时用 `i18n::tf`），可操作；worker 通过 `Msg::Error` 上报。
 - 注释：模块顶部 `//!` 一句话职责；非直观逻辑写中文行内注释。
 - 命名：类型/文件与职责对应；UI 以中文为源文案，经 `i18n` 词典切换英文，协议字段英文。
-- 依赖：新增依赖需说明理由；UI 层锁定 `gpui-kit 0.12`，升级需同步适配 API（0.12 相对 0.11 有 feature 拆分与 `PopupMenuItem` 字段变更，本仓库代码无需改动即可通过编译与单测）。
+- 依赖：新增依赖需说明理由；UI 层锁定 `gpui-kit 1.0`（1.0 起默认后端为官方 `gpui =0.3.0`，Kit 自身 API 遵循 semver，GPUI 升级只发生在 minor 版本；devtools 依赖 `gpui-devtools 0.8`，同样基于官方 gpui）。
 - 许可：新增源文件头部加
   ```rust
   // SPDX-License-Identifier: AGPL-3.0-only
@@ -217,7 +217,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ## 调试约定（gpui-devtools）
 
-本项目可选集成 gpui-devtools 0.6，仅在带 `devtools` feature 的开发构建中可用。
+本项目可选集成 gpui-devtools 0.8，仅在带 `devtools` feature 的开发构建中可用。
 
 ### 启用方式
 
@@ -235,6 +235,6 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ### 失败处理
 
-- 如果 `cargo run --features devtools` 编译失败，先检查 `cargo tree -i gpui-pre` 是否唯一，以及 Rust 版本是否 >= 1.98。
+- 如果 `cargo run --features devtools` 编译失败，先检查 `cargo tree -i gpui` 是否唯一（gpui-kit 1.0 精确锁定官方 gpui 0.3.0，本地依赖不得引入第二套 gpui），以及 Rust 版本是否 >= 1.98。
 - 如果检查器面板不出现，确认是否传入了 `--features devtools`，并确认初始化代码确实位于 `app.run` 闭包内且未被条件编译排除。
 - 不要在 release 构建中调试检查器；release 不包含它是设计目标，不是 bug。
