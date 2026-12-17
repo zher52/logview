@@ -9,6 +9,10 @@
 //! (见其 `events.rs` 的 `handle_hit_test_msg`)。左右与下边仅剩 `DefWindowProcW`
 //! 的 1px 默认边缘, 实际拖不到, 表现就是「只能调高度、不能调宽度」。
 //!
+//! 官方 `gpui_platform_windows` 0.3.0(gpui-kit 1.0 起的后端)行为相同:
+//! `handle_hit_test_msg` 的 `hide_title_bar` 分支依旧只处理上边缘
+//! (HTTOP / HTTOPLEFT / HTTOPRIGHT), 左右与下边未修。
+//!
 //! 这里在主窗口创建后子类化窗口过程, 按当前 DPI 为左/右/下三边补上缩放命中带;
 //! 上边(含两个上角)仍交给 GPUI 自己的逻辑, 其余消息原样转回旧窗口过程。
 //! 上游 gpui 修复后本文件可整体删除。

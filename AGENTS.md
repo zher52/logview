@@ -200,7 +200,7 @@ UI 主线程 + 每个标签一个 worker。只通过两条 channel 通信，**�
 
 ## 已知限制（勿当 bug 修）
 
-- macOS 空载内存基线约 200MB，主要来自 GPUI/Metal 窗口交换链：`CAMetalDisplayLink` 帧同步驻留 3–4 张窗口大小的 IOSurface，占用随窗口面积线性增长（上游 gpui-kit#3946）。数据层优化无法降低该基线，只能等上游开放逐窗口配置。
+- macOS 空载内存基线约 115MB（gpui-kit 1.0 / 官方 GPUI 0.3 实测；gpui-pre 时代约 200MB）。旧基线来自 `CAMetalDisplayLink` 帧同步驻留 3–4 张窗口大小的 IOSurface（上游 gpui-kit#3946）；官方 GPUI 0.3 已换 `CADisplayLink`（只做帧节拍，drawable 即时呈现），该机制不再适用，issue 针对的 gpui-fast 后端另有修复（v0.1.20 起同样弃用 CAMetalDisplayLink）。
 - HTTP 服务不支持 `Range` 时只能整页查看，无法自动追加（发送 `NoFollow`）。
 - 内网/环回 HTTP 地址被 SSRF 策略拒绝，属有意行为。
 - 命令源历史受 spool 上限（128MB）约束；超出后只保留最近一半，更早的内容请用命令参数获取（`journalctl -n`、`docker logs --tail`）。

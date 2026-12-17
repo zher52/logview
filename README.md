@@ -276,7 +276,7 @@ UI 主线程与每标签一个 worker 只通过两条 channel 通信,不共享�
 ## 🗺️ Roadmap
 
 - [ ] 自动安装更新(需代码签名与 Apple 公证,暂以「检查更新 + 手动下载」代替)
-- [ ] 降低 macOS 空载内存基线(上游问题,见 [gpui-kit#3946](https://github.com/longbridge/gpui-kit/issues/3946))
+- [x] 降低 macOS 空载内存基线:gpui-kit 1.0(官方 GPUI 0.3)起帧节拍从 `CAMetalDisplayLink` 换为 `CADisplayLink`,drawable 即时呈现、不再提前数帧排队,空载 RSS 从约 200MB 降至约 115MB(gpui-kit#3946 的机制不再适用)
 
 ## ❓ FAQ
 
