@@ -4,6 +4,8 @@
 //! 本地时间与时间过滤输入的工具函数
 
 use super::*;
+use jiff::civil::Date;
+use jiff::tz::{Offset, TimeZone};
 
 /// 当前本地时间(Unix 毫秒)
 pub fn now_ms() -> i64 {
@@ -14,15 +16,32 @@ pub fn now_ms() -> i64 {
 }
 /// 本地时区偏移(秒)。每批取一次即可,避免逐行查询时区(DST 切换也能跟上)
 pub fn local_offset_secs() -> i32 {
-    use chrono::Offset as _;
-    chrono::Local::now().offset().fix().local_minus_utc()
+    jiff::ZonedDateTime::now().offset().seconds()
 }
 /// 某个本地时刻所在的日期(用于给缺日期的时间戳选锚点)
-pub fn local_date(ms: i64, offset_secs: i32) -> NaiveDate {
+pub fn local_date(ms: i64, offset_secs: i32) -> Date {
     let shifted = ms + offset_secs as i64 * 1000;
-    chrono::DateTime::from_timestamp_millis(shifted)
-        .map(|d| d.date_naive())
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
+    jiff::Timestamp::from_millisecond(shifted)
+        .ok()
+        .and_then(|t| {
+            let tz = TimeZone::fixed(Offset::from_seconds(offset_secs).ok()?);
+            Some(t.to_zoned_datetime(tz).date())
+        })
+        .unwrap_or_else(|| jiff::civil::date(1970, 1, 1))
+}
+/// 宽松解析 `YYYY-MM-DD`(对齐 chrono `%Y-%m-%d`:月/日接受 1..=2 位)
+fn parse_lenient_ymd(t: &str) -> Option<(i16, i8, i8)> {
+    let mut parts = t.split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || !(!y.is_empty() && y.len() <= 4 && m.len() <= 2 && d.len() <= 2)
+        || ![y, m, d]
+            .iter()
+            .all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((y.parse().ok()?, m.parse().ok()?, d.parse().ok()?))
 }
 /// 解析时间过滤的输入
 ///
@@ -41,12 +60,14 @@ pub fn parse_bound(
     if t.is_empty() {
         return Ok(None);
     }
-    if let Ok(d) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
-        let ms = d
-            .and_hms_opt(0, 0, 0)
-            .ok_or(())?
-            .and_utc()
-            .timestamp_millis()
+    if let Some((y, m, d)) = parse_lenient_ymd(t) {
+        let ms = jiff::civil::Date::new(y, m, d)
+            .map_err(|_| ())?
+            .to_datetime(jiff::civil::time(0, 0, 0, 0))
+            .to_zoned_datetime(TimeZone::UTC)
+            .map_err(|_| ())?
+            .timestamp()
+            .as_millisecond()
             - offset_secs as i64 * 1000;
         return Ok(Some(if end { ms + 86_399_999 } else { ms }));
     }
@@ -108,20 +129,6 @@ pub(super) fn head_of_line(text: &str) -> &str {
 }
 pub(super) fn is_boundary(c: u8) -> bool {
     !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-}
-/// 把「数字之间的逗号」换成点号(毫秒分隔符兼容);没有可替换的返回 None
-pub(super) fn comma_to_dot(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    let i = b.iter().position(|c| *c == b',' && b.get(1).is_some())?;
-    if i > 0 && b[i - 1].is_ascii_digit() && b.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
-        let mut out = String::with_capacity(text.len());
-        out.push_str(&text[..i]);
-        out.push('.');
-        out.push_str(&text[i + 1..]);
-        Some(out)
-    } else {
-        None
-    }
 }
 pub(super) fn is_month_initial(c: u8) -> bool {
     matches!(c, b'J' | b'F' | b'M' | b'A' | b'S' | b'O' | b'N' | b'D')

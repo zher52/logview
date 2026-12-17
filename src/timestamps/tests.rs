@@ -12,12 +12,13 @@ fn engine() -> Arc<Engine> {
 }
 
 fn stamper(anchor: &str) -> Stamper {
-    let d = NaiveDate::parse_from_str(anchor, "%Y-%m-%d").unwrap();
+    let d: jiff::civil::Date = anchor.parse().unwrap();
     let anchor_ms = d
-        .and_hms_opt(12, 0, 0)
+        .to_datetime(jiff::civil::time(12, 0, 0, 0))
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .unwrap()
-        .and_utc()
-        .timestamp_millis()
+        .timestamp()
+        .as_millisecond()
         - CST as i64 * 1000;
     Stamper::new(engine(), Some(anchor_ms), CST)
 }
@@ -27,9 +28,7 @@ fn stamp_of(text: &str, anchor: &str) -> Option<(i64, bool)> {
 }
 
 fn iso_ms(s: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .unwrap()
-        .timestamp_millis()
+    s.parse::<jiff::Timestamp>().unwrap().as_millisecond()
 }
 
 #[test]
@@ -151,8 +150,13 @@ fn fills_date_from_anchor_for_time_only() {
 
 #[test]
 fn rolls_midnight_forward() {
-    let d = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-    let anchor_ms = d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
+    let d = jiff::civil::date(2026, 11, 25);
+    let anchor_ms = d
+        .to_datetime(jiff::civil::time(0, 0, 0, 0))
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+        .as_millisecond();
     let mut st = Stamper::new(engine(), Some(anchor_ms), 0);
     let (a, _) = st.stamp("23:59:59 last").unwrap();
     let (b, _) = st.stamp("00:00:01 first").unwrap();

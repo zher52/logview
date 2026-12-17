@@ -4,13 +4,217 @@
 //! 逐行时间戳推导:原文优先、继承同源上一条、锚点兜底
 
 use super::*;
+use jiff::civil::{Date, Time};
+use jiff::tz::TimeZone;
+
+/// 按格式串解析出的字段(对应 chrono `Parsed` 的子集;槽位见 [`Fields`])
+///
+/// 分词由 [`tokenize`] 完成,这里按同一序列消费匹配文本:数值项取指定位数、
+/// 固定项查表/读时区。校验范围与 chrono 一致(月 1..=12、秒 0..=60 等)。
+#[derive(Default)]
+struct Fields {
+    year: Option<i64>,
+    century: Option<i64>,
+    year2: Option<i64>,
+    month: Option<i64>,
+    day: Option<i64>,
+    /// chrono `Parsed` 的 hour 分解:div(AM=0/PM=1)+mod(0..=11)
+    hour_div_12: Option<i64>,
+    hour_mod_12: Option<i64>,
+    minute: Option<i64>,
+    second: Option<i64>,
+    nanos: Option<i64>,
+    /// 时区偏移(秒)
+    offset: Option<i64>,
+}
+
+impl Fields {
+    fn set_num(&mut self, kind: Num, digits: &str) -> Option<()> {
+        let v: i64 = digits.parse().ok()?;
+        match kind {
+            Num::Year => self.year = Some(v),
+            Num::IsoYear | Num::Timestamp | Num::Ignore => {}
+            Num::Century => self.century = Some(v),
+            Num::Year2 => self.year2 = Some(v),
+            Num::Month => self.month = (1..=12).contains(&v).then_some(v),
+            Num::Day => self.day = (1..=31).contains(&v).then_some(v),
+            Num::Ordinal => {}
+            Num::Hour => {
+                if !(0..=23).contains(&v) {
+                    return None;
+                }
+                // chrono set_hour:分解为 div/mod,后者会被 %p 覆盖
+                self.hour_div_12 = Some(v / 12);
+                self.hour_mod_12 = Some(v % 12);
+            }
+            Num::Hour12 => {
+                if !(1..=12).contains(&v) {
+                    return None;
+                }
+                self.hour_mod_12 = Some(v % 12);
+            }
+            Num::Minute => self.minute = (0..=59).contains(&v).then_some(v),
+            Num::Second => self.second = (0..=60).contains(&v).then_some(v),
+            Num::Nanos => self.nanos = Some(scale_fraction(v, digits.len())),
+        }
+        Some(())
+    }
+    /// 固定项解析;返回消费后的剩余文本
+    fn set_fix<'a>(&mut self, kind: Fix, rest: &'a str) -> Option<&'a str> {
+        match kind {
+            Fix::MonthShort | Fix::MonthLong => {
+                let (name, r) = take_alpha(rest, if kind == Fix::MonthShort { 3 } else { 9 })?;
+                self.month = Some(month_from_name(name, kind == Fix::MonthShort)?);
+                Some(r)
+            }
+            Fix::WeekdayShort | Fix::WeekdayLong => {
+                let (_, r) = take_alpha(rest, if kind == Fix::WeekdayShort { 3 } else { 9 })?;
+                Some(r)
+            }
+            Fix::AmPmLower | Fix::AmPmUpper => {
+                // 正则已保证 `[AaPp][Mm]`
+                self.hour_div_12 = Some(if rest.starts_with('p') || rest.starts_with('P') {
+                    1
+                } else {
+                    0
+                });
+                rest.get(2..)
+            }
+            Fix::FracAuto | Fix::Frac3 | Fix::Frac6 | Fix::Frac9 => {
+                // 分隔符可有点/逗号(chrono 只认点号,这里原生兼容逗号毫秒)
+                let rest = rest
+                    .strip_prefix(['.', ','])
+                    .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+                    .unwrap_or(rest);
+                let n = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                let (digits, r) = rest.split_at(n);
+                if digits.is_empty() {
+                    return None;
+                }
+                let v: i64 = digits.parse().ok()?;
+                self.nanos = Some(scale_fraction(v, digits.len()));
+                Some(r)
+            }
+            Fix::Tz | Fix::TzColon => {
+                let b = rest.as_bytes();
+                let sign = match b.first()? {
+                    b'+' => 1,
+                    b'-' => -1,
+                    _ => return None,
+                };
+                let hh: i64 = rest.get(1..3)?.parse().ok()?;
+                let mut i = 3;
+                if kind == Fix::TzColon {
+                    if b.get(3) != Some(&b':') {
+                        return None;
+                    }
+                    i = 4;
+                } else if b.get(3) == Some(&b':') {
+                    i = 4;
+                }
+                let mm: i64 = rest.get(i..i + 2)?.parse().ok()?;
+                self.offset = Some(sign * (hh * 3600 + mm * 60));
+                Some(&rest[i + 2..])
+            }
+        }
+    }
+}
+
+/// 小数秒补齐到纳秒:`123`(3 位)→ 123_000_000
+fn scale_fraction(v: i64, digits: usize) -> i64 {
+    v * 10i64.pow((9 - digits.min(9)) as u32)
+}
+
+/// 取一段 ASCII 字母(上限 max;不足即失败)
+fn take_alpha(rest: &str, max: usize) -> Option<(&str, &str)> {
+    let n = rest.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    if n < 3 {
+        return None;
+    }
+    let n = n.min(max);
+    Some((&rest[..n], &rest[n..]))
+}
+
+/// 月份名 → 1..=12(chrono 无 locale 即英文,大小写不敏感;`%B` 也可读 3 位缩写)
+fn month_from_name(name: &str, short_only: bool) -> Option<i64> {
+    const SHORT: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    const LONG: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if let Some(i) = SHORT.iter().position(|m| *m == lower) {
+        return Some(i as i64 + 1);
+    }
+    if !short_only {
+        if let Some(i) = LONG.iter().position(|m| *m == lower) {
+            return Some(i as i64 + 1);
+        }
+    }
+    None
+}
+
+/// 按分词序列消费文本,提取字段。字面量精确匹配、空白跳过、数值按指定位数
+fn parse_fields(text: &str, items: &[Item]) -> Option<Fields> {
+    let mut f = Fields::default();
+    let mut rest = text;
+    for item in items {
+        match item {
+            Item::Literal(lit) => rest = rest.strip_prefix(lit.as_str())?,
+            Item::Space => rest = rest.trim_start(),
+            Item::Num(kind, space) => {
+                if *space {
+                    rest = rest.trim_start();
+                }
+                let signed = matches!(kind, Num::IsoYear | Num::Timestamp);
+                let max = match kind {
+                    Num::Year => 4,
+                    Num::Ordinal => 3,
+                    Num::Nanos => 9,
+                    Num::Timestamp => 19,
+                    Num::IsoYear => rest.len(),
+                    _ => 2,
+                };
+                let b = rest.as_bytes();
+                let mut i = 0;
+                if signed && matches!(b.first(), Some(b'+') | Some(b'-')) {
+                    i = 1;
+                }
+                let start = i;
+                while i < b.len() && i - start < max && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                let (digits, r) = rest.split_at(i);
+                f.set_num(*kind, digits)?;
+                rest = r;
+            }
+            Item::Fix(kind) => rest = f.set_fix(*kind, rest)?,
+        }
+    }
+    Some(f)
+}
 
 /// 时间戳推导状态(每个日志源一份)
 #[derive(Clone)]
 pub struct Stamper {
     engine: Arc<Engine>,
     /// 缺日期时用的基准日期(本地文件取 mtime,实时源取打开时刻)
-    anchor: NaiveDate,
+    anchor: Date,
     /// 缺时区时假定的本地偏移(秒)
     offset: i32,
     /// 同源上一条已知时间戳
@@ -138,13 +342,7 @@ impl Stamper {
         if !rest_ok(&sub[m.end()..]) {
             return None;
         }
-        let mut c = ChronoParsed::new();
-        if chrono_parse(&mut c, m.as_str(), StrftimeItems::new(&f.fmt)).is_err() {
-            // 日志里毫秒分隔符有时是逗号(`09:30:01,500`),chrono 只认点号
-            let fixed = comma_to_dot(m.as_str())?;
-            c = ChronoParsed::new();
-            chrono_parse(&mut c, &fixed, StrftimeItems::new(&f.fmt)).ok()?;
-        }
+        let mut c = parse_fields(m.as_str(), &f.items)?;
         // syslog 这类没有年份:用锚点年份补齐(之后按「不晚于锚点太多」回退一年)
         // 缺年份(syslog 类):按锚点补当年。关闭日期推算时视为解析失败
         // (无从得知年份,编造会让人误信时间)
@@ -153,7 +351,7 @@ impl Stamper {
             if !self.infer_dates {
                 return None;
             }
-            c.year = Some(self.anchor.year());
+            c.year = Some(self.anchor.year() as i64);
         }
         let has_date = c.year.is_some() && c.month.is_some() && c.day.is_some();
         // 精度按「匹配到的原文」判定,而不是格式串:同一条格式(如 `%H:%M:%S%.f`)
@@ -178,36 +376,57 @@ impl Stamper {
             }
             f
         };
-        let time = c.to_naive_time().ok()?;
+        // 时刻合成(对齐 chrono `to_naive_time`):时两分量与分钟必须齐,秒/纳秒缺省 0
+        let div = c.hour_div_12?;
+        let md = c.hour_mod_12?;
+        let minute = c.minute?;
+        let hour = (div * 12 + md) as i8;
+        let second = c.second.unwrap_or(0);
+        // 闰秒 `23:59:60`:按下一秒计(chrono 以纳秒 1e9 表示,效果相同)
+        let leap_ms = if second == 60 { 1000i64 } else { 0 };
+        let time = Time::new(
+            hour,
+            minute as i8,
+            second.min(59) as i8,
+            c.nanos.unwrap_or(0) as i32,
+        )
+        .ok()?;
         // 无日期(只有时刻):按锚点补当天。关闭推算时视为解析失败
         let date = if has_date {
-            c.to_naive_date().ok()?
+            Date::new(
+                c.year? as i16,
+                c.month.unwrap_or(1) as i8,
+                c.day.unwrap_or(1) as i8,
+            )
+            .ok()?
         } else {
             if !self.infer_dates {
                 return None;
             }
             self.anchor
         };
-        // 格式串以字面 `Z` 结尾(如 `%Y-%m-%dT%H:%M:%SZ`):chrono 不把它当时区,这里按 UTC 处理
+        // 格式串以字面 `Z` 结尾(如 `%Y-%m-%dT%H:%M:%SZ`):不当时区,这里按 UTC 处理
         let utc_z = f.fmt.ends_with('Z') && !f.fmt.ends_with("%Z");
         let has_tz = c.offset.is_some() || utc_z;
-        // chrono::format::Parsed 的 offset 已经是「秒」
+        // offset 已是「秒」
         let off = if utc_z {
             0
         } else {
-            c.offset.unwrap_or(self.offset)
+            c.offset.unwrap_or(self.offset as i64) as i32
         };
-        let mut ms = date.and_time(time).and_utc().timestamp_millis() - off as i64 * 1000;
+        let mut ms = to_unix_ms(date, time)? + leap_ms - off as i64 * 1000;
         if year_from_anchor {
-            let anchor_start = self
-                .anchor
-                .and_hms_opt(0, 0, 0)?
-                .and_utc()
-                .timestamp_millis()
-                - self.offset as i64 * 1000;
+            let Some(anchor_date) = to_unix_ms(self.anchor, MIDNIGHT) else {
+                return None;
+            };
+            let anchor_start = anchor_date - self.offset as i64 * 1000;
             if ms > anchor_start + DAY_MS {
-                if let Some(d) = date.with_year(self.anchor.year() - 1) {
-                    ms = d.and_time(time).and_utc().timestamp_millis() - off as i64 * 1000;
+                if let (Some(mo), Some(d)) = (c.month, c.day) {
+                    if let Ok(nd) = Date::new(self.anchor.year() - 1, mo as i8, d as i8) {
+                        if let Some(v) = to_unix_ms(nd, time) {
+                            ms = v + leap_ms - off as i64 * 1000;
+                        }
+                    }
                 }
             }
         }
@@ -235,3 +454,15 @@ impl Stamper {
         ms
     }
 }
+/// civil 时刻 → Unix 毫秒(按 UTC 折算,偏移由调用方处理)
+fn to_unix_ms(date: Date, time: Time) -> Option<i64> {
+    Some(
+        date.to_datetime(time)
+            .to_zoned_datetime(TimeZone::UTC)
+            .ok()?
+            .timestamp()
+            .as_millisecond(),
+    )
+}
+/// 当天零点(复用的便捷值)
+const MIDNIGHT: Time = jiff::civil::time(0, 0, 0, 0);

@@ -122,7 +122,7 @@ impl AppView {
             ("ropey", "MIT OR Apache-2.0"),
             ("regex", "MIT OR Apache-2.0"),
             ("serde / serde_json", "MIT OR Apache-2.0"),
-            ("chrono", "MIT OR Apache-2.0"),
+            ("jiff", "MIT OR Apache-2.0"),
             ("sha2 / base64", "MIT OR Apache-2.0"),
             ("crossbeam-channel", "MIT OR Apache-2.0"),
             ("dirs / open / anyhow", "MIT OR Apache-2.0 · MIT"),

@@ -166,13 +166,19 @@ pub(super) fn fmt_mtime(secs: i64) -> String {
     if secs <= 0 {
         return String::new();
     }
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%m-%d %H:%M")
-                .to_string()
-        })
-        .unwrap_or_default()
+    let Ok(ts) = jiff::Timestamp::from_second(secs) else {
+        return String::new();
+    };
+    let dt = ts
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .datetime();
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    )
 }
 /// 字节数转人类可读文本(日志加载 banner 用)
 pub(super) fn fmt_mb(b: u64) -> String {

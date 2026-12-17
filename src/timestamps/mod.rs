@@ -10,10 +10,6 @@
 //! - 没有日期的时间(`%H:%M:%S` / syslog)按锚点日期补齐,跨午夜向前滚动一天
 //! - 识别不到则继承同源上一条时间(再不行用锚点),并用 `est` 标记为推算值
 
-use chrono::format::{
-    parse as chrono_parse, Fixed, Item, Numeric, Pad, Parsed as ChronoParsed, StrftimeItems,
-};
-use chrono::{Datelike, NaiveDate};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -161,6 +157,8 @@ pub enum Precision {
 }
 struct CompiledFormat {
     fmt: String,
+    /// 分词缓存(解析时与正则共用同一序列,避免重复分词)
+    items: Vec<Item>,
     /// 按格式串生成的锚定正则:提供精确的「消费到哪里」,便于判断后面是否紧跟正文
     re: Regex,
 }
@@ -177,14 +175,19 @@ impl Engine {
                 if fmt.is_empty() {
                     continue;
                 }
-                let Ok(body) = fmt_to_regex(fmt) else {
+                let Ok(items) = tokenize(fmt) else {
                     continue;
                 };
+                let body = fmt_to_regex_items(&items);
+                if body.is_empty() {
+                    continue;
+                }
                 let Ok(re) = Regex::new(&format!("\\A{body}")) else {
                     continue;
                 };
                 formats.push(CompiledFormat {
                     fmt: fmt.to_string(),
+                    items,
                     re,
                 });
             }
@@ -200,68 +203,311 @@ impl Engine {
 pub fn validate_format(fmt: &str) -> Result<(), String> {
     fmt_to_regex(fmt).map(|_| ())
 }
+/// 格式串分词结果。语义与 chrono 0.4.45 的 `StrftimeItems` 对齐(方言保持不变),
+/// 分词与解析自研(RUSTSEC-2026-0543 后弃用 chrono;jiff 不暴露字段级解析,
+/// 而 FactParts 逐段溯源需要知道原文里出现了哪些段)。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Item {
+    Literal(String),
+    Space,
+    /// 布尔 = 允许前置空白(chrono 的 pad `_`,正则 `\s*\d{1,2}`)
+    Num(Num, bool),
+    Fix(Fix),
+}
+/// 数值指令。语义决定解析槽位;正则宽度与 chrono 的映射逐条对应
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Num {
+    /// `%Y`:4 位
+    Year,
+    /// `%G`:`[+-]?\d{4,}`(仅消费,不参与日期合成——chrono 里需配合 ISO 周)
+    IsoYear,
+    /// `%C`:与 `%y` 合成年
+    Century,
+    /// `%y`:1..=2 位,与 `%C` 合成年
+    Year2,
+    Month,
+    Day,
+    /// `%j`:1..=3 位(仅消费)
+    Ordinal,
+    Hour,
+    /// `%I`:1..=12,需配 AM/PM(chrono:缺 ampm 时 to_naive_time 失败)
+    Hour12,
+    Minute,
+    Second,
+    /// `%f`:1..=9 位小数秒(无分隔符)
+    Nanos,
+    /// `%s`:仅消费(to_naive_* 不用它,纯 `%s` 格式解析失败走继承链)
+    Timestamp,
+    /// `%U %W %V %q %w %u`:仅消费
+    Ignore,
+}
+/// 固定格式指令
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Fix {
+    /// `%.f`:`[.,]\d{1,9}`
+    FracAuto,
+    Frac3,
+    Frac6,
+    Frac9,
+    MonthShort,
+    MonthLong,
+    /// 仅消费(星期名不影响日期合成)
+    WeekdayShort,
+    WeekdayLong,
+    AmPmLower,
+    AmPmUpper,
+    /// `%z`:`[+-]\d{2}:?\d{2}`
+    Tz,
+    /// `%:z`:`[+-]\d{2}:\d{2}`
+    TzColon,
+}
+/// 格式串 → 分词序列(不支持的指令返回 Err,与 chrono 的 `Item::Error` 一致)
+pub(super) fn tokenize(fmt: &str) -> Result<Vec<Item>, ()> {
+    use std::iter::Peekable;
+    use std::str::Chars;
+    fn next_spec(chars: &mut Peekable<Chars>) -> Result<char, ()> {
+        chars.next().ok_or(())
+    }
+    let mut out = Vec::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c == '%' {
+            chars.next();
+            let spec = next_spec(&mut chars)?;
+            // pad 修饰符(chrono:仅作用于单个数值项;展开型/固定型遇 pad 即非法)
+            let mut space_pad = false;
+            let spec = if matches!(spec, '-' | '0' | '_') {
+                space_pad = spec == '_';
+                next_spec(&mut chars)?
+            } else {
+                spec
+            };
+            if spec == '#' || spec == '+' {
+                // %#* 在 chrono 里展开为不支持的内部固定项,%+ 是 RFC3339 固定项;
+                // 两者经 fmt_to_regex 均判非法,此处直接保持一致
+                return Err(());
+            }
+            macro_rules! lit {
+                ($s:expr) => {
+                    out.push(Item::Literal($s.into()))
+                };
+            }
+            macro_rules! n {
+                ($k:expr) => {
+                    out.push(Item::Num($k, space_pad))
+                };
+            }
+            match spec {
+                'Y' => n!(Num::Year),
+                'G' => n!(Num::IsoYear),
+                'C' => n!(Num::Century),
+                'y' | 'g' => n!(Num::Year2),
+                'm' => n!(Num::Month),
+                'd' => n!(Num::Day),
+                'j' => n!(Num::Ordinal),
+                'H' => n!(Num::Hour),
+                'I' => n!(Num::Hour12),
+                'M' => n!(Num::Minute),
+                'S' => n!(Num::Second),
+                'f' => n!(Num::Nanos),
+                's' => n!(Num::Timestamp),
+                'U' | 'W' | 'V' | 'q' | 'w' | 'u' => n!(Num::Ignore),
+                // 空格 pad 只对数值生效(%e %k %l 本身就是 chrono 的 nums 空格 pad,
+                // 这里叠加 '_' 与 chrono 行为一致)
+                'e' => out.push(Item::Num(Num::Day, true)),
+                'k' => out.push(Item::Num(Num::Hour, true)),
+                'l' => out.push(Item::Num(Num::Hour12, true)),
+                'A' => out.push(Item::Fix(Fix::WeekdayLong)),
+                'a' => out.push(Item::Fix(Fix::WeekdayShort)),
+                'B' => out.push(Item::Fix(Fix::MonthLong)),
+                'b' | 'h' => out.push(Item::Fix(Fix::MonthShort)),
+                'P' => out.push(Item::Fix(Fix::AmPmLower)),
+                'p' => out.push(Item::Fix(Fix::AmPmUpper)),
+                'z' => out.push(Item::Fix(Fix::Tz)),
+                ':' => match chars.next() {
+                    // %::z / %:::z 现状即非法
+                    Some('z') => out.push(Item::Fix(Fix::TzColon)),
+                    _ => return Err(()),
+                },
+                '.' => {
+                    let sub = next_spec(&mut chars)?;
+                    let fix = match sub {
+                        'f' => Fix::FracAuto,
+                        '3' => match next_spec(&mut chars)? {
+                            'f' => Fix::Frac3,
+                            _ => return Err(()),
+                        },
+                        '6' => match next_spec(&mut chars)? {
+                            'f' => Fix::Frac6,
+                            _ => return Err(()),
+                        },
+                        '9' => match next_spec(&mut chars)? {
+                            'f' => Fix::Frac9,
+                            _ => return Err(()),
+                        },
+                        _ => return Err(()),
+                    };
+                    if space_pad {
+                        return Err(());
+                    }
+                    out.push(Item::Fix(fix));
+                }
+                // 展开型指令(pad 修饰符遇展开即非法,与 chrono 的 queue 非空分支一致)
+                'D' => {
+                    if space_pad {
+                        return Err(());
+                    }
+                    n!(Num::Month);
+                    lit!("/");
+                    n!(Num::Day);
+                    lit!("/");
+                    n!(Num::Year2);
+                }
+                'F' => {
+                    if space_pad {
+                        return Err(());
+                    }
+                    n!(Num::Year);
+                    lit!("-");
+                    n!(Num::Month);
+                    lit!("-");
+                    n!(Num::Day);
+                }
+                'R' => {
+                    if space_pad {
+                        return Err(());
+                    }
+                    n!(Num::Hour);
+                    lit!(":");
+                    n!(Num::Minute);
+                }
+                'T' | 'X' => {
+                    if space_pad {
+                        return Err(());
+                    }
+                    n!(Num::Hour);
+                    lit!(":");
+                    n!(Num::Minute);
+                    lit!(":");
+                    n!(Num::Second);
+                }
+                'r' => {
+                    if space_pad {
+                        return Err(());
+                    }
+                    n!(Num::Hour12);
+                    lit!(":");
+                    n!(Num::Minute);
+                    lit!(":");
+                    n!(Num::Second);
+                    out.push(Item::Space);
+                    out.push(Item::Fix(Fix::AmPmUpper));
+                }
+                'c' => {
+                    if space_pad {
+                        return Err(());
+                    }
+                    out.push(Item::Fix(Fix::WeekdayShort));
+                    out.push(Item::Space);
+                    out.push(Item::Fix(Fix::MonthShort));
+                    out.push(Item::Space);
+                    out.push(Item::Num(Num::Day, true));
+                    out.push(Item::Space);
+                    n!(Num::Hour);
+                    lit!(":");
+                    n!(Num::Minute);
+                    lit!(":");
+                    n!(Num::Second);
+                    out.push(Item::Space);
+                    n!(Num::Year);
+                }
+                'v' => {
+                    if space_pad {
+                        return Err(());
+                    }
+                    out.push(Item::Num(Num::Day, true));
+                    lit!("-");
+                    out.push(Item::Fix(Fix::MonthShort));
+                    lit!("-");
+                    n!(Num::Year);
+                }
+                'n' | 't' => out.push(Item::Space),
+                '%' => lit!("%"),
+                _ => return Err(()),
+            }
+        } else if c.is_whitespace() {
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            out.push(Item::Space);
+        } else {
+            let mut lit = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == '%' || c.is_whitespace() {
+                    break;
+                }
+                lit.push(c);
+                chars.next();
+            }
+            out.push(Item::Literal(lit));
+        }
+    }
+    Ok(out)
+}
+/// 分词序列 → 锚定正则(只覆盖时间戳常用指令;宽度与 chrono 映射一致)
+fn fmt_to_regex_items(items: &[Item]) -> String {
+    let mut out = String::new();
+    for item in items {
+        let pat: String = match item {
+            Item::Literal(s) => regex::escape(s),
+            Item::Space => r"\s+".to_string(),
+            Item::Num(kind, space) => {
+                let p = match kind {
+                    Num::Year => r"\d{4}",
+                    Num::IsoYear => r"[+-]?\d{4,}",
+                    Num::Century | Num::Year2 => r"\d{2}",
+                    Num::Ordinal => r"\d{1,3}",
+                    Num::Nanos => r"\d{1,9}",
+                    Num::Timestamp => r"[+-]?\d{1,19}",
+                    _ => {
+                        if *space {
+                            r"\s*\d{1,2}"
+                        } else {
+                            r"\d{1,2}"
+                        }
+                    }
+                };
+                p.to_string()
+            }
+            Item::Fix(kind) => match kind {
+                Fix::FracAuto => r"[.,]\d{1,9}",
+                Fix::Frac3 => r"[.,]\d{3}",
+                Fix::Frac6 => r"[.,]\d{6}",
+                Fix::Frac9 => r"[.,]\d{9}",
+                Fix::MonthShort | Fix::WeekdayShort => r"[A-Za-z]{3}",
+                Fix::MonthLong | Fix::WeekdayLong => r"[A-Za-z]{3,9}",
+                Fix::AmPmLower | Fix::AmPmUpper => r"(?:[AaPp][Mm])",
+                Fix::Tz => r"[+-]\d{2}:?\d{2}",
+                Fix::TzColon => r"[+-]\d{2}:\d{2}",
+            }
+            .to_string(),
+        };
+        out.push_str(&pat);
+    }
+    out
+}
 /// chrono 格式串 → 锚定正则(只覆盖时间戳常用指令;其余判为非法格式)
 fn fmt_to_regex(fmt: &str) -> Result<String, String> {
     let fmt = fmt.trim();
     if fmt.is_empty() {
         return Err("empty".into());
     }
-    let mut out = String::new();
-    for item in StrftimeItems::new(fmt) {
-        let pat: String = match item {
-            Item::Literal(s) => regex::escape(s),
-            Item::OwnedLiteral(s) => regex::escape(&s),
-            Item::Space(_) | Item::OwnedSpace(_) => r"\s+".to_string(),
-            Item::Numeric(kind, pad) => numeric_pat(kind, pad).ok_or_else(|| fmt.to_string())?,
-            Item::Fixed(f) => fixed_pat(f).ok_or_else(|| fmt.to_string())?,
-            Item::Error => return Err(fmt.to_string()),
-        };
-        out.push_str(&pat);
-    }
+    let items = tokenize(fmt).map_err(|_| fmt.to_string())?;
+    let out = fmt_to_regex_items(&items);
     if out.is_empty() {
         return Err(fmt.to_string());
     }
     Ok(out)
-}
-fn numeric_pat(kind: Numeric, pad: Pad) -> Option<String> {
-    let p = match kind {
-        Numeric::Year => r"\d{4}",
-        Numeric::IsoYear => r"[+-]?\d{4,}",
-        Numeric::YearDiv100 | Numeric::YearMod100 => r"\d{2}",
-        Numeric::Ordinal => r"\d{1,3}",
-        Numeric::WeekFromSun
-        | Numeric::WeekFromMon
-        | Numeric::IsoWeek
-        | Numeric::WeekdayFromMon
-        | Numeric::NumDaysFromSun => r"\d{1,2}",
-        Numeric::Nanosecond => r"\d{1,9}",
-        Numeric::Timestamp => r"[+-]?\d{1,19}",
-        _ => {
-            if pad == Pad::Space {
-                r"\s*\d{1,2}"
-            } else {
-                r"\d{1,2}"
-            }
-        }
-    };
-    Some(p.to_string())
-}
-fn fixed_pat(f: Fixed) -> Option<String> {
-    let p = match f {
-        Fixed::Nanosecond => r"[.,]\d{1,9}",
-        Fixed::Nanosecond3 => r"[.,]\d{3}",
-        Fixed::Nanosecond6 => r"[.,]\d{6}",
-        Fixed::Nanosecond9 => r"[.,]\d{9}",
-        Fixed::ShortMonthName | Fixed::ShortWeekdayName => r"[A-Za-z]{3}",
-        Fixed::LongMonthName | Fixed::LongWeekdayName => r"[A-Za-z]{3,9}",
-        Fixed::LowerAmPm | Fixed::UpperAmPm => r"(?:[AaPp][Mm])",
-        Fixed::TimezoneOffsetColon => r"[+-]\d{2}:\d{2}",
-        Fixed::TimezoneOffset => r"[+-]\d{2}:?\d{2}",
-        Fixed::TimezoneOffsetColonZ => r"(?:Z|[+-]\d{2}:\d{2})",
-        Fixed::TimezoneOffsetZ => r"(?:Z|[+-]\d{2}:?\d{2})",
-        _ => return None,
-    };
-    Some(p.to_string())
 }
 
 mod stamper;

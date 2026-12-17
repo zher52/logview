@@ -3,14 +3,25 @@
 
 //! 本地时间格式化与推断段区间
 
+/// Unix 毫秒 → 指定偏移下的 civil 时刻
+fn civil_at(ms: i64, offset_secs: i32) -> Option<jiff::civil::DateTime> {
+    let ts = jiff::Timestamp::from_millisecond(ms + offset_secs as i64 * 1000).ok()?;
+    Some(ts.to_zoned_datetime(jiff::tz::TimeZone::UTC).datetime())
+}
 /// 本地时区偏移(秒)。每帧取一次即可,避免逐行查询时区(DST 切换也能跟上)
 pub fn local_offset_secs() -> i32 {
     crate::timestamps::local_offset_secs()
 }
 /// 把时间格式化为本地 `HH:MM:SS.mmm`;offset_secs 为 `local_offset_secs()` 的结果
 pub fn fmt_local_time(ms: i64, offset_secs: i32) -> String {
-    match chrono::DateTime::from_timestamp_millis(ms + offset_secs as i64 * 1000) {
-        Some(dt) => dt.format("%H:%M:%S%.3f").to_string(),
+    match civil_at(ms, offset_secs) {
+        Some(dt) => format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            dt.millisecond()
+        ),
         None => String::new(),
     }
 }
@@ -96,15 +107,27 @@ pub fn fmt_local_time_by_precision(
     prec: crate::timestamps::Precision,
 ) -> String {
     use crate::timestamps::Precision;
-    let Some(dt) = chrono::DateTime::from_timestamp_millis(ms + offset_secs as i64 * 1000) else {
+    let Some(dt) = civil_at(ms, offset_secs) else {
         return String::new();
     };
+    let date = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day());
     match prec {
         // 只有日期:原文没有时刻,补 `00:00:00` 会编造精度,只给日期
-        Precision::Date => dt.format("%Y-%m-%d").to_string(),
-        Precision::Minute => dt.format("%Y-%m-%d %H:%M").to_string(),
-        Precision::Second => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-        Precision::Fraction => dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        Precision::Date => date,
+        Precision::Minute => format!("{date} {:02}:{:02}", dt.hour(), dt.minute()),
+        Precision::Second => format!(
+            "{date} {:02}:{:02}:{:02}",
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        ),
+        Precision::Fraction => format!(
+            "{date} {:02}:{:02}:{:02}.{:03}",
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            dt.millisecond()
+        ),
     }
 }
 #[cfg(test)]
