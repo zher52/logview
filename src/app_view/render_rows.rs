@@ -182,6 +182,24 @@ impl AppView {
                     v.select_row_for_context(li as usize, w, cx);
                 }),
             );
+            // 松开时记录拖选覆盖的行范围:跨多行的拖选在复制时映射为完整原始行
+            // (⌘C 与右键菜单同路由),行内拖选仍复制片段。普通单击按下行时已把
+            // 锚点设为本行,anchor==li 不动焦点;选区层在 capture 阶段收尾,不阻断冒泡
+            row = row.on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |v, _e, _w, cx| {
+                    let Some(t) = v.active_tab_mut() else {
+                        return;
+                    };
+                    let anchor = t.sel_anchor.unwrap_or(li as usize);
+                    t.drag_rows = Some((anchor, li as usize));
+                    if anchor != li as usize {
+                        // 拖选跨行:行选区跟随拖选范围,整行高亮与复制内容一致
+                        t.sel_focus = Some(li as usize);
+                    }
+                    cx.notify();
+                }),
+            );
             // 来源色标(仅时间线):同一来源的行用同一颜色,配合来源条辨认
             if show_src && line.level != SEP {
                 let idx = line.src as usize;
@@ -257,6 +275,8 @@ impl AppView {
                             SharedString::from(format!("rowts-{}-{}", tab_id, pos)),
                             SharedString::from(text),
                         )
+                        // 排在本行消息列之前(document_order=0 会排到整个复制文本最前)
+                        .document_order(pos as u64 * 2)
                         .highlights(hl),
                     );
                 }
@@ -438,7 +458,8 @@ impl AppView {
             let text_id = SharedString::from(format!("rowtext-{}-{}", tab_id, pos));
             let text_cell = div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                 SelectableText::new(text_id, text)
-                    .document_order(pos as u64)
+                    // 奇数位排在本行时间列(偶数位)之后,跨行仍按行序
+                    .document_order(pos as u64 * 2 + 1)
                     .highlights(highlights),
             );
             {
@@ -535,12 +556,12 @@ impl AppView {
                         // 外层菜单 builder 是 Fn,实体句柄要按次克隆后再 move 进点击回调
                         let this_copy = this_copy.clone();
                         move |_, _, cx| {
-                            // 优先复制右键时已经拖选的文本;没有拖选时复制行选区
-                            let text = if dragged.is_empty() {
-                                this_copy.read(cx).selected_text().unwrap_or_default()
-                            } else {
-                                dragged.clone()
-                            };
+                            // 与 ⌘C 同路由:多行拖选给完整原始行(一行一条),
+                            // 行内拖选给片段(dragged 为开菜单时冻结的拖选文本),
+                            // 其余给行选区
+                            let rows = this_copy.read(cx).active_tab().and_then(|t| t.drag_rows);
+                            let sel = this_copy.read(cx).selected_text();
+                            let text = log_copy_text(&dragged, rows, sel).unwrap_or_default();
                             if !text.is_empty() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }

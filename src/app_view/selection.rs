@@ -85,6 +85,29 @@ impl AppView {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
+    /// Copy action 拦截(注册在根节点,先于 gpui-kit 基础根的原生选区复制)。
+    ///
+    /// 基础根按参与者(每行消息列一段、推断时间列碎片)排序拼接拖选文本,
+    /// 多行拖选会得到「时间在前、一行散成多行」的碎片;这里按日志语义重排:
+    /// 多行拖选给完整原始行,行内拖选仍给片段,其余传播(代码 / CSV 视图
+    /// 与无选区时维持原行为)。
+    pub(super) fn handle_copy_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ti = self.active.min(self.tabs.len().saturating_sub(1));
+        let Some(t) = self.tabs.get(ti) else {
+            cx.propagate();
+            return;
+        };
+        if !t.is_log() {
+            cx.propagate();
+            return;
+        }
+        let dragged = gpui_kit::base::TextSelection::selected_text(window, cx);
+        let text = log_copy_text(&dragged, t.drag_rows, t.selected_text());
+        match text {
+            Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            None => cx.propagate(),
+        }
+    }
     /// 开始录制某动作的新快捷键(焦点交还根节点,否则收不到按键)
     pub(super) fn begin_shortcut_capture(
         &mut self,

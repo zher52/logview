@@ -383,3 +383,38 @@ fn retry_minutes_rounds_up_and_floors_at_one() {
     assert_eq!(retry_minutes(None, Some(600), 0), Some(10));
     assert_eq!(retry_minutes(None, None, 1_000), None);
 }
+
+#[test]
+fn log_copy_routes_multi_row_drag_to_full_lines() {
+    let dragged = "ts碎片\n消息A\n消息B";
+    let sel = || Some("完整行A\n完整行B".to_string());
+    // 跨多行拖选:复制完整原始行(行选区),拖选的碎片拼接文本不参与
+    assert_eq!(
+        log_copy_text(dragged, Some((5, 9)), sel()),
+        Some("完整行A\n完整行B".to_string())
+    );
+    // 倒着拖(松开行 < 按下行)同样算跨行
+    assert_eq!(
+        log_copy_text(dragged, Some((9, 5)), sel()),
+        Some("完整行A\n完整行B".to_string())
+    );
+    // 行内拖选:仍复制选中的片段
+    assert_eq!(
+        log_copy_text(dragged, Some((5, 5)), sel()),
+        Some(dragged.to_string())
+    );
+    // 没有拖选:给行选区(点击 / Shift 扩选路径)
+    assert_eq!(
+        log_copy_text("", None, sel()),
+        Some("完整行A\n完整行B".to_string())
+    );
+    // 拖选只有空白:视同没有拖选
+    assert_eq!(
+        log_copy_text("  \n", Some((5, 5)), sel()),
+        Some("完整行A\n完整行B".to_string())
+    );
+    // 跨行拖选但行文本为空(全空行):交回默认处理
+    assert_eq!(log_copy_text(dragged, Some((5, 9)), None), None);
+    // 无拖选无选区:交回默认处理(向上传播)
+    assert_eq!(log_copy_text("", None, None), None);
+}

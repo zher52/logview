@@ -194,6 +194,7 @@ impl AppView {
                 tab.match_cursor = 0;
                 tab.sel_anchor = None;
                 tab.sel_focus = None;
+                tab.drag_rows = None;
                 tab.rebuild_matched();
                 tab.rebuild_view();
                 if ti == self.active {

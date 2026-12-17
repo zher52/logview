@@ -154,6 +154,7 @@ impl AppView {
         t.pending_new = 0;
         t.sel_anchor = None;
         t.sel_focus = None;
+        t.drag_rows = None;
         t.tail_banner = None;
         t.pending_tail_banner = false;
         t.pending_scroll_top = false;
