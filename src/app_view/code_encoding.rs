@@ -134,6 +134,7 @@ impl AppView {
         t.match_cursor = 0;
         t.sel_anchor = None;
         t.sel_focus = None;
+        t.drag_rows = None;
         t.rebuild_matched();
         t.rebuild_view();
         self.rows_cache.invalidate();
@@ -193,6 +194,7 @@ impl AppView {
         t.match_cursor = 0;
         t.sel_anchor = None;
         t.sel_focus = None;
+        t.drag_rows = None;
         t.rebuild_matched();
         t.rebuild_view();
         self.rows_cache.invalidate();

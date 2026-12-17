@@ -164,6 +164,9 @@ pub struct Tab {
     /// 行选中:锚点与焦点(真实行号,None = 未选中)
     pub(super) sel_anchor: Option<usize>,
     pub(super) sel_focus: Option<usize>,
+    /// 最近一次文本拖选覆盖的行范围((按下行, 松开行),松开时记录)。
+    /// 跨多行的拖选在复制时映射为完整原始行,行内拖选仍复制片段。
+    pub(super) drag_rows: Option<(usize, usize)>,
     // 分析配置:本标签页启用的配置 id(设置里的 enabled 只是新标签页的默认值)
     pub(super) enabled_ids: Vec<String>,
     /// 已经见过的配置 id(用于设置里新增配置时补默认值)

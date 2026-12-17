@@ -5,6 +5,23 @@
 
 use super::*;
 
+/// 日志视图的复制文本决策(⌘C 与右键「复制选中文本」共用)。
+///
+/// 跨多行的文本拖选给完整原始行(一行一条,含时间/级别,与行选区一致),
+/// 避免按参与者拼接出的「时间碎片在前、一行散成多行」;行内拖选仍复制片段;
+/// 其余(点击 / Shift 扩选)给行选区原文。返回 None = 交回默认处理(向上传播)。
+pub(super) fn log_copy_text(
+    dragged: &str,
+    drag_rows: Option<(usize, usize)>,
+    sel_text: Option<String>,
+) -> Option<String> {
+    let multi_row = drag_rows.is_some_and(|(a, b)| a != b);
+    if !multi_row && !dragged.trim().is_empty() {
+        return Some(dragged.to_string());
+    }
+    sel_text.filter(|s| !s.is_empty())
+}
+
 /// 把按原文计算的高亮区间平移并裁剪进显示坐标系(表格视图剥离时间戳前缀后)
 pub(super) fn project_ranges(
     ranges: Vec<(std::ops::Range<usize>, HighlightStyle)>,

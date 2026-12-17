@@ -292,6 +292,13 @@ impl AppView {
             // 根节点持有焦点:接收 ⌘T/⌘W/⌘K 等快捷键
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| v.handle_key(e, w, cx)))
+            // ⌘C 先于 gpui-kit 基础根处理:日志视图按行语义复制选区,
+            // 避免多行拖选拼出「时间碎片在前、一行散成多行」的文本(见 handle_copy_action)
+            .on_action(
+                cx.listener(|v, _: &gpui_kit::base::input::Copy, w, cx| {
+                    v.handle_copy_action(w, cx)
+                }),
+            )
             // 系统文件拖入:gpui 把外部拖拽包装为 ExternalPaths 的 drop 事件
             .on_drop(
                 cx.listener(|v, paths: &ExternalPaths, _window, _cx| v.handle_file_drop(paths)),
