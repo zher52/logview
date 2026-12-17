@@ -40,7 +40,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 ropey = "=2.0.0-beta.1"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 # 行时间戳按本地时区格式化(仅需要 clock/std,不引入 oldtime)
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 时间处理:RUSTSEC-2026-0543 后自 chrono 迁移;默认 features 含 tz-system(本地时区)
+# 与 tzdb,1.0 已由 gpui 传递引入,共享同一编译产物
+jiff = "1"
 # Linux 窗口图标:把 assets/linux/logview.png 解码成 RgbaImage 交给 GPUI(X11 的 _NET_WM_ICON)。
 # png feature 已由 gpui 依赖开启,这里只显式声明本 crate 直接使用的解码入口。
 image = { version = "0.25", default-features = false, features = ["png"] }

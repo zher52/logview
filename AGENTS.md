@@ -24,7 +24,7 @@
 | 并发 | 每标签一个 worker 线程；`crossbeam-channel` 传递命令与消息 |
 | 网络 | `reqwest` blocking + rustls；`ssh2`（libssh2）blocking |
 | 凭据 | `keyring`（macOS / Windows / Linux 原生后端） |
-| 其他 | `regex`、`ropey`、`serde/serde_json`、`chrono`、`dirs`、`open`、`syntect`+`two-face`(代码着色)、`encoding_rs`+`chardetng`(字符编码) |
+| 其他 | `regex`、`ropey`、`serde/serde_json`、`jiff`(时间处理,1.0 起自 chrono 迁移)、`dirs`、`open`、`syntect`+`two-face`(代码着色)、`encoding_rs`+`chardetng`(字符编码) |
 
 **不要**引入 WebView、tokio 运行时或其他异步栈；保持 blocking + channel 模型。
 
