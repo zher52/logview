@@ -64,6 +64,8 @@ pub(super) struct GotoForm {
     pub(super) tab: u64,
     pub(super) input: Entity<InputState>,
     pub(super) err: Option<String>,
+    /// 正在从文件读取未缓存的目标行
+    pub(super) loading: bool,
 }
 /// 时间过滤弹窗状态
 pub(super) struct TimeForm {

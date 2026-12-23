@@ -704,6 +704,8 @@
 "goto.label" = "行号（从 1 开始）"
 "goto.placeholder" = "输入行号"
 "goto.jump" = "跳转"
+"goto.loading" = "正在从文件定位目标行…"
+"goto.file_out_of_range" = "文件仅 {max} 行，无法跳转到第 {line} 行"
 "goto.range" = "可跳转范围：{min}–{max}"
 "goto.invalid" = "请输入有效的行号"
 "goto.empty" = "当前标签页没有可跳转的内容"

@@ -34,6 +34,7 @@ impl AppView {
             list: VirtualListScrollHandle::new(),
             rows_cache: RowsCache::new(),
             suppress_follow_until: None,
+            pending_goto_jump: None,
             row_flash: None,
             flash_gen: 0,
             off_bottom_frames: 0,

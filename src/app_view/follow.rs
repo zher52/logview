@@ -67,6 +67,9 @@ impl AppView {
             let Some(t) = self.active_tab_mut() else {
                 return;
             };
+            if t.line_window {
+                t.line_window = false;
+            }
             if let Some(members) = t.timeline.as_ref() {
                 // 时间线:每个来源各自跳到末尾;合并视图没有单一 Replace,不挂「已跳至末尾」banner
                 for m in members {
@@ -100,6 +103,7 @@ impl AppView {
             } else {
                 let _ = t.cmd_tx.send(Cmd::SeekStart);
             }
+            t.line_window = false;
             t.follow = false;
             t.pending_new = 0;
             t.tail_banner = None;
@@ -129,6 +133,10 @@ impl AppView {
                 }
             } else {
                 let _ = t.cmd_tx.send(Cmd::Pause(t.paused));
+            }
+            if t.line_window && t.follow {
+                let _ = t.cmd_tx.send(Cmd::SeekEnd);
+                t.line_window = false;
             }
             t.follow
         };

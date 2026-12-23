@@ -57,6 +57,9 @@ impl AppView {
         let mut active_view_reset = false;
         // 本帧活动标签要求滚到顶部(加载全部)
         let mut active_scroll_top = false;
+        // 按行号读取窗口完成后的待跳转 / 越界错误
+        let mut pending_goto_line: Option<(u64, u64)> = None;
+        let mut goto_missing: Option<(u64, u64, u64)> = None;
         for ti in 0..self.tabs.len() {
             let mut grew = 0usize;
             // 派生视图(匹配集/可见行/折叠组/行高)需要全量重建:时间线中间插入、
@@ -100,6 +103,7 @@ impl AppView {
                             }
                         }
                         Msg::Replace { data, offset, size } => {
+                            tab.line_window = false;
                             tab.stamp.reset(None);
                             tab.store.reset_with(
                                 &data,
@@ -131,6 +135,44 @@ impl AppView {
                             }
                             tab.rebuild_matched();
                             tab.rebuild_view();
+                        }
+                        Msg::LineWindow {
+                            data,
+                            base_line,
+                            target,
+                            offset,
+                            size,
+                        } => {
+                            tab.stamp.reset(None);
+                            tab.store.reset_with(
+                                &data,
+                                offset,
+                                &tab.engine,
+                                &tab.col_engine,
+                                Some(&mut tab.stamp),
+                            );
+                            tab.store.set_total(size);
+                            tab.store.dropped = base_line;
+                            tab.err = None;
+                            tab.pending_new = 0;
+                            tab.loading = None;
+                            tab.fold_state.clear();
+                            tab.heights.clear();
+                            tab.heights_w = 0.0;
+                            tab.match_cursor = 0;
+                            tab.sel_anchor = None;
+                            tab.sel_focus = None;
+                            tab.drag_rows = None;
+                            tab.tail_banner = None;
+                            tab.line_window = true;
+                            tab.follow = false;
+                            tab.paused = false;
+                            tab.rebuild_matched();
+                            tab.rebuild_view();
+                            pending_goto_line = Some((tab.id, target));
+                        }
+                        Msg::LineNotFound { target, total } => {
+                            goto_missing = Some((tab.id, target, total));
                         }
                         Msg::Truncated { size } => {
                             tab.store.insert_separator(i18n::t("banner.rotation"));
@@ -222,6 +264,20 @@ impl AppView {
             }
         }
 
+        if let Some((tab_id, target)) = pending_goto_line {
+            self.pending_goto_jump = Some((tab_id, target));
+        }
+        if let Some((tab_id, target, total)) = goto_missing {
+            if let Dialog::Goto(f) = &mut self.dialog {
+                if f.tab == tab_id {
+                    f.loading = false;
+                    f.err = Some(i18n::tf(
+                        "goto.file_out_of_range",
+                        &[("line", target.to_string()), ("max", total.to_string())],
+                    ));
+                }
+            }
+        }
         // 活动标签的认证失败:标记为待弹表单,由下一帧渲染前处理(需要 window/cx 建输入框)
         if !host_prompts.is_empty() {
             self.host_key_queue.extend(host_prompts);

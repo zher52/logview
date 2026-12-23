@@ -95,6 +95,7 @@ impl AppView {
             tab,
             input: input.clone(),
             err: None,
+            loading: false,
         });
         let h = input.read(cx).focus_handle(cx);
         window.focus(&h, cx);
@@ -106,6 +107,9 @@ impl AppView {
         let Dialog::Goto(f) = &self.dialog else {
             return;
         };
+        if f.loading {
+            return;
+        }
         let (tab_id, raw) = (f.tab, f.input.read(cx).value().to_string());
         let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id) else {
             self.close_dialog();
@@ -115,7 +119,21 @@ impl AppView {
         let outcome = {
             let tab = &mut self.tabs[ti];
             if tab.is_log() {
-                goto_list_line(tab, &raw)
+                match raw_line_number(&raw) {
+                    Ok(n) => {
+                        let min = tab.store.dropped + 1;
+                        let max = tab.store.dropped + tab.store.lines.len() as u64;
+                        if n >= min && n <= max {
+                            goto_list_line(tab, &raw)
+                        } else if can_load_uncached(tab) {
+                            let _ = tab.cmd_tx.send(Cmd::LoadLine(n));
+                            return self.goto_loading(cx);
+                        } else {
+                            Err(GotoError::OutOfRange(min, max))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             } else if let Some(code) = tab.code.as_ref() {
                 if code.editing {
                     let Some(ed) = code.editor.clone() else {
@@ -219,8 +237,62 @@ impl AppView {
         cx.notify();
     }
 
+    fn goto_loading(&mut self, cx: &mut Context<Self>) {
+        if let Dialog::Goto(f) = &mut self.dialog {
+            f.loading = true;
+            f.err = None;
+        }
+        cx.notify();
+    }
+
+    /// 文件未缓存行读取完成后执行跳转(在 view 渲染前调用,需要 window/cx)
+    pub(super) fn apply_pending_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab_id, target)) = self.pending_goto_jump.take() else {
+            return;
+        };
+        if !matches!(&self.dialog, Dialog::Goto(f) if f.tab == tab_id) {
+            return;
+        }
+        let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            self.close_dialog();
+            cx.notify();
+            return;
+        };
+        if ti != self.active {
+            return;
+        }
+        let base = self.tabs[ti].store.dropped;
+        let real = target
+            .checked_sub(1)
+            .and_then(|v| v.checked_sub(base))
+            .and_then(|v| u32::try_from(v).ok());
+        let pos = real.and_then(|r| self.tabs[ti].row_index(r));
+        let Some((real, pos)) = real.zip(pos) else {
+            if let Dialog::Goto(f) = &mut self.dialog {
+                f.loading = false;
+                f.err = Some(i18n::t("goto.hidden").to_string());
+            }
+            cx.notify();
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(ti) {
+            tab.sel_anchor = Some(real as usize);
+            tab.sel_focus = Some(real as usize);
+            tab.follow = false;
+        }
+        self.rows_cache.invalidate();
+        self.suppress_follow_until = Some(Instant::now() + Duration::from_millis(300));
+        self.list.scroll_to_item(pos, ScrollStrategy::Center);
+        self.dialog = Dialog::None;
+        self.start_row_flash(tab_id, real, cx);
+        let h = self.focus_handle.clone();
+        window.focus(&h, cx);
+        cx.notify();
+    }
+
     fn goto_fail(&mut self, e: GotoError, cx: &mut Context<Self>) {
         if let Dialog::Goto(f) = &mut self.dialog {
+            f.loading = false;
             f.err = Some(e.text());
         }
         cx.notify();
@@ -233,43 +305,46 @@ impl AppView {
         let Dialog::Goto(f) = &self.dialog else {
             return div().into_any_element();
         };
-        let range = self.tabs.iter().find(|t| t.id == f.tab).and_then(|t| {
-            let (min, max) = if t.is_log() {
-                (
-                    t.store.dropped + 1,
-                    t.store.dropped + t.store.lines.len() as u64,
-                )
-            } else if let Some(code) = t.code.as_ref() {
-                let n = if code.editing {
-                    code.editor
-                        .as_ref()
-                        .map(|e| editor_line_count(&e.read(cx).value()) as u64)
-                } else if code.lang == Some(crate::code::Lang::Markdown)
-                    && code.text.len() as u64 <= crate::code::MAX_PREVIEW_BYTES
-                {
-                    None
+        let range = (!f.loading)
+            .then(|| self.tabs.iter().find(|t| t.id == f.tab))
+            .flatten()
+            .and_then(|t| {
+                let (min, max) = if t.is_log() {
+                    (
+                        t.store.dropped + 1,
+                        t.store.dropped + t.store.lines.len() as u64,
+                    )
+                } else if let Some(code) = t.code.as_ref() {
+                    let n = if code.editing {
+                        code.editor
+                            .as_ref()
+                            .map(|e| editor_line_count(&e.read(cx).value()) as u64)
+                    } else if code.lang == Some(crate::code::Lang::Markdown)
+                        && code.text.len() as u64 <= crate::code::MAX_PREVIEW_BYTES
+                    {
+                        None
+                    } else {
+                        Some(t.store.lines.len() as u64)
+                    }?;
+                    (1, n)
+                } else if let Some(doc) = t.csv.as_ref() {
+                    let n = match doc.pane {
+                        crate::csv::CsvPane::Table => doc.rows.len() as u64,
+                        crate::csv::CsvPane::Code => {
+                            editor_line_count(&doc.code_editor.as_ref()?.read(cx).value()) as u64
+                        }
+                    };
+                    (1, n)
                 } else {
-                    Some(t.store.lines.len() as u64)
-                }?;
-                (1, n)
-            } else if let Some(doc) = t.csv.as_ref() {
-                let n = match doc.pane {
-                    crate::csv::CsvPane::Table => doc.rows.len() as u64,
-                    crate::csv::CsvPane::Code => {
-                        editor_line_count(&doc.code_editor.as_ref()?.read(cx).value()) as u64
-                    }
+                    return None;
                 };
-                (1, n)
-            } else {
-                return None;
-            };
-            (max > 0).then(|| {
-                i18n::tf(
-                    "goto.range",
-                    &[("min", min.to_string()), ("max", max.to_string())],
-                )
-            })
-        });
+                (max > 0).then(|| {
+                    i18n::tf(
+                        "goto.range",
+                        &[("min", min.to_string()), ("max", max.to_string())],
+                    )
+                })
+            });
         let header = dlg_header(
             i18n::t("goto.title"),
             pal,
@@ -293,7 +368,14 @@ impl AppView {
                     .child(i18n::t("goto.label")),
             )
             .child(Input::new(&f.input).small());
-        if let Some(range) = range {
+        if f.loading {
+            body = body.child(
+                div()
+                    .text_size(px(theme::scaled(11.0)))
+                    .text_color(theme::hex(pal.text3))
+                    .child(i18n::t("goto.loading")),
+            );
+        } else if let Some(range) = range {
             body = body.child(
                 div()
                     .text_size(px(theme::scaled(11.0)))
@@ -333,6 +415,30 @@ impl AppView {
             );
         dlg_shell_w("dlg-goto", 360.0, header, body, footer, pal, ui_font)
     }
+}
+
+/// 仅解析行号数字本身，不检查当前缓存范围
+fn raw_line_number(raw: &str) -> Result<u64, GotoError> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GotoError::Invalid);
+    }
+    let n = s.parse::<u64>().map_err(|_| GotoError::Invalid)?;
+    if n == 0 {
+        return Err(GotoError::Invalid);
+    }
+    Ok(n)
+}
+
+/// 是否可按行号从源文件读取未缓存窗口
+fn can_load_uncached(tab: &Tab) -> bool {
+    !tab.stream
+        && !tab.no_follow
+        && tab.timeline.is_none()
+        && matches!(
+            tab.params,
+            Some(SourceParams::Local { .. } | SourceParams::Ssh { .. } | SourceParams::Http { .. })
+        )
 }
 
 /// CSV 源行下标 → 当前过滤下的可见行下标;被过滤隐藏时返回 None

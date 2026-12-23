@@ -2,7 +2,15 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.13.1] - 2026-12-23
+
+### Added
+
+- 跳转到行支持读取文件中未缓存的行：日志文件源（本地/SSH/HTTP Range）输入超出当前缓存范围的行号时，按绝对行号从文件读取目标行附近的窗口并定位；恢复跟随或加载全部后回到正常加载状态。
+
+### Fixed
+
+- CI 的 macOS 检查任务改用 `macos-15-intel` 托管 runner，避开 `macos-latest`（arm64）容量不足导致任务长时间排队、最终因未分配到 runner 被取消的问题。
 
 ## [0.13.0] - 2026-12-23
 

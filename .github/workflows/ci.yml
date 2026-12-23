@@ -15,7 +15,8 @@ jobs:
   # macOS 是当前主要开发与验证平台，作为阻塞项
   test-macos:
     name: fmt / build / test (macOS)
-    runs-on: macos-latest
+    # arm64 托管 runner 容量紧张时会在 15 分钟后因未分配机器被取消，固定 Intel runner 更稳定
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
 

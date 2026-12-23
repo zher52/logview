@@ -704,6 +704,8 @@
 "goto.label" = "Line number (1-based)"
 "goto.placeholder" = "Enter line number"
 "goto.jump" = "Go"
+"goto.loading" = "Locating the line in the file…"
+"goto.file_out_of_range" = "File has only {max} lines; cannot jump to line {line}"
 "goto.range" = "Available range: {min}–{max}"
 "goto.invalid" = "Enter a valid line number"
 "goto.empty" = "Nothing to jump to in this tab"

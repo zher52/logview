@@ -290,3 +290,63 @@ fn map_refresh_retries_after_initial_failure() {
     let _ = cmd_tx.send(Cmd::Stop);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn load_line_window_reads_uncached_lines_and_reports_eof() {
+    let dir = temp_dir("load-line");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("many.log");
+    let mut text = String::new();
+    for i in 1..=1000 {
+        text.push_str(&format!("line-{i:04}\n"));
+    }
+    std::fs::write(&path, text).unwrap();
+    let params = crate::source::SourceParams::Local {
+        path: path.display().to_string(),
+    };
+    let (cmd_tx, msg_rx) = spawn(params, None, 500, 128, 128, None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let _ = cmd_tx.send(Cmd::LoadLine(800));
+    let mut window = None;
+    while std::time::Instant::now() < deadline {
+        match msg_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Msg::LineWindow {
+                data,
+                base_line,
+                target,
+                ..
+            }) => {
+                window = Some((
+                    String::from_utf8_lossy(&data).into_owned(),
+                    base_line,
+                    target,
+                ));
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let (data, base_line, target) = window.expect("应返回目标行窗口");
+    assert_eq!(base_line, 499);
+    assert_eq!(target, 800);
+    assert!(data.contains("line-0800"));
+    assert!(!data.contains("line-0001"));
+    let _ = cmd_tx.send(Cmd::LoadLine(2000));
+    let mut missing = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match msg_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Msg::LineNotFound { target, total }) => {
+                missing = Some((target, total));
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = cmd_tx.send(Cmd::Stop);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(missing, Some((2000, 1000)));
+}

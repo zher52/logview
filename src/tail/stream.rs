@@ -194,6 +194,7 @@ pub(super) fn worker_stream(
                     }
                     Ok(Cmd::Pause(p)) => paused = p,
                     Ok(Cmd::HostKeyDecision { .. }) => {}
+                    Ok(Cmd::LoadLine(_)) => {}
                     Ok(Cmd::RefreshMaps) => {
                         map_pending = plan.maps.iter().map(|m| m.key.clone()).collect();
                         map_pending.sort();
