@@ -6,7 +6,7 @@
 use super::*;
 
 const FLASH_MS: u64 = 1200;
-const CYCLE_MS: u64 = 400;
+const CYCLE_MS: u64 = 600;
 const ON_MS: u64 = 200;
 /// 峰值混合比例:保留文字可读性,同时足以一眼定位
 pub(super) const FLASH_STRENGTH: f32 = 0.55;
