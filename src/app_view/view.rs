@@ -299,6 +299,7 @@ impl AppView {
                     v.handle_copy_action(w, cx)
                 }),
             )
+            .on_action(cx.listener(|v, _: &MenuGotoLine, w, cx| v.open_goto_dialog(w, cx)))
             // 系统文件拖入:gpui 把外部拖拽包装为 ExternalPaths 的 drop 事件
             .on_drop(
                 cx.listener(|v, paths: &ExternalPaths, _window, _cx| v.handle_file_drop(paths)),

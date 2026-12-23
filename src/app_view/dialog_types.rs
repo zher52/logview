@@ -37,6 +37,8 @@ pub(super) enum Dialog {
     AddSrc,
     /// 时间过滤(起始/结束)
     Time(TimeForm),
+    /// 跳转到指定行号
+    Goto(GotoForm),
     /// 聚合已打开的标签到一个新时间线
     Aggregate(AggForm),
     /// 时间线检索结果:按来源分组
@@ -54,6 +56,13 @@ pub(super) struct SearchGroup {
 /// 聚合弹窗状态:勾选的标签 id(用 id 而非下标,弹窗期间关闭标签也不会错位)
 pub(super) struct AggForm {
     pub(super) picks: Vec<u64>,
+    pub(super) err: Option<String>,
+}
+/// 跳转到行弹窗状态
+pub(super) struct GotoForm {
+    /// 目标标签页 id(弹窗期间标签页可能被关闭)
+    pub(super) tab: u64,
+    pub(super) input: Entity<InputState>,
     pub(super) err: Option<String>,
 }
 /// 时间过滤弹窗状态

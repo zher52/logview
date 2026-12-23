@@ -253,6 +253,15 @@ impl AppView {
                             v.csv_close_menus();
                             v.csv_copy_col(None, cx);
                         })),
+                )
+                .child(div_line())
+                .child(
+                    csv_menu_item("csv-ctx-goto", i18n::t("goto.menu"), false, pal).on_click(
+                        cx.listener(|v, _e, w, cx| {
+                            v.csv_close_menus();
+                            v.open_goto_dialog(w, cx);
+                        }),
+                    ),
                 );
             if editable {
                 if let Some(cur) = cur {

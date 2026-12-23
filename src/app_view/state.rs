@@ -446,6 +446,10 @@ pub struct AppView {
     pub(super) rows_cache: RowsCache,
     /// 强制贴底后的宽限窗口:期间不解除跟随(吸收触板惯性产生的残余滚动事件)
     pub(super) suppress_follow_until: Option<Instant>,
+    /// 跳转到行后的临时闪烁高亮
+    pub(super) row_flash: Option<RowFlash>,
+    /// 闪烁动画代数:再次跳转时让旧动画任务自行退出
+    pub(super) flash_gen: u64,
     /// 离开底部的连续轮询次数(去抖:连续 2 次才解除跟随)
     pub(super) off_bottom_frames: u32,
     /// 当前弹层(SSH / URL)
@@ -513,6 +517,20 @@ pub struct AppView {
     pub(super) update_rx: Option<crossbeam_channel::Receiver<Result<Option<Release>, String>>>,
     /// 标题栏「检查更新」的结果提示(仅由标题栏图标发起时出现)
     pub(super) bar_update: Option<BarUpdate>,
+}
+/// 跳转目标行的闪烁状态(按标签 id + store 行下标定位)
+pub(super) struct RowFlash {
+    pub(super) tab: u64,
+    pub(super) line: u32,
+    pub(super) started: Instant,
+    /// 编辑器内跳转时的闪烁装饰(日志/CSV 表格走行渲染混合,无此字段)
+    pub(super) editor: Option<FlashEditor>,
+}
+/// 编辑器目标行的范围装饰句柄
+#[derive(Clone)]
+pub(super) struct FlashEditor {
+    pub(super) range: std::ops::Range<usize>,
+    pub(super) deco: RangeDecorationCollection,
 }
 /// 标题栏「检查更新」的结果提示
 pub(super) struct BarUpdate {

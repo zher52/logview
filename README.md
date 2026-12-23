@@ -230,6 +230,7 @@ pwsh ./scripts/make_msi.ps1      # (Windows,需 WiX 3)产出 msi
 | Ctrl/Cmd+K | 清屏(新日志继续追加) |
 | Ctrl/Cmd+S | 保存代码视图的修改 |
 | Ctrl/Cmd+C | 复制选中的日志行 |
+| Ctrl/Cmd+G | 跳转到指定行号 |
 | Ctrl/Cmd+, | 打开设置页 |
 | Esc | 关闭对话框 |
 | Enter(搜索框) | 高亮模式跳到下一处匹配 |

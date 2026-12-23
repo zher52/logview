@@ -7,7 +7,7 @@ use super::*;
 
 impl AppView {
     /// 根节点快捷键(egui 版同):⌘T 打开源、⌘W 关标签、⌘F 聚焦检索、⌘K 清屏、
-    /// ⌘, 设置、⌘C 复制选中行、Esc 关弹层
+    /// ⌘, 设置、⌘C 复制选中行、⌘G 跳转到行、Esc 关弹层
     pub(super) fn handle_key(
         &mut self,
         e: &KeyDownEvent,
@@ -36,7 +36,12 @@ impl AppView {
                 }
             }
             if !matches!(self.dialog, Dialog::None) {
+                let restore_focus = matches!(self.dialog, Dialog::Goto(_));
                 self.close_dialog();
+                if restore_focus {
+                    let h = self.focus_handle.clone();
+                    window.focus(&h, cx);
+                }
                 cx.notify();
             } else if self.config_menu.is_some() {
                 self.close_config_menu();
@@ -82,6 +87,7 @@ impl AppView {
             Some("settings") => self.open_settings_tab(None, window, cx),
             Some("copy_row") => self.copy_selection(cx),
             Some("save_code") => self.save_code(window, cx),
+            Some("goto_line") => self.open_goto_dialog(window, cx),
             _ => {}
         }
     }

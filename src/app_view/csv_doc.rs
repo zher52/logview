@@ -253,6 +253,7 @@ impl AppView {
                         }
                         None => {
                             let ed = cx.new(|cx| EditorState::new(window, cx));
+                            install_editor_goto_menu(&ed, cx);
                             ed.update(cx, |s, cx| s.set_value(text, window, cx));
                             ed
                         }

@@ -699,6 +699,18 @@
 "shortcut.open_settings" = "打开设置"
 "shortcut.copy_row" = "复制选中行"
 "shortcut.save_code" = "保存代码视图修改"
+"goto.title" = "跳转到指定行"
+"goto.menu" = "跳转到行…"
+"goto.label" = "行号（从 1 开始）"
+"goto.placeholder" = "输入行号"
+"goto.jump" = "跳转"
+"goto.range" = "可跳转范围：{min}–{max}"
+"goto.invalid" = "请输入有效的行号"
+"goto.empty" = "当前标签页没有可跳转的内容"
+"goto.out_of_range" = "行号超出范围（{min}–{max}）"
+"goto.hidden" = "该行被当前过滤条件隐藏"
+"goto.not_available" = "当前视图不支持跳转到行"
+"shortcut.goto_line" = "跳转到行"
 
 # ---- status ----
 "status.http_status" = "HTTP {status}"
