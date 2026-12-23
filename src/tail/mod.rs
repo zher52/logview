@@ -24,6 +24,8 @@ pub enum Cmd {
     Clear,
     /// 重新执行命令源的字典映射(设备后接入、进程表变化或用户手动触发)
     RefreshMaps,
+    /// 读取指定绝对行号附近的行窗口(仅可随机读取的文件源支持)
+    LoadLine(u64),
     /// 对未知 SSH 主机密钥的确认结果(TOFU)
     HostKeyDecision {
         accept: bool,
@@ -42,6 +44,19 @@ pub enum Msg {
         data: Vec<u8>,
         offset: u64,
         size: u64,
+    },
+    /// 按行号读取的窗口:base_line 为窗口前已有的行数(用于延续行号)
+    LineWindow {
+        data: Vec<u8>,
+        base_line: u64,
+        target: u64,
+        offset: u64,
+        size: u64,
+    },
+    /// 目标行超出文件总行数
+    LineNotFound {
+        target: u64,
+        total: u64,
     },
     Partial {
         loaded: u64,

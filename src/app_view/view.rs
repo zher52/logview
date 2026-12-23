@@ -10,6 +10,7 @@ impl AppView {
 
     pub(super) fn view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll();
+        self.apply_pending_goto(window, cx);
         self.maybe_show_auth_prompt(window, cx);
         self.maybe_open_auth_retry(window, cx);
 

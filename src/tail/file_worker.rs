@@ -5,6 +5,72 @@
 
 use super::*;
 
+/// 读取指定绝对行号附近的窗口:返回 (数据, 窗口前已有行数, 窗口结束字节偏移, 文件总字节)
+/// 或目标超出文件时的总行数。按从文件头解码扫描计数，保证编码与行号准确。
+fn load_line_window(
+    o: &mut Opened,
+    encoding: Option<&str>,
+    target: u64,
+) -> Result<Result<(Vec<u8>, u64, u64, u64), u64>, String> {
+    const CONTEXT: u64 = 300;
+    let start_line = target.saturating_sub(CONTEXT).max(1);
+    let end_line = target.saturating_add(CONTEXT);
+    let mut dec = StreamDecoder::new(encoding);
+    let mut off = 0u64;
+    let mut size = 0u64;
+    let mut line_no = 0u64;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    let mut done = false;
+    while off < size || size == 0 {
+        let (d, tot) = source::read_at(o, off, CHUNK)?;
+        if d.is_empty() {
+            break;
+        }
+        size = tot;
+        off += d.len() as u64;
+        let decoded = dec.push(&d, off >= size);
+        for b in decoded {
+            if b == b'\n' {
+                line_no += 1;
+                if line_no >= start_line && line_no <= end_line {
+                    data.extend_from_slice(&cur);
+                    data.push(b'\n');
+                }
+                cur.clear();
+                if line_no == end_line {
+                    done = true;
+                    break;
+                }
+            } else if line_no + 1 >= start_line && line_no < end_line {
+                cur.push(b);
+            }
+        }
+        if done || off >= size {
+            break;
+        }
+    }
+    if !done && off >= size {
+        let tail = dec.finish_sampling();
+        for b in tail {
+            if b == b'\n' {
+                line_no += 1;
+                if line_no >= start_line && line_no <= end_line {
+                    data.extend_from_slice(&cur);
+                    data.push(b'\n');
+                }
+                cur.clear();
+            } else if line_no + 1 >= start_line && line_no < end_line {
+                cur.push(b);
+            }
+        }
+    }
+    if line_no < target {
+        return Ok(Err(line_no));
+    }
+    Ok(Ok((data, start_line - 1, off, size)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn worker(
     params: SourceParams,
@@ -59,16 +125,19 @@ pub(super) fn worker(
     }
 
     let mut paused = false;
+    let mut detached = false;
     let mut offset: u64 = 0;
     let mut size: u64;
     let mut err_streak = 0u32;
 
     // ---- 初始加载:头部 initial_cap 字节 ----
     let mut stopped = false;
+    let mut pending_line: Option<u64> = None;
     loop {
         match cmd_rx.try_recv() {
             Ok(Cmd::Stop) => return,
             Ok(Cmd::Pause(p)) => paused = p,
+            Ok(Cmd::LoadLine(n)) => pending_line = Some(n),
             _ => {}
         }
         if paused {
@@ -154,6 +223,36 @@ pub(super) fn worker(
         break;
     }
 
+    // 初始加载期间收到的跳转请求在首载完成后处理
+    if let Some(line) = pending_line {
+        match load_line_window(&mut o, encoding.as_deref(), line) {
+            Ok(Ok((data, base_line, end_off, total))) => {
+                detached = true;
+                offset = end_off;
+                size = total;
+                let _ = tx.send(Msg::LineWindow {
+                    data,
+                    base_line,
+                    target: line,
+                    offset: end_off,
+                    size: total,
+                });
+            }
+            Ok(Err(total)) => {
+                let _ = tx.send(Msg::LineNotFound {
+                    target: line,
+                    total,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::Error {
+                    msg: e,
+                    fatal: false,
+                });
+            }
+        }
+    }
+
     // ---- HTTP 不支持 Range:无法跟随 ----
     if !supports_range {
         let _ = tx.send(Msg::NoFollow);
@@ -172,6 +271,9 @@ pub(super) fn worker(
             // 文件源清屏只清视图,不需要动文件
             Ok(Cmd::Clear) => {}
             Ok(Cmd::SeekStart) => {
+                detached = false;
+                dec = StreamDecoder::new(encoding.as_deref());
+                reported = false;
                 offset = 0;
                 let _ = tx.send(Msg::Replace {
                     data: Vec::new(),
@@ -216,6 +318,9 @@ pub(super) fn worker(
                 continue;
             }
             Ok(Cmd::SeekEnd) => {
+                detached = false;
+                dec = StreamDecoder::new(encoding.as_deref());
+                reported = false;
                 if debug_on() {
                     eprintln!("[dbg] worker 收到 SeekEnd(size={size})");
                 }
@@ -261,12 +366,41 @@ pub(super) fn worker(
                 }
                 continue;
             }
+            Ok(Cmd::LoadLine(line)) => {
+                match load_line_window(&mut o, encoding.as_deref(), line) {
+                    Ok(Ok((data, base_line, end_off, total))) => {
+                        detached = true;
+                        offset = end_off;
+                        size = total;
+                        let _ = tx.send(Msg::LineWindow {
+                            data,
+                            base_line,
+                            target: line,
+                            offset: end_off,
+                            size: total,
+                        });
+                    }
+                    Ok(Err(total)) => {
+                        let _ = tx.send(Msg::LineNotFound {
+                            target: line,
+                            total,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::Error {
+                            msg: e,
+                            fatal: false,
+                        });
+                    }
+                }
+                continue;
+            }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             // UI 已释放(关窗口/退出):接收端没了就不再继续轮询来源
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         }
 
-        if paused {
+        if detached || paused {
             continue;
         }
         if !supports_range {

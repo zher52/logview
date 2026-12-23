@@ -206,6 +206,7 @@ pub(super) fn idle_stream(
             Ok(Cmd::Stop) => return false,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return false,
             Ok(Cmd::Pause(_)) | Ok(Cmd::HostKeyDecision { .. }) | Ok(Cmd::RefreshMaps) => {}
+            Ok(Cmd::LoadLine(_)) => {}
             Ok(Cmd::SeekStart) => {
                 *sent = 0;
                 let size = spool.len;

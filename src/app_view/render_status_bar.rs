@@ -43,7 +43,7 @@ impl AppView {
                 i18n::tn(t.view.len() as u64, "status.rows"),
                 theme::hex(pal.text2),
             ));
-            if t.store.dropped > 0 {
+            if t.store.dropped > 0 && !t.line_window {
                 segs.push((
                     i18n::tf("status.dropped", &[("n", t.store.dropped.to_string())]),
                     theme::hex(pal.text3),

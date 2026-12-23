@@ -216,6 +216,8 @@ pub struct Tab {
     pub(super) stream: bool,
     /// 已加载全部后待滚到顶部(等 Replace 回来再滚,避免被旧视图高度夹住)
     pub(super) pending_scroll_top: bool,
+    /// 当前显示的是按行号读取的文件窗口(不是连续前缀,恢复跟随时需重新 SeekEnd)
+    pub(super) line_window: bool,
     /// 命令退出提示(文案, 是否异常);有新输出时清除
     pub(super) exit_note: Option<(String, bool)>,
     /// 日志源已判定的编码名("UTF-8"/"GB18030"/…);None = 尚未判定
@@ -446,6 +448,8 @@ pub struct AppView {
     pub(super) rows_cache: RowsCache,
     /// 强制贴底后的宽限窗口:期间不解除跟随(吸收触板惯性产生的残余滚动事件)
     pub(super) suppress_follow_until: Option<Instant>,
+    /// 未缓存行加载完成后待执行的跳转(tab_id, 1 起绝对行号)
+    pub(super) pending_goto_jump: Option<(u64, u64)>,
     /// 跳转到行后的临时闪烁高亮
     pub(super) row_flash: Option<RowFlash>,
     /// 闪烁动画代数:再次跳转时让旧动画任务自行退出

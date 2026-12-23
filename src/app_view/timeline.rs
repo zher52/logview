@@ -438,6 +438,7 @@ impl AppView {
                         store.insert_separator(i18n::t("banner.rotation"));
                         resync = true;
                     }
+                    Msg::LineWindow { .. } | Msg::LineNotFound { .. } => {}
                     Msg::Partial { loaded, total } => member.loading = Some((loaded, total)),
                     Msg::Complete => member.loading = None,
                     Msg::NoFollow => {
