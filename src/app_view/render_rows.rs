@@ -3,6 +3,7 @@
 
 //! render_rows 相关
 
+use super::row_flash::{flash_alpha, mix_hsla, FLASH_STRENGTH};
 use super::*;
 
 impl AppView {
@@ -48,6 +49,14 @@ impl AppView {
         let code_spans = t.code.as_ref().map(|d| &d.spans);
         let sel = t.sel_range();
         let tab_id = t.id;
+        let flash = self
+            .row_flash
+            .as_ref()
+            .filter(|f| f.tab == tab_id)
+            .and_then(|f| {
+                let a = flash_alpha(f.started.elapsed());
+                (a > 0.0).then_some((f.line, a))
+            });
         let base = t.store.dropped;
         let sizes = self.rows_cache.sizes.clone();
         let entity = cx.entity();
@@ -81,11 +90,16 @@ impl AppView {
                 let li = li as usize;
                 li >= a && li <= b
             });
-            let bg = if selected {
+            let mut bg = if selected {
                 theme::hex(pal.bg_selected)
             } else {
                 bg
             };
+            if let Some((fl, alpha)) = flash {
+                if fl == li {
+                    bg = mix_hsla(bg, theme::hex(pal.primary), alpha * FLASH_STRENGTH);
+                }
+            }
             let bold = t.display_level(line) == crate::level::FATAL;
 
             let mut row = div()
@@ -569,6 +583,7 @@ impl AppView {
                     }),
                 )
                 .separator()
+                .item(goto_menu_item(this.clone()))
                 .item(
                     PopupMenuItem::new(i18n::t("toolbar.jump_to_end")).on_click(move |_, _, cx| {
                         this_end.update(cx, |v, _| v.jump_to_end());

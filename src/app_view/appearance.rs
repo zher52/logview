@@ -64,6 +64,9 @@ impl AppView {
             }
             Dialog::Cmd(f) => refresh_cmd_placeholders(&f.fields, window, cx),
             Dialog::AddSrc => {}
+            Dialog::Goto(f) => {
+                set_input_placeholder(&f.input, i18n::t("goto.placeholder"), window, cx);
+            }
             Dialog::Time(f) => {
                 set_input_placeholder(&f.from, i18n::t("timeline.time.placeholder"), window, cx);
                 set_input_placeholder(&f.to, i18n::t("timeline.time.placeholder"), window, cx);

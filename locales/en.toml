@@ -699,6 +699,18 @@
 "shortcut.open_settings" = "Open settings"
 "shortcut.copy_row" = "Copy selected row"
 "shortcut.save_code" = "Save code view edits"
+"goto.title" = "Go to Specified Line"
+"goto.menu" = "Go to Line…"
+"goto.label" = "Line number (1-based)"
+"goto.placeholder" = "Enter line number"
+"goto.jump" = "Go"
+"goto.range" = "Available range: {min}–{max}"
+"goto.invalid" = "Enter a valid line number"
+"goto.empty" = "Nothing to jump to in this tab"
+"goto.out_of_range" = "Line number out of range ({min}–{max})"
+"goto.hidden" = "That line is hidden by the current filter"
+"goto.not_available" = "Go to line is not available in this view"
+"shortcut.goto_line" = "Go to line"
 
 # ---- status ----
 "status.http_status" = "HTTP {status}"

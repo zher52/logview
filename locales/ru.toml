@@ -699,6 +699,18 @@
 "shortcut.open_settings" = "Открыть настройки"
 "shortcut.copy_row" = "Копировать выбранную строку"
 "shortcut.save_code" = "Сохранить правки кода"
+"goto.title" = "Перейти к указанной строке"
+"goto.menu" = "Перейти к строке…"
+"goto.label" = "Номер строки (с 1)"
+"goto.placeholder" = "Введите номер строки"
+"goto.jump" = "Перейти"
+"goto.range" = "Доступный диапазон: {min}–{max}"
+"goto.invalid" = "Введите корректный номер строки"
+"goto.empty" = "В этой вкладке некуда перейти"
+"goto.out_of_range" = "Номер строки вне диапазона ({min}–{max})"
+"goto.hidden" = "Эта строка скрыта текущим фильтром"
+"goto.not_available" = "Переход к строке недоступен в этом представлении"
+"shortcut.goto_line" = "Перейти к строке"
 
 # ---- status ----
 "status.http_status" = "HTTP {status}"

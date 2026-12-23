@@ -148,6 +148,7 @@ impl AppView {
             Dialog::HostKey(_) => Some(self.render_host_key_dialog(cx)),
             Dialog::AddSrc => Some(self.render_add_dialog(cx)),
             Dialog::Time(_) => Some(self.render_time_dialog(cx)),
+            Dialog::Goto(_) => Some(self.render_goto_dialog(cx)),
             Dialog::Aggregate(_) => Some(self.render_aggregate_dialog(cx)),
             Dialog::SearchGroups(_) => Some(self.render_search_groups_dialog(cx)),
         }

@@ -22,6 +22,13 @@ pub(super) fn log_copy_text(
     sel_text.filter(|s| !s.is_empty())
 }
 
+/// 行右键菜单里的「跳转到行…」项(日志与只读代码共用)
+pub(super) fn goto_menu_item(this: Entity<AppView>) -> PopupMenuItem {
+    PopupMenuItem::new(i18n::t("goto.menu")).on_click(move |_, window, cx| {
+        this.update(cx, |v, cx| v.open_goto_dialog(window, cx));
+    })
+}
+
 /// 把按原文计算的高亮区间平移并裁剪进显示坐标系(表格视图剥离时间戳前缀后)
 pub(super) fn project_ranges(
     ranges: Vec<(std::ops::Range<usize>, HighlightStyle)>,

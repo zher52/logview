@@ -18,6 +18,10 @@ pub struct MenuHelp;
 #[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
 #[action(namespace = logview)]
 pub struct MenuQuit;
+/// 右键菜单「跳转到行」
+#[derive(Clone, PartialEq, Default, Debug, gpui_kit::Action)]
+#[action(namespace = logview)]
+pub struct MenuGotoLine;
 /// 菜单动作落到的界面命令(渲染时再执行,需要 Window)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuCmd {

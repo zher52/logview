@@ -214,6 +214,7 @@ Rebind actions under Settings → Shortcuts (a modifier such as ⌘/Ctrl is requ
 | Ctrl/Cmd+K | Clear screen (new logs still append) |
 | Ctrl/Cmd+S | Save code-view edits |
 | Ctrl/Cmd+C | Copy selected log rows |
+| Ctrl/Cmd+G | Go to line |
 | Ctrl/Cmd+, | Open settings |
 | Esc | Close dialogs |
 | Enter (search) | Jump to the next match in highlight mode |

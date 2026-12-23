@@ -8,7 +8,10 @@
 
 use crate::ansi::{AnsiColor, AnsiSpan};
 use crate::command::{self, CommandPlan, CommandPreset, PresetField};
-use gpui_kit::base::input::{Editor, EditorState, InputHighlighter, InputHighlighterFactory};
+use gpui_kit::base::input::{
+    Editor, EditorState, InputHighlighter, InputHighlighterFactory, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle,
+};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::Button;
@@ -88,6 +91,7 @@ mod dlg_url;
 mod dlg_widgets;
 mod follow;
 mod form_types;
+mod goto_line;
 mod handle_key;
 mod input_widgets;
 mod menu;
@@ -109,6 +113,7 @@ mod render_title_bar;
 mod render_toolbar;
 mod render_toolbar_banner;
 mod render_toolbar_chip;
+mod row_flash;
 mod row_helpers;
 mod row_sizes;
 mod row_widths;
@@ -152,6 +157,7 @@ use csv_types::*;
 use dialog_types::*;
 use dlg_widgets::*;
 use form_types::*;
+use goto_line::install_editor_goto_menu;
 use input_widgets::*;
 pub(crate) use menu::*;
 use misc_helpers::*;

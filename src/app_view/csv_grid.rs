@@ -3,6 +3,7 @@
 
 //! CSV 网格与行渲染
 
+use super::row_flash::{flash_alpha, mix_hsla, FLASH_STRENGTH};
 use super::*;
 
 /// 单元格展示文本。
@@ -257,6 +258,14 @@ impl AppView {
         let light = !cx.theme().mode.is_dark();
         let pal = theme::palette(light);
         let wrap = self.settings.csv.wrap;
+        let flash = self
+            .row_flash
+            .as_ref()
+            .filter(|f| f.tab == tab)
+            .and_then(|f| {
+                let a = flash_alpha(f.started.elapsed());
+                (a > 0.0).then_some((f.line, a))
+            });
         let Some(d) = self.csv_doc_of(tab) else {
             return Vec::new();
         };
@@ -276,6 +285,9 @@ impl AppView {
             let Some(src) = d.source_row(vix) else {
                 continue;
             };
+            let flash_a = flash
+                .filter(|(line, _)| *line == src as u32)
+                .map(|(_, a)| a);
             let h = self.csv_edit_row_height(
                 tab,
                 src,
@@ -290,7 +302,16 @@ impl AppView {
                 .w(px(layout.total_w))
                 .h(px(h))
                 .border_b_1()
-                .border_color(theme::hex(pal.border));
+                .border_color(theme::hex(pal.border))
+                .bg(flash_a
+                    .map(|a| {
+                        mix_hsla(
+                            gpui_kit::transparent_black(),
+                            theme::hex(pal.primary),
+                            a * FLASH_STRENGTH,
+                        )
+                    })
+                    .unwrap_or_else(gpui_kit::transparent_black));
             if layout.row_num_w > 0.0 {
                 // 行号从数据行首行开始计;表头是独立吸顶行,不占数据行号
                 let no = src + 1;
@@ -329,7 +350,11 @@ impl AppView {
                     .border_r_1()
                     .border_color(theme::hex(pal.border))
                     .bg(if selected {
-                        theme::hex(pal.bg_selected)
+                        let base = theme::hex(pal.bg_selected);
+                        match flash_a {
+                            Some(a) => mix_hsla(base, theme::hex(pal.primary), a * FLASH_STRENGTH),
+                            None => base,
+                        }
                     } else {
                         gpui_kit::transparent_black()
                     })

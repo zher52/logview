@@ -19,6 +19,7 @@ impl AppView {
             let light = !cx.theme().mode.is_dark();
             let palette = crate::code::CodePalette::from_theme(theme::palette(light));
             let ed = cx.new(|cx| EditorState::new(window, cx));
+            install_editor_goto_menu(&ed, cx);
             ed.update(cx, |s, cx| {
                 if let Some(lang) = lang {
                     // 语言名只用于状态展示;真正的着色由下面的 highlighter 提供

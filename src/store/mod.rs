@@ -187,7 +187,7 @@ fn default_log_font_size() -> f32 {
     13.0
 }
 /// 可重绑定的快捷键动作:动作 id 与设置页展示文案(顺序即展示顺序)
-pub const SHORTCUT_ACTIONS: [(&str, &str); 7] = [
+pub const SHORTCUT_ACTIONS: [(&str, &str); 8] = [
     ("new_tab", "新建标签页"),
     ("close_tab", "关闭当前标签页"),
     ("find", "聚焦检索框"),
@@ -195,6 +195,7 @@ pub const SHORTCUT_ACTIONS: [(&str, &str); 7] = [
     ("settings", "打开设置"),
     ("copy_row", "复制选中行"),
     ("save_code", "保存代码视图修改"),
+    ("goto_line", "跳转到行"),
 ];
 /// 动作的出厂快捷键规格;secondary = macOS 上 ⌘、其他平台 Ctrl
 pub fn default_shortcut(action: &str) -> &'static str {
@@ -206,6 +207,7 @@ pub fn default_shortcut(action: &str) -> &'static str {
         "settings" => "secondary+,",
         "copy_row" => "secondary+c",
         "save_code" => "secondary+s",
+        "goto_line" => "secondary+g",
         _ => "",
     }
 }
