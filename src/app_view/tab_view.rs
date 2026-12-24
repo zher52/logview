@@ -248,77 +248,16 @@ impl Tab {
             self.rows.len()
         }
     }
-    /// 虚拟列表第 pos 行对应的(真实行号, 折叠标记);折叠关闭时直接取视图
-    pub(super) fn row_at(&self, pos: usize) -> Option<(u32, Option<FoldMark>)> {
+    /// 虚拟列表第 pos 行;折叠关闭时不物化 rows,直接取视图
+    pub(super) fn row_at(&self, pos: usize) -> Option<Row> {
         if self.rows.is_empty() {
-            self.view.get(pos).map(|&line| (line, None))
+            self.view.get(pos).map(|&line| Row {
+                line,
+                fold: None,
+                kind: RowKind::Line,
+            })
         } else {
-            self.rows.get(pos).map(|r| (r.line, r.fold))
-        }
-    }
-    /// 第 pos 行对应的真实行号
-    pub(super) fn row_line(&self, pos: usize) -> Option<u32> {
-        if self.rows.is_empty() {
-            self.view.get(pos).copied()
-        } else {
-            self.rows.get(pos).map(|r| r.line)
-        }
-    }
-    pub(super) fn group_expanded(&self, start: u32) -> bool {
-        self.fold_state
-            .get(&start)
-            .copied()
-            .unwrap_or(!self.fold_default)
-    }
-    /// 由可见行构造虚拟列表行;多行记录(两条有级别行之间的连续无级别行)
-    /// 超过保留行数时,把折叠图标挂在其前一行的行首
-    pub(super) fn rebuild_rows(&mut self) {
-        if !self.folding() {
-            // 折叠关闭:行序与视图一致,不再重复物化一份 rows
-            self.rows.clear();
-            self.rows.shrink_to_fit();
-            self.rows_dirty = false;
-            return;
-        }
-        let levels = &self.store.lines;
-        let rows = build_rows(
-            &self.view,
-            |i| levels[i as usize].level,
-            |i| levels[i as usize].inherit,
-            self.folding(),
-            self.fold_default,
-            self.fold_lines,
-            &self.fold_state,
-        );
-        self.rows = rows;
-        self.rows_dirty = false;
-    }
-    /// 设置变更后同步展示参数;跟随时会改变级别口径,需要重建可见行
-    pub(super) fn apply_display_settings(
-        &mut self,
-        follow: bool,
-        fold_default: bool,
-        fold_lines: usize,
-    ) {
-        if self.follow_level == follow
-            && self.fold_default == fold_default
-            && self.fold_lines == fold_lines
-        {
-            return;
-        }
-        let level_changed = self.follow_level != follow;
-        self.follow_level = follow;
-        self.fold_default = fold_default;
-        self.fold_lines = fold_lines;
-        // 默认状态/保留行数变化后,让所有折叠组回到新的默认值
-        self.fold_state.clear();
-        self.heights.clear();
-        self.heights_w = 0.0;
-        if level_changed {
-            self.rebuild_view();
-        } else {
-            self.rebuild_rows();
-            self.view_gen = self.view_gen.wrapping_add(1);
+            self.rows.get(pos).copied()
         }
     }
     /// 某日志行在虚拟列表中的位置;被折叠隐藏时先展开所在组再定位
@@ -326,7 +265,9 @@ impl Tab {
         let direct = if self.rows.is_empty() {
             self.view.iter().position(|&l| l == real)
         } else {
-            self.rows.iter().position(|r| r.line == real)
+            self.rows
+                .iter()
+                .position(|r| r.line == real && r.kind == RowKind::Line)
         };
         if let Some(p) = direct {
             return Some(p);
@@ -348,9 +289,11 @@ impl Tab {
         if self.group_expanded(start) {
             return None;
         }
-        self.fold_state.insert(start, true);
+        self.record_fold(start, true);
         self.rebuild_rows();
-        self.rows.iter().position(|r| r.line == real)
+        self.rows
+            .iter()
+            .position(|r| r.line == real && r.kind == RowKind::Line)
     }
     /// 时间线来源是否参与合并视图(非时间线标签恒为 true)
     pub(super) fn member_on(&self, src: u8) -> bool {

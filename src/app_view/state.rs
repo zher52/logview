@@ -25,13 +25,28 @@ pub(super) enum UpdateState {
     /// 检查失败(网络、限流、仓库未公开等)
     Failed(String),
 }
-/// 虚拟列表中的一行:日志行 + 可选的折叠图标
+/// 虚拟列表中的一行:日志行,或折叠产生的占位行/尾部行
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Row {
-    /// 日志行在 `LineStore.lines` 中的下标
+    /// 日志行在 `LineStore.lines` 中的下标(占位行/尾部行取折叠组锚点行)
     pub(super) line: u32,
-    /// 折叠标记只挂在「折叠内容前一行」,图标点按切换,行本身保持原有点击行为
+    /// 折叠标记只挂在「折叠内容前一行」,图标/徽标点按切换,行本身保持原有点击行为
     pub(super) fold: Option<FoldMark>,
+    /// 行种类:真实日志行 / 折叠占位行 / 展开组末尾的收起行
+    pub(super) kind: RowKind,
+}
+/// 虚拟列表行的种类
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum RowKind {
+    /// 真实日志行
+    #[default]
+    Line,
+    /// 折叠占位行:位于被折叠续行的位置,整行点击展开(图标朝右)
+    FoldGap,
+    /// 展开态位于折叠位置的「收起」行,整行点击收起(图标朝下)
+    FoldHead,
+    /// 展开组末尾的「收起」行,整行点击收起(图标朝上)
+    FoldTail,
 }
 /// 一条多行记录的折叠状态(图标显示在折叠内容前一行)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,6 +199,8 @@ pub struct Tab {
     pub(super) rows_dirty: bool,
     /// 用户手动切换过的折叠组:组首行 → 是否展开(缺省取 `fold_default` 的反值)
     pub(super) fold_state: HashMap<u32, bool>,
+    /// 折叠状态记忆:组首行文本 hash → 是否展开(清屏/重载后行号会变,文本不变)
+    pub(super) fold_memory: HashMap<u64, bool>,
     /// 自动换行时的行高缓存(与 store.lines 一一对应)
     pub(super) heights: Vec<f32>,
     /// heights 对应的可用文本宽度
@@ -368,68 +385,6 @@ pub(super) fn command_map_keys(presets: &[CommandPreset], params: &SourceParams)
     command::find(presets, id)
         .map(|p| p.map_specs.iter().map(|m| m.key.clone()).collect())
         .unwrap_or_default()
-}
-/// 由可见行构造虚拟列表行。
-///
-/// 连续的无级别行视为一条多行记录(异常堆栈等),其范围天然被有级别的行或分隔行截断;
-/// 超过 `limit` 行时,只保留前 `limit` 行,并把折叠图标挂到第 `limit` 行的行首。
-/// 展开态继续输出剩余行,图标仍停在同一行(改为展开箭头),点击可再次收起。
-/// 没有前序级别的无级别行不折叠。
-pub(super) fn build_rows(
-    view: &[u32],
-    raw_level: impl Fn(u32) -> u8,
-    inherit_level: impl Fn(u32) -> u8,
-    fold: bool,
-    fold_default: bool,
-    limit: usize,
-    state: &HashMap<u32, bool>,
-) -> Vec<Row> {
-    let mut out = Vec::with_capacity(view.len());
-    let mut push = |line: u32, fold: Option<FoldMark>| out.push(Row { line, fold });
-    if !fold {
-        for &line in view {
-            push(line, None);
-        }
-        return out;
-    }
-    let limit = limit.max(1);
-    let mut i = 0usize;
-    while i < view.len() {
-        let li = view[i];
-        if raw_level(li) != crate::level::NONE {
-            push(li, None);
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < view.len() && raw_level(view[i]) == crate::level::NONE {
-            i += 1;
-        }
-        let count = i - start;
-        // 没有上一条已知级别可跟随(文件开头)时不折叠
-        if count <= limit || inherit_level(view[start]) == crate::level::NONE {
-            for &line in &view[start..i] {
-                push(line, None);
-            }
-            continue;
-        }
-        let expanded = state.get(&view[start]).copied().unwrap_or(!fold_default);
-        let mark = FoldMark {
-            start: view[start],
-            hidden: (count - limit) as u32,
-            expanded,
-        };
-        for (n, &line) in view[start..start + limit].iter().enumerate() {
-            // 图标显示在折叠内容前一行(保留前缀的最后一行)
-            push(line, if n + 1 == limit { Some(mark) } else { None });
-        }
-        if expanded {
-            for &line in &view[start + limit..i] {
-                push(line, None);
-            }
-        }
-    }
-    out
 }
 /// 主视图:持有全部标签与全局 UI 状态
 pub struct AppView {

@@ -89,6 +89,8 @@ mod dlg_conn;
 mod dlg_timeline;
 mod dlg_url;
 mod dlg_widgets;
+mod fold;
+mod fold_render;
 mod follow;
 mod form_types;
 mod goto_line;

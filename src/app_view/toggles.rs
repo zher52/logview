@@ -145,13 +145,37 @@ impl AppView {
         self.settings.fold_multiline = !self.settings.fold_multiline;
         self.settings_apply(false, cx);
     }
-    /// 展开/收起一条多行记录(只由行首图标触发,行点击不受影响)
+    /// 展开/收起一条多行记录(行首箭头、行尾徽标或占位行触发,行点击不受影响)
     pub(super) fn toggle_fold(&mut self, start: u32, cx: &mut Context<Self>) {
         let Some(t) = self.active_tab_mut() else {
             return;
         };
         let expanded = !t.group_expanded(start);
-        t.fold_state.insert(start, expanded);
+        t.record_fold(start, expanded);
+        t.rebuild_rows();
+        t.view_gen = t.view_gen.wrapping_add(1);
+        self.rows_cache.invalidate();
+        cx.notify();
+    }
+    /// 全部展开 / 全部折叠当前标签页的所有折叠组
+    pub(super) fn set_all_folds(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        let Some(t) = self.active_tab_mut() else {
+            return;
+        };
+        let mut starts: Vec<u32> = Vec::new();
+        for r in &t.rows {
+            if let Some(m) = r.fold {
+                if !starts.contains(&m.start) {
+                    starts.push(m.start);
+                }
+            }
+        }
+        if starts.is_empty() {
+            return;
+        }
+        for start in starts {
+            t.record_fold(start, expanded);
+        }
         t.rebuild_rows();
         t.view_gen = t.view_gen.wrapping_add(1);
         self.rows_cache.invalidate();
