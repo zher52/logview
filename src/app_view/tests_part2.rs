@@ -135,69 +135,101 @@ fn multiline_rows_fold_between_levelled_lines() {
     let view: Vec<u32> = (0..6).collect();
     let raw_of = |i: u32| raw[i as usize];
     let inh_of = |i: u32| inh[i as usize];
-    let row = |line: u32| Row { line, fold: None };
+    let row = |line: u32| Row {
+        line,
+        fold: None,
+        kind: RowKind::Line,
+    };
     let mark = |expanded: bool| FoldMark {
         start: 1,
         hidden: 1,
         expanded,
     };
+    let no_mem: HashMap<u64, bool> = HashMap::new();
+    let hash = |i: u32| i as u64;
 
-    // 默认折叠:保留前 3 行,图标挂第 3 行(折叠内容前一行),第 4 行起隐藏
-    let collapsed = build_rows(&view, raw_of, inh_of, true, true, 3, &HashMap::new());
+    // 默认折叠:保留前 3 行(行上不再挂图标),被隐藏行位置插入一条占位行(整行可点展开)
+    let collapsed = build_rows(
+        &view, raw_of, inh_of, true, true, 3, &HashMap::new(), &no_mem, hash,
+    );
     assert_eq!(
         collapsed,
         vec![
             row(0),
             row(1),
             row(2),
+            row(3),
             Row {
                 line: 3,
-                fold: Some(mark(false))
+                fold: Some(mark(false)),
+                kind: RowKind::FoldGap,
             },
             row(5),
         ]
     );
 
-    // 单组展开:同一行图标变为展开态,后续行照常输出
+    // 展开态:原折叠位置改为「收起」行(图标朝下),续行照常输出,组尾再留一条「收起」行(图标朝上)
     let mut state = HashMap::new();
     state.insert(1, true);
-    let expanded = build_rows(&view, raw_of, inh_of, true, true, 3, &state);
+    let expanded = build_rows(&view, raw_of, inh_of, true, true, 3, &state, &no_mem, hash);
     assert_eq!(
         expanded,
         vec![
             row(0),
             row(1),
             row(2),
+            row(3),
             Row {
                 line: 3,
-                fold: Some(mark(true))
+                fold: Some(mark(true)),
+                kind: RowKind::FoldHead,
             },
             row(4),
+            Row {
+                line: 4,
+                fold: Some(mark(true)),
+                kind: RowKind::FoldTail,
+            },
             row(5),
         ]
     );
 
-    // 默认不折叠:图标仍在同一行,点击可收起
-    let default_open = build_rows(&view, raw_of, inh_of, true, false, 3, &HashMap::new());
-    assert_eq!(
-        default_open,
-        vec![
-            row(0),
-            row(1),
-            row(2),
-            Row {
-                line: 3,
-                fold: Some(mark(true))
-            },
-            row(4),
-            row(5),
-        ]
+    // 默认不折叠:直接是展开态(顶部「收起」行 + 续行 + 组尾「收起」行)
+    let default_open = build_rows(
+        &view, raw_of, inh_of, true, false, 3, &HashMap::new(), &no_mem, hash,
     );
+    assert_eq!(default_open, expanded);
+
+    // 折叠状态记忆(组首行文本 hash):清屏/重载后 fold_state 清空,仍按记忆展开/收起
+    let mut mem_open = HashMap::new();
+    mem_open.insert(hash(1), true);
+    let remembered_open = build_rows(
+        &view, raw_of, inh_of, true, true, 3, &HashMap::new(), &mem_open, hash,
+    );
+    assert_eq!(remembered_open, expanded);
+    let mut mem_closed = HashMap::new();
+    mem_closed.insert(hash(1), false);
+    let remembered_closed = build_rows(
+        &view, raw_of, inh_of, true, false, 3, &HashMap::new(), &mem_closed, hash,
+    );
+    assert_eq!(remembered_closed, collapsed);
 
     // 恰好等于折叠行数 → 完整显示;未开启跟随(继承级别为 NONE)不折叠
-    let exact = build_rows(&view[..4], raw_of, inh_of, true, true, 3, &HashMap::new());
+    let exact = build_rows(
+        &view[..4], raw_of, inh_of, true, true, 3, &HashMap::new(), &no_mem, hash,
+    );
     assert_eq!(exact, vec![row(0), row(1), row(2), row(3)]);
-    let no_inherit = build_rows(&view[..5], raw_of, |_| 6, true, true, 3, &HashMap::new());
+    let no_inherit = build_rows(
+        &view[..5],
+        raw_of,
+        |_| 6,
+        true,
+        true,
+        3,
+        &HashMap::new(),
+        &no_mem,
+        hash,
+    );
     assert_eq!(
         no_inherit,
         (0..5).map(row).collect::<Vec<_>>(),
@@ -205,8 +237,14 @@ fn multiline_rows_fold_between_levelled_lines() {
     );
 
     // 关闭跟随:不显示折叠标记
-    let off = build_rows(&view, raw_of, inh_of, false, true, 3, &HashMap::new());
+    let off = build_rows(
+        &view, raw_of, inh_of, false, true, 3, &HashMap::new(), &no_mem, hash,
+    );
     assert_eq!(off, (0..6).map(row).collect::<Vec<_>>());
+
+    // 折叠记忆键:同文本同 hash,不同文本不同 hash
+    assert_eq!(fold_line_hash("  at foo"), fold_line_hash("  at foo"));
+    assert_ne!(fold_line_hash("  at foo"), fold_line_hash("  at bar"));
 }
 
 #[test]

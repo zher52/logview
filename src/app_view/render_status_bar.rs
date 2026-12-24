@@ -38,11 +38,57 @@ impl AppView {
         let mut segs: Vec<(String, Hsla)> = Vec::new();
         // 可切换的编码段(单源/代码标签)单独成元素,与普通只读段分开渲染
         let mut enc_el: Option<AnyElement> = None;
+        // 折叠汇总段:显示已折叠行数/可见行数,点击全部展开/全部折叠
+        let mut fold_el: Option<AnyElement> = None;
         if let Some(t) = cur {
             segs.push((
                 i18n::tn(t.view.len() as u64, "status.rows"),
                 theme::hex(pal.text2),
             ));
+            let (fold_hidden, fold_groups, fold_all_expanded) = t.fold_summary();
+            if fold_groups > 0 {
+                let label = if fold_hidden > 0 {
+                    i18n::tf(
+                        "status.folded",
+                        &[
+                            ("n", fold_hidden.to_string()),
+                            ("v", t.view.len().saturating_sub(fold_hidden).to_string()),
+                        ],
+                    )
+                } else {
+                    i18n::t("fold.collapse_all").to_string()
+                };
+                let tip = if fold_all_expanded {
+                    i18n::t("fold.collapse_all").to_string()
+                } else {
+                    i18n::t("fold.expand_all").to_string()
+                };
+                let target = !fold_all_expanded;
+                fold_el = Some(
+                    div()
+                        .id("status-fold")
+                        .flex()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(px(theme::scaled(11.0)))
+                        .text_color(theme::hex(pal.primary))
+                        .hover(|s| s.opacity(0.75))
+                        .tooltip(move |window, cx| {
+                            let tip = tip.clone();
+                            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                                div()
+                                    .text_size(px(theme::scaled(11.0)))
+                                    .child(SharedString::from(tip.clone()))
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |v, _e, _w, cx| {
+                            v.set_all_folds(target, cx);
+                        }))
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
             if t.store.dropped > 0 && !t.line_window {
                 segs.push((
                     i18n::tf("status.dropped", &[("n", t.store.dropped.to_string())]),
@@ -295,6 +341,7 @@ impl AppView {
                     .whitespace_nowrap()
                     .child(txt)
             }))
+            .children(fold_el)
             .children(enc_el)
             .children(loc_el);
         // CSV/TSV 标签页:状态栏换成行 / 列计数、选区、分隔符、编码与告警

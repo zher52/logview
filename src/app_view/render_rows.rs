@@ -62,13 +62,33 @@ impl AppView {
         let entity = cx.entity();
         let mut spans_buf: Vec<(usize, usize)> = Vec::new();
         let (w_time, w_line, w_level, ext_cols, dict) = self.row_widths(t, table_on);
+        let (_, fold_groups, fold_all_expanded) = t.fold_summary();
+        // 折叠占位行/尾部行的文字缩进:与日志消息列对齐
+        let fold_gutter = fold_render::fold_gutter(
+            show_fold, show_ts, w_time, show_ln, w_line, table_on, w_level,
+        );
 
         let mut out = Vec::with_capacity(range.end - range.start);
         for pos in range {
-            let Some((li, fold_mark)) = t.row_at(pos) else {
+            let Some(vrow) = t.row_at(pos) else {
                 continue;
             };
             let h = sizes.get(pos).map(|s| s.height).unwrap_or(px(row_h));
+            if vrow.kind != RowKind::Line {
+                let anchor_ln = base + vrow.line as u64 + 1;
+                out.push(fold_render::fold_extra_row(
+                    tab_id,
+                    vrow,
+                    anchor_ln,
+                    h,
+                    fold_gutter,
+                    pal,
+                    &mono,
+                    cx,
+                ));
+                continue;
+            }
+            let li = vrow.line;
             let Some(line) = t.store.lines.get(li as usize) else {
                 continue;
             };
@@ -125,61 +145,9 @@ impl AppView {
                 row = row.font_weight(gpui_kit::FontWeight::BOLD);
             }
 
-            // 折叠图标:固定在「折叠内容前一行」的行首;只有图标可点,整行仍是原来的选中行为
+            // 折叠列占位:折叠操作行/收起行的图标固定在这一列,日志行本身不再显示图标
             if show_fold {
-                let mut cell = div()
-                    .w(px(FOLD_W))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center();
-                if let Some(mark) = fold_mark {
-                    let (start, hidden, expanded) = (mark.start, mark.hidden, mark.expanded);
-                    let tip = if expanded {
-                        i18n::tf("fold.collapse", &[("n", hidden.to_string())])
-                    } else {
-                        i18n::tf("fold.expand", &[("n", hidden.to_string())])
-                    };
-                    cell = cell.child(
-                        div()
-                            .id(SharedString::from(format!("fold-{}-{}", tab_id, start)))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(FOLD_W))
-                            .h(px(row_h))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_v, _e, _w, cx| cx.stop_propagation()),
-                            )
-                            .on_click(cx.listener(move |v, _e, _w, cx| {
-                                cx.stop_propagation();
-                                v.toggle_fold(start, cx);
-                            }))
-                            .tooltip(move |window, cx| {
-                                let tip = tip.clone();
-                                gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
-                                    div()
-                                        .text_size(px(theme::scaled(11.0)))
-                                        .child(SharedString::from(tip.clone()))
-                                })
-                                .build(window, cx)
-                            })
-                            .child(
-                                svg()
-                                    .path(if expanded {
-                                        "icons/chevron-down.svg"
-                                    } else {
-                                        "icons/chevron-right.svg"
-                                    })
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .text_color(theme::hex(pal.text3)),
-                            ),
-                    );
-                }
-                row = row.child(cell);
+                row = row.child(div().w(px(FOLD_W)).flex_shrink_0());
             }
             // 行选中:单击选中一行,Shift/⌘ 点击扩选(选区供 ⌘C 与右键菜单使用)
             row = row.on_mouse_down(
@@ -461,14 +429,11 @@ impl AppView {
             // 可选中的日志文本(拖选 + Cmd/Ctrl+C 由窗口级选区层处理)
             // 文本容器自身记录窗口边界(prepaint 回填),供右键时定位鼠标下的链接
             let text_bounds = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
-            // 收起态在保留前缀末行追加省略号;仅影响展示,链接/检索区间仍按原文计算。
+            // 收起态不再往正文追加省略号:行尾折叠徽标已明确显示「已折叠 N 行」,
+            // 占位行也会列出隐藏范围;链接/检索区间仍按原文计算。
             // 表格视图剥离行首时间戳原文(时间列已展示归一化时间,消息列不再重复)
             let msg_off = AppView::message_offset(table_on, show_ts, line);
-            let text = if fold_mark.is_some_and(|m| !m.expanded) {
-                SharedString::from(format!("{} …", &line.text[msg_off..]))
-            } else {
-                SharedString::from(&*line.text[msg_off..].to_owned())
-            };
+            let text = SharedString::from(&*line.text[msg_off..].to_owned());
             let text_id = SharedString::from(format!("rowtext-{}-{}", tab_id, pos));
             let text_cell = div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                 SelectableText::new(text_id, text)
@@ -482,7 +447,6 @@ impl AppView {
                     *cell.borrow_mut() = Some(bounds);
                 }));
             }
-
             // 右键菜单:链接动作 / 复制整行 / 复制选中文本 / 跳到末尾。
             // 链接命中与目标提取在显示文本坐标系(表格视图已剥离时间戳前缀);
             // 「复制整行」仍给原文。选区字节与原文一致,无需映射。
@@ -560,35 +524,43 @@ impl AppView {
 
                 let copy_row = row_text.clone();
                 let this_end = this.clone();
-                menu.item(PopupMenuItem::new(i18n::t("links.copy_line")).on_click(
+                let menu = menu
+                    .item(PopupMenuItem::new(i18n::t("links.copy_line")).on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_row.to_string()));
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new(i18n::t("links.copy_selection")).on_click({
+                            // 外层菜单 builder 是 Fn,实体句柄要按次克隆后再 move 进点击回调
+                            let this_copy = this_copy.clone();
+                            move |_, _, cx| {
+                                // 与 ⌘C 同路由:多行拖选给完整原始行(一行一条),
+                                // 行内拖选给片段(dragged 为开菜单时冻结的拖选文本),
+                                // 其余给行选区
+                                let rows =
+                                    this_copy.read(cx).active_tab().and_then(|t| t.drag_rows);
+                                let sel = this_copy.read(cx).selected_text();
+                                let text = log_copy_text(&dragged, rows, sel).unwrap_or_default();
+                                if !text.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                            }
+                        }),
+                    )
+                    .separator()
+                    .item(goto_menu_item(this.clone()));
+                let menu = fold_render::fold_menu_items(
+                    menu,
+                    fold_groups,
+                    fold_all_expanded,
+                    this.clone(),
+                );
+                menu.item(PopupMenuItem::new(i18n::t("toolbar.jump_to_end")).on_click(
                     move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_row.to_string()));
+                        this_end.update(cx, |v, _| v.jump_to_end());
                     },
                 ))
-                .item(
-                    PopupMenuItem::new(i18n::t("links.copy_selection")).on_click({
-                        // 外层菜单 builder 是 Fn,实体句柄要按次克隆后再 move 进点击回调
-                        let this_copy = this_copy.clone();
-                        move |_, _, cx| {
-                            // 与 ⌘C 同路由:多行拖选给完整原始行(一行一条),
-                            // 行内拖选给片段(dragged 为开菜单时冻结的拖选文本),
-                            // 其余给行选区
-                            let rows = this_copy.read(cx).active_tab().and_then(|t| t.drag_rows);
-                            let sel = this_copy.read(cx).selected_text();
-                            let text = log_copy_text(&dragged, rows, sel).unwrap_or_default();
-                            if !text.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                        }
-                    }),
-                )
-                .separator()
-                .item(goto_menu_item(this.clone()))
-                .item(
-                    PopupMenuItem::new(i18n::t("toolbar.jump_to_end")).on_click(move |_, _, cx| {
-                        this_end.update(cx, |v, _| v.jump_to_end());
-                    }),
-                )
             });
             out.push(row.into_any_element());
         }

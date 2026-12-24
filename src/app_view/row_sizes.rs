@@ -96,17 +96,18 @@ impl AppView {
             let char_w = font_size * 0.6;
             let mut v = Vec::with_capacity(n);
             for pos in 0..n {
-                let li = match tab.row_line(pos) {
-                    Some(l) => l as usize,
-                    None => continue,
+                let Some(vrow) = tab.row_at(pos) else {
+                    continue;
                 };
-                let height = if wrap {
+                let li = vrow.line as usize;
+                let height = if wrap && vrow.kind == RowKind::Line {
                     let line = &tab.store.lines[li];
                     let off = AppView::message_offset(table_on, show_ts, line);
                     tab.heights.get(li).copied().unwrap_or_else(|| {
                         estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
                     })
                 } else {
+                    // 折叠占位行/尾部行固定一个行高
                     row_h
                 };
                 v.push(Size {
@@ -132,15 +133,19 @@ impl AppView {
             let sizes_rc = Rc::make_mut(&mut self.rows_cache.sizes);
             sizes_rc.truncate(split);
             for pos in split..n {
-                let li = match tab.row_line(pos) {
-                    Some(l) => l as usize,
-                    None => continue,
+                let Some(vrow) = tab.row_at(pos) else {
+                    continue;
                 };
-                let line = &tab.store.lines[li];
-                let off = AppView::message_offset(table_on, show_ts, line);
-                let height = tab.heights.get(li).copied().unwrap_or_else(|| {
-                    estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
-                });
+                let li = vrow.line as usize;
+                let height = if vrow.kind == RowKind::Line {
+                    let line = &tab.store.lines[li];
+                    let off = AppView::message_offset(table_on, show_ts, line);
+                    tab.heights.get(li).copied().unwrap_or_else(|| {
+                        estimate_row_height(&line.text[off..], wrap_w, char_w, row_h)
+                    })
+                } else {
+                    row_h
+                };
                 sizes_rc.push(Size {
                     width: px(0.0),
                     height: px(height.max(row_h)),
