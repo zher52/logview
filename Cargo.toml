@@ -22,7 +22,7 @@ devtools = ["dep:gpui-devtools", "gpui/inspector"]
 gpui-kit = "1.0"
 # 仅为 `gpui/inspector` feature 路径提供 crate 名;gpui-kit 1.0 传递依赖的正是官方 gpui 0.3。
 gpui = { version = "0.3", optional = true }
-gpui-devtools = { version = "0.8", optional = true }
+gpui-devtools = { version = "0.9", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
